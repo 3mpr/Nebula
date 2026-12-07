@@ -89,9 +89,9 @@ After an SSR build, run `pnpm test:smoke` to start a temporary local server, che
 
 ### GitHub Actions static artifact
 
-`.github/workflows/static-build.yml` builds all six static route formats on pushes to `main`, pull requests, and manual workflow runs. It installs Node.js 22.23.4 and pnpm 10.28.2, creates a build-only configuration from `config.example.toml`, runs `pnpm build:static`, validates every generated route, and uploads the complete `dist/` directory as the `nebula-static-<commit-sha>` artifact.
+`.github/workflows/static-build.yml` builds all six static route formats on pushes to `main`, pull requests, and manual workflow runs. It installs Node.js 22.23.4 and pnpm 10.28.2, creates a build-only configuration from `config.example.toml`, runs `pnpm build:static`, validates every generated route, and uploads the complete `dist/` directory as the `nebula-static-<commit-sha>` artifact. Successful `main` builds also commit the generated `dist/` directory back to `main`; pull requests only validate and upload the artifact.
 
-To set it up, push this workflow to GitHub and ensure **Actions** are enabled for the repository. No repository secrets are required. Open the workflow run under the **Actions** tab and download the artifact when the build succeeds; deploy the extracted artifact contents to a static host. The workflow does not publish to a hosting provider automatically, so configure that provider separately if you want continuous deployment.
+To set it up, push this workflow to GitHub and ensure **Actions** are enabled for the repository. In **Settings → Actions → General**, the workflow must be allowed to use the repository `GITHUB_TOKEN` with read/write contents permission so the publish job can commit `dist/`. No other repository secrets are required. After a successful `main` run, `dist/` appears in the repository tree and can be deployed directly; the artifact is also available from the workflow run. The workflow does not publish to a hosting provider automatically, so configure that provider separately if you want continuous deployment.
 ---
 
 ## Contributors
