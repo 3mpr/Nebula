@@ -2,7 +2,7 @@
 import Logo from "@components/Logo.astro";
 import Layout from "@layouts/Layout.astro";
 import { getLangFromUrl, useTranslations, STATIC_PATHS } from "../../i18n/utils";
-export const getStaticPaths = () => STATIC_PATHS;
+export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: { ...params } }));
 const lang = getLangFromUrl(Astro.url);
 const t = useTranslations(lang);
 import { VERSION } from "astro:env/client";
@@ -26,14 +26,27 @@ function getCurrentYear() {
       </div>
       <input
         id="nebula-input"
-        class="transition-all duration-300 font-roboto h-14 rounded-t-2xl w-10/12 rounded-b-2xl border border-input-border-color bg-input p-2 text-center text-xl text-input-text placeholder:text-input-text roboto focus:outline-none md:w-3/12"
+        class="transition-all duration-300 font-roboto h-14 rounded-t-2xl w-10/12 rounded-b-2xl border border-input-border-color bg-input p-2 text-center text-xl text-input-text placeholder:text-input-text roboto focus:outline-none focus:ring-2 focus:ring-input-border-color md:w-3/12"
         placeholder={t("home.placeholder")}
+        aria-label={t("home.placeholder")}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded="false"
+        aria-controls="omnibox"
+        aria-haspopup="listbox"
+        autocomplete="off"
+        spellcheck="false"
+        enterkeyhint="go"
       />
       <div
         id="omnibox"
         class="hidden p-1 transition-all duration-300 flex flex-col w-10/12 md:w-3/12 h-full flex-grow bg-input text-center items-center rounded-b-2xl border-input-border-color border-b border-r border-l"
+        role="listbox"
+        aria-label={t("home.placeholder")}
       >
       </div>
+      <div id="omnibox-status" class="sr-only mt-2 w-10/12 text-center text-sm text-input-text md:w-3/12" role="status" aria-live="polite" aria-atomic="true"></div>
+      <a href={`/${lang}/browser/`} class="mt-6 text-sm text-navbar-text-color underline underline-offset-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4">Open the tabbed browser workspace →</a>
     </div>
     <iframe
       id="neb-iframe"
@@ -55,131 +68,313 @@ function getCurrentYear() {
   </div>
 </Layout>
 <script>
-    import { SW } from "@utils/serviceWorker";
     import { EventHandler } from "@utils/events";
     import { SearchEngines, SettingsVals } from "@utils/values";
-    import { search, Elements } from "@utils/index";
+    import { search } from "@utils/index";
     import { defaultStore } from "@utils/storage";
     import { Marketplace } from "@utils/marketplace";
     
-    console.log("ee")
     type Suggestion = {
         phrase: string;
     };
 
-    const init = async (): Promise<void> => {
-        const se = Elements.select([
-            { type: 'id', val: 'reset' },
-            { type: 'id', val: 'nebula-input' },
-            { type: 'id', val: 'omnibox' },
-            { type: 'id', val: 'version' },
-            { type: 'id', val: 'neb-iframe' }
-        ]);
-    
-        const reset = Elements.exists<HTMLButtonElement>(await se.next());
-        Elements.attachEvent(reset, "click", async () => {
-            const t = await navigator.serviceWorker.getRegistrations();
-            t.map(async (reg) => {
-                await reg.unregister();
-            });
-            await defaultStore.clear();
-            window.location.href = "/";
-        });
+    let cleanupHome: (() => void) | undefined;
 
-        const input = Elements.exists<HTMLInputElement>(await se.next());
-        const omnibox = Elements.exists<HTMLDivElement>(await se.next());
-        const copyright = Elements.exists<HTMLDivElement>(await se.next());
-        const iframe = Elements.exists<HTMLIFrameElement>(await se.next());
-        const prox = async (input: string) => {
-            console.log('e')
-            await Marketplace.ready();
-            const mp = Marketplace.getInstances().next().value!;
-            iframe.classList.remove("hidden");
+    const init = (): void => {
+        cleanupHome?.();
+        cleanupHome = undefined;
+        const input = document.getElementById("nebula-input") as HTMLInputElement | null;
+        const omnibox = document.getElementById("omnibox");
+        const copyright = document.getElementById("version");
+        const iframe = document.getElementById("neb-iframe") as HTMLIFrameElement | null;
+        const status = document.getElementById("omnibox-status");
+        const reset = document.getElementById("reset") as HTMLButtonElement | null;
+        if (!input || !omnibox || !copyright || !iframe || !status || !reset) return;
+
+        const listeners = new AbortController();
+        const { signal } = listeners;
+        let disposed = false;
+        let submitting = false;
+        let composing = false;
+        let debounceTimer: number | undefined;
+        let requestVersion = 0;
+        let activeOption = -1;
+
+        const setStatus = (message = "", visible = false) => {
+            status.textContent = message;
+            status.classList.toggle("sr-only", !visible);
+        };
+
+        reset.addEventListener("click", async () => {
+            reset.disabled = true;
+            try {
+                const registrations = await navigator.serviceWorker.getRegistrations();
+                await Promise.all(registrations.map((registration) => registration.unregister()));
+                await defaultStore.clear();
+                if (!disposed) window.location.href = "/";
+            } catch {
+                if (!disposed) setStatus("Unable to reset this instance. Please try again.", true);
+            } finally {
+                if (!disposed) reset.disabled = false;
+            }
+        }, { signal });
+
+        const withTimeout = <T,>(work: Promise<T>, milliseconds: number): Promise<T> =>
+            new Promise((resolve, reject) => {
+                const timer = window.setTimeout(() => reject(new Error("Request timed out")), milliseconds);
+                work.then(
+                    (value) => { window.clearTimeout(timer); resolve(value); },
+                    (error: unknown) => { window.clearTimeout(timer); reject(error); }
+                );
+            });
+
+        const hideSuggestions = (clearStatus = true) => {
+            if (debounceTimer !== undefined) {
+                window.clearTimeout(debounceTimer);
+                debounceTimer = undefined;
+            }
+            requestVersion += 1;
+            activeOption = -1;
+            omnibox.replaceChildren();
+            omnibox.classList.add("hidden");
+            input.classList.add("rounded-b-2xl");
+            input.setAttribute("aria-expanded", "false");
+            input.removeAttribute("aria-activedescendant");
+            omnibox.setAttribute("aria-busy", "false");
+            if (clearStatus) setStatus();
+        };
+
+        cleanupHome = () => {
+            disposed = true;
+            hideSuggestions();
+            input.removeAttribute("aria-busy");
+            listeners.abort();
+        };
+
+        const setActiveOption = (index: number) => {
+            const options = Array.from(omnibox.querySelectorAll<HTMLElement>('[role="option"]'));
+            if (options.length === 0) return;
+
+            activeOption = (index + options.length) % options.length;
+            options.forEach((option, optionIndex) => {
+                const selected = optionIndex === activeOption;
+                option.setAttribute("aria-selected", String(selected));
+                option.classList.toggle("bg-lighter", selected);
+            });
+            input.setAttribute("aria-activedescendant", options[activeOption].id);
+        };
+
+        const prox = async (query: string) => {
+            await withTimeout(Marketplace.ready(), 15000);
+            if (disposed) return;
             const engineKey = await defaultStore.getVal(SettingsVals.proxy.searchEngine);
-            const val = search(
-                input, 
-                engineKey 
+            if (disposed) return;
+            const template = engineKey && Object.prototype.hasOwnProperty.call(SearchEngines, engineKey)
                 ? SearchEngines[engineKey]
-                : SearchEngines.ddg
-            );
+                : SearchEngines.ddg;
+            let destination = new URL(search(query, template));
+            // The shared helper treats expressions such as site:example.com as URLs.
+            // Keep those useful search operators as text, never as custom-scheme navigation.
+            if (destination.protocol !== "http:" && destination.protocol !== "https:") {
+                destination = new URL(template.replace("%s", encodeURIComponent(query)));
+            }
+            if (destination.protocol !== "http:" && destination.protocol !== "https:") {
+                throw new Error("Unsupported search destination");
+            }
+
+            iframe.classList.remove("hidden");
+            copyright.classList.add("hidden");
             const frame = window.controller.createFrame(iframe);
-            frame.go(val);
-        }
-        input.addEventListener("keypress", async (event: any) => {
+            await frame.go(destination.href);
+        };
+
+        const submitSearch = async (value: string) => {
+            if (submitting || disposed) return;
+            const query = value.trim();
+            hideSuggestions();
+            input.removeAttribute("aria-invalid");
+            if (!query) {
+                input.setAttribute("aria-invalid", "true");
+                setStatus("Enter a web address or search terms.", true);
+                return;
+            }
+
+            let directUrl: URL | undefined;
+            try { directUrl = new URL(query); } catch { /* Search terms need not be URLs. */ }
+            const unsupportedAddress = directUrl && directUrl.protocol !== "http:" && directUrl.protocol !== "https:" && (
+                /^(?:javascript|vbscript|data|file|blob|about|ftp|ftps|ws|wss|mailto|tel):$/i.test(directUrl.protocol) ||
+                /^[a-z][a-z\d+.-]*:\/\//i.test(query)
+            );
+            if (unsupportedAddress) {
+                input.setAttribute("aria-invalid", "true");
+                setStatus("Only HTTP and HTTPS web addresses are supported.", true);
+                return;
+            }
+
+            input.value = query;
+            submitting = true;
+            input.setAttribute("aria-busy", "true");
+            setStatus("Opening search.");
+            try {
+                await prox(query);
+                if (!disposed) setStatus();
+            } catch {
+                if (!disposed) {
+                    iframe.classList.add("hidden");
+                    copyright.classList.remove("hidden");
+                    setStatus("Unable to start the search. Please try again.", true);
+                }
+            } finally {
+                submitting = false;
+                if (!disposed) input.removeAttribute("aria-busy");
+            }
+        };
+
+        input.addEventListener("keydown", (event: KeyboardEvent) => {
+            if (composing || event.isComposing || event.keyCode === 229) return;
+            const options = omnibox.querySelectorAll('[role="option"]');
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                if (options.length === 0) return;
+                event.preventDefault();
+                const next = activeOption < 0
+                    ? (event.key === "ArrowDown" ? 0 : options.length - 1)
+                    : activeOption + (event.key === "ArrowDown" ? 1 : -1);
+                setActiveOption(next);
+                return;
+            }
+
+            if (event.key === "Escape") {
+                event.preventDefault();
+                hideSuggestions();
+                return;
+            }
+
             if (event.key === "Enter") {
-                copyright.classList.add("hidden");
-                prox(input.value)
+                event.preventDefault();
+                if (event.repeat) return;
+                if (activeOption >= 0 && options[activeOption]) {
+                    void submitSearch(options[activeOption].textContent ?? "");
+                } else {
+                    void submitSearch(input.value);
+                }
             }
-        });
+        }, { signal });
 
-        input.addEventListener("input", async () => {
-            if (input.value.length < 3) {
-                omnibox.innerHTML = "";
-                omnibox.classList.add("hidden");
-                input.classList.add("rounded-b-2xl");
-                return;
-            }
+        const scheduleSuggestions = () => {
+            hideSuggestions();
+            input.removeAttribute("aria-invalid");
+            const query = input.value.trim();
+            if (composing || submitting || query.length < 3) return;
+            const currentVersion = requestVersion;
+            const isCurrent = () => !disposed && currentVersion === requestVersion &&
+                document.activeElement === input && input.value.trim() === query;
 
-            omnibox.classList.remove("hidden");
-            input.classList.remove("rounded-b-2xl");
-            const data = await window.client.fetch(`https://api.duckduckgo.com/ac?q=${encodeURIComponent(input.value)}&format=json`);
-            const res = await data.json();
-            const fData = res.slice(0, 6); // Trim to only the first 6 results.
-            if (fData.length <= 0) {
-                omnibox.classList.add("hidden");
-                input.classList.add("rounded-b-2xl");
-                return;
-            }
-            omnibox.innerHTML = "";
-            fData.map((res: Suggestion) => {
-                const span = document.createElement("span") as HTMLSpanElement;
-                const p = document.createElement("p") as HTMLParagraphElement;
-                p.classList.add(
-                    "cursor-pointer",
-                    "text-ellipsis",
-                    "text-center",
-                    "w-full",
-                    "overflow-hidden",
-                    "whitespace-nowrap"
-                );
-                p.innerText = res.phrase;
+            omnibox.setAttribute("aria-busy", "true");
+            setStatus("Loading suggestions.");
 
-                span.classList.add(
-                    "cursor-pointer",
-                    "font-roboto",
-                    "border-b",
-                    "border-input-border-color",
-                    "last:rounded-b-xl",
-                    "last:border-none",
-                    "text-ellipsis",
-                    "whitespace-nowrap",
-                    "w-full",
-                    "text-input-text",
-                    "h-9",
-                    "text-xl",
-                    "text-align-center",
-                    "overflow-hidden",
-                    "flex",
-                    "items-center",
-                    "justify-center",
-                    "hover:bg-lighter",
-                    "active:bg-primary"
-                );
-                span.addEventListener("click", () => {
-                    input.value = res.phrase;
-                    input.dispatchEvent(
-                        new KeyboardEvent("keypress", { key: "Enter", code: "Enter" })
-                    );
-                });
-                span.appendChild(p);
-                omnibox.appendChild(span);
-            });
-        }); 
+            debounceTimer = window.setTimeout(async () => {
+                debounceTimer = undefined;
+                if (!isCurrent()) return;
+                try {
+                    const payload: unknown = await withTimeout((async () => {
+                        const response = await window.client.fetch(
+                            `https://api.duckduckgo.com/ac?q=${encodeURIComponent(query)}&format=json`
+                        );
+                        if (!response.ok) throw new Error("Suggestion request failed");
+                        return response.json();
+                    })(), 6000);
+                    if (!isCurrent()) return;
+
+                    const suggestions = Array.isArray(payload)
+                        ? payload.filter((item): item is Suggestion =>
+                            typeof item === "object" &&
+                            item !== null &&
+                            "phrase" in item &&
+                            typeof item.phrase === "string" &&
+                            item.phrase.trim().length > 0
+                        ).slice(0, 6)
+                        : [];
+
+                    if (suggestions.length === 0) {
+                        hideSuggestions(false);
+                        setStatus("No suggestions found.");
+                        return;
+                    }
+
+                    omnibox.replaceChildren();
+                    suggestions.forEach(({ phrase }, index) => {
+                        const option = document.createElement("div");
+                        const text = document.createElement("p");
+                        option.id = `nebula-option-${index}`;
+                        option.setAttribute("role", "option");
+                        option.setAttribute("aria-selected", "false");
+                        option.classList.add(
+                            "cursor-pointer",
+                            "font-roboto",
+                            "border-b",
+                            "border-input-border-color",
+                            "last:rounded-b-xl",
+                            "last:border-none",
+                            "text-ellipsis",
+                            "whitespace-nowrap",
+                            "w-full",
+                            "text-input-text",
+                            "h-9",
+                            "text-xl",
+                            "text-align-center",
+                            "overflow-hidden",
+                            "flex",
+                            "items-center",
+                            "justify-center",
+                            "hover:bg-lighter",
+                            "active:bg-primary"
+                        );
+                        text.classList.add(
+                            "text-ellipsis",
+                            "text-center",
+                            "w-full",
+                            "overflow-hidden",
+                            "whitespace-nowrap"
+                        );
+                        text.textContent = phrase;
+                        option.appendChild(text);
+                        option.addEventListener("pointermove", () => setActiveOption(index), { signal });
+                        option.addEventListener("pointerdown", (event) => event.preventDefault(), { signal });
+                        option.addEventListener("click", () => void submitSearch(phrase), { signal });
+                        omnibox.appendChild(option);
+                    });
+                    omnibox.classList.remove("hidden");
+                    omnibox.setAttribute("aria-busy", "false");
+                    input.classList.remove("rounded-b-2xl");
+                    input.setAttribute("aria-expanded", "true");
+                    setStatus(`${suggestions.length} suggestions available. Use the up and down arrow keys to choose.`);
+                } catch {
+                    if (!isCurrent()) return;
+                    hideSuggestions(false);
+                    setStatus("Suggestions are temporarily unavailable. Press Enter to search.");
+                }
+            }, 180);
+        };
+
+        input.addEventListener("input", scheduleSuggestions, { signal });
+        input.addEventListener("blur", () => hideSuggestions(), { signal });
+        input.addEventListener("compositionstart", () => {
+            composing = true;
+            hideSuggestions();
+        }, { signal });
+        input.addEventListener("compositionend", () => {
+            composing = false;
+            scheduleSuggestions();
+        }, { signal });
     }
 
     new EventHandler({
         events: {
-            "astro:page-load": init
+            "astro:page-load": init,
+            "astro:before-swap": () => {
+                cleanupHome?.();
+                cleanupHome = undefined;
+            }
         },
         logging: false
     })

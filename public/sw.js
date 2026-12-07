@@ -1,7 +1,7 @@
 importScripts('./scram-controller/controller.sw.js');
 importScripts('./marketplace-config.js');
 
-self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', event =>
 	event.waitUntil(self.clients.claim())
 );
@@ -40,62 +40,132 @@ async function packageHtmlResponse(request) {
 	});
 }
 
+function marketplaceFailure(message, status) {
+	return new Response(message, {
+		status,
+		headers: {
+			'cache-control': 'no-store',
+			'content-type': 'text/plain; charset=utf-8'
+		}
+	});
+}
+
 async function marketplaceResponse(event) {
-	const client = await self.clients.get(event.clientId);
-	if (!client)
-		return new Response('Marketplace page unavailable', { status: 503 });
+	// Never borrow another page's bridge when the requesting client is gone.
+	if (!event.clientId)
+		return marketplaceFailure('Marketplace page unavailable', 503);
+	let client;
+	try {
+		client = await self.clients.get(event.clientId);
+	} catch {
+		return marketplaceFailure('Marketplace page unavailable', 503);
+	}
+	if (!client || typeof client.postMessage !== 'function')
+		return marketplaceFailure('Marketplace page unavailable', 503);
 
 	const path =
 		new URL(event.request.url).pathname + new URL(event.request.url).search;
-	const channel = new MessageChannel();
+	if (typeof MessageChannel !== 'function')
+		return marketplaceFailure('Marketplace transport unavailable', 502);
+	let channel;
+	try {
+		channel = new MessageChannel();
+	} catch {
+		return marketplaceFailure('Marketplace transport unavailable', 502);
+	}
+
 	const response = new Promise(resolve => {
+		let settled = false;
+		const signal = event.request.signal;
 		const timeout = setTimeout(() => {
-			channel.port1.close();
-			resolve(
-				new Response('Marketplace transport timed out', { status: 504 })
-			);
+			finish(marketplaceFailure('Marketplace transport timed out', 504));
 		}, 12000);
-		channel.port1.onmessage = ({ data }) => {
+		const onAbort = () =>
+			finish(marketplaceFailure('Marketplace request cancelled', 503));
+		const cleanup = () => {
 			clearTimeout(timeout);
-			channel.port1.close();
-			if (!data || data.error) {
-				resolve(
-					new Response('Marketplace transport failed', {
-						status: 502
-					})
-				);
-				return;
+			signal?.removeEventListener('abort', onAbort);
+			channel.port1.onmessage = null;
+			channel.port1.onmessageerror = null;
+			try {
+				channel.port1.close();
+			} catch {
+				// The port may already be closed after a failed transfer.
 			}
-			const headers = new Headers(data.headers);
-			for (const name of [
-				'content-length',
-				'content-encoding',
-				'transfer-encoding',
-				'connection',
-				'set-cookie'
-			])
-				headers.delete(name);
-			resolve(
-				new Response(
-					data.status === 204 || data.status === 304
-						? null
-						: data.body,
-					{
-						status: data.status,
-						headers
-					}
-				)
-			);
+			try {
+				channel.port2.close();
+			} catch {
+				// Closing a transferred port is best-effort.
+			}
 		};
+		const finish = result => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			resolve(result);
+		};
+
+		channel.port1.onmessage = ({ data }) => {
+			try {
+				if (
+					!data ||
+					typeof data !== 'object' ||
+					data.error ||
+					!Number.isInteger(data.status) ||
+					data.status < 200 ||
+					data.status > 599
+				)
+					throw new Error('Invalid marketplace response');
+				const headers = new Headers(data.headers);
+				for (const name of [
+					'content-length',
+					'content-encoding',
+					'transfer-encoding',
+					'connection',
+					'set-cookie'
+				])
+					headers.delete(name);
+				// Keep relayed marketplace responses out of HTTP caches.
+				headers.set('cache-control', 'no-store');
+				finish(
+					new Response(
+						data.status === 204 ||
+							data.status === 205 ||
+							data.status === 304 ||
+							event.request.method === 'HEAD'
+							? null
+							: data.body,
+						{
+							status: data.status,
+							headers
+						}
+					)
+				);
+			} catch {
+				finish(marketplaceFailure('Marketplace transport failed', 502));
+			}
+		};
+		channel.port1.onmessageerror = () =>
+			finish(marketplaceFailure('Marketplace transport failed', 502));
+		signal?.addEventListener('abort', onAbort, { once: true });
+		if (signal?.aborted) {
+			onAbort();
+			return;
+		}
+
+		try {
+			client.postMessage(
+				{
+					type: 'nebula:marketplace-fetch',
+					path,
+					method: event.request.method
+				},
+				[channel.port2]
+			);
+		} catch {
+			finish(marketplaceFailure('Marketplace transport failed', 502));
+		}
 	});
-	client.postMessage(
-		{
-			type: 'nebula:marketplace-fetch',
-			path,
-			method: event.request.method
-		},
-		[channel.port2]
-	);
 	return response;
 }
 

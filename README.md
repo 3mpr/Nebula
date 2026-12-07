@@ -23,10 +23,10 @@
     </a>
 </div>
 
-## NOTE:
+## Deployment requirements
 
--   This will **NOT** deploy on GitHub Pages, Netlify, Vercel, Gitlab Pages, or any other _static_ host
--   This will **NOT** work on Render
+- Full self-hosting requires Node.js 22.23.4+ (a current Node.js 22 or 24 LTS release recommended) or Docker, persistent storage when using the marketplace, and WebSocket support for the built-in Wisp server.
+- `pnpm build:static` produces a frontend-only deployment. A static host does **not** provide a Wisp relay or marketplace backend; configure external services for those features. Browser service workers require HTTPS, except on localhost.
 ---
 
 ## How to get links
@@ -45,9 +45,47 @@
 
 ## Features
 
--   Multiple Proxy "Backends":
-    -   [Ultraviolet](https://github.com/titaniumnetwork-dev/ultraviolet)
-    -   [Scramjet](https://github.com/mercuryworkshop/scramjet)
+- **Tabbed browser workspace** at `/en_US/browser/` or `/jp/browser/`: up to 12 tabs with back, forward, reload, and a persistent address bar. Closed tabs release their controller frames.
+- **Bring-your-own-key AI chat** at `/en_US/ai/` or `/jp/ai/`: OpenAI-compatible model discovery and conversations over your selected Wisp connection. Nebula partner [crax-gpt](https://gpt.crax.lol) offers free API keys with generous limits; the chat's partner link opens the site through Nebula's browser. The provider controls availability, limits, and account requirements.
+- **Local bookmarks** with filtering and validated JSON import/export (up to 200 bookmarks).
+- **Opt-in history and session saving**: history is limited to 500 entries; previous sessions are restored only after you choose to connect. Turning saving off removes stored history and session data, not bookmarks.
+- **Accessible omnibox** with debounced suggestions, keyboard selection, IME support, stale-response protection, and useful failure states.
+- **HTTPS-first navigation**, explicit HTTP support, search operators, and rejection of non-web URL schemes and embedded URL credentials.
+- [Scramjet](https://github.com/mercuryworkshop/scramjet) rewriting with **Libcurl and Epoxy transports**. Only the selected transport is loaded; an Epoxy static marketplace can additionally load Libcurl for catalog requests.
+- **Wisp connection diagnostics**: validate custom endpoints and test WebSocket handshake latency without saving settings. A successful handshake is not a guarantee of Wisp compatibility or proxy performance.
+- **Installable app metadata** with standalone display and 192/512 px icons. Installation support depends on the browser and HTTPS; proxied pages are not made available offline.
+- **Catalog discovery** with title/author/description/tag search, theme/plugin filtering, saved URL filters, and retry/empty states. Filters apply to the current API page.
+- **Deployment monitoring** through `/health/live` and `/health/ready`, with readiness waiting for optional marketplace initialization.
+- **Safer backend operations**: strict configuration diagnostics, bounded uploads, validated package paths/metadata, non-overwriting asset uploads, authenticated marketplace writes, and rejection of unsupported WebSocket upgrades.
+- **Container hardening**: multi-stage builds, non-root runtime, healthchecks, persistent named volumes, and a read-only filesystem under Compose.
+
+### Privacy and trust boundaries
+
+History and session saving are off by default. Bookmarks and enabled history are stored on the current device using Nebula's settings storage; they are not synced to an account. Bookmark exports contain page addresses and should be shared carefully. These controls do **not** provide an isolated private-browsing profile, clear proxied website cookies, hide traffic from the relay operator, or guarantee anonymity.
+
+AI chat keeps API keys and conversations in memory for the current page only, not in browser storage or navigation URLs. Model discovery and chat requests use the selected Wisp-backed transport with HTTPS to the configured API provider; there is no direct-fetch CORS fallback. Use only trusted providers and relay endpoints. Leaving or reloading the chat page clears its key and conversation. Stop ends local waiting and ignores late replies, but the current transport may still finish processing a request at the provider.
+
+To use the chat, open **AI Chat**, get a key from crax-gpt (an account with linked Discord is required for API keys), paste it into the password field, and choose **Load models** or enter a model ID manually. The default API base is `https://gpt.crax.lol/v1`; other OpenAI-compatible HTTPS bases are supported. Nebula's in-memory handling does not control the API provider's own logging or retention policies.
+
+Google Analytics is disabled by default. A deployment can explicitly enable it with `ANALYTICS_ENABLED=true` at build time; the loader still honors Do Not Track and Global Privacy Control. Application fonts are served locally rather than preloaded from Google.
+
+Marketplace writes require a configured PSK that is neither blank nor `CHANGEME`. Plugins execute code and must be trusted; package validation is not a plugin sandbox or security review. The proxy's existing same-origin rewriting and plugin execution architecture still needs a dedicated production security audit.
+
+The Scramjet engine/controller pair remains pinned to the existing compatible versions. The engine currently emits an upstream deprecation warning; migrating that pair to the latest stable release needs separate real-site/browser compatibility testing. These changes do not claim that every website works or that Nebula has been benchmarked ahead of other proxies.
+
+### Development checks
+
+```sh
+pnpm install --frozen-lockfile
+cp config.example.toml config.toml # First setup only; preserve an existing config.
+pnpm test
+pnpm build
+pnpm start
+```
+
+`pnpm test` runs the standalone unit/DOM/backend suite. `pnpm test:proxy-integration` additionally needs the sibling `Space-v2` checkout used by `build/proxyContext.test.mjs`. Tests that inspect generated static SVG output require a preceding `pnpm build:static`.
+
+After an SSR build, run `pnpm test:smoke` to start a temporary local server, check the localized pages, monitoring endpoints, manifest, and proxy runtime assets, then verify clean shutdown. `pnpm audit:prod` reports dependency advisories; a passing build is not a clean security audit. Native source builds need a C/C++ toolchain, Python, and a current `node-gyp` (the Docker builder supplies these). The checked-in SQLite patch adapts its source-extraction helper to the patched tar 8 API; keep `patches/` when packaging or installing this repository.
 ---
 
 ## Contributors
@@ -222,7 +260,7 @@ self.entryFunc = example; //DO NOT run the function here. That will cause errors
 ### Terminal
 
 Prerequisites:
-- Node & npm (pnpm recommended!)
+- Node.js 22.23.4+ & npm (pnpm recommended!)
 - Git
 
 0. Install pnpm
@@ -265,7 +303,17 @@ pnpm start
 ---
 
 ### Docker
-**CURRENTLY DOCKER DOES NOT WORK!! For some reason the docker image doesn't exist in Dockhub**
+
+Build locally when a published image is unavailable or when changing compiled client configuration:
+
+```sh
+docker compose -f docker-compose.build.yml up --build -d
+```
+
+Create and configure `config.toml` first. The build uses it as a BuildKit secret; runtime mounts it read-only. Some frontend values are compiled in, so rebuild with `--no-cache` after changing those settings. The configuration must be readable by UID 1000. `NEBULA_PORT` changes the host port; `NEBULA_BIND_ADDRESS=127.0.0.1` restricts host exposure behind a local reverse proxy.
+
+Compose stores SQLite as `database.sqlite` in `nebula-data` and catalog assets in `nebula-assets`. **Migrate existing data before switching an old deployment to these volumes.** Do not mount a volume over all of `/app`, which would hide the built application. Docker is not available in every development environment; validate the image on your deployment host before production use.
+
 - There are two ways to deploy with docker:
     - [Normal docker](#normal-docker)
     - [Docker Compose](#docker-compose)
@@ -293,7 +341,7 @@ nano config.toml
 
 4. Build the docker image (skip if using prebuilt):
 ```bash
-docker build nebula:latest
+docker build -t nebula:latest .
 ```
 5. Run the docker images:
 

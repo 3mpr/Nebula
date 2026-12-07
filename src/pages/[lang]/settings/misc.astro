@@ -1,12 +1,10 @@
 ---
 import SettingsCard from "@components/settings/SettingsCard.astro";
-import Toast from "@components/toasts/Toast.svelte";
-import ToastWrapper from "@components/toasts/ToastWrapper.svelte";
 import Layout from "@layouts/Layout.astro";
 import SettingsLayout from "@layouts/SettingsLayout.astro";
 import SettingsSection from "@layouts/SettingsSection.astro";
 import { getLangFromUrl, useTranslations, STATIC_PATHS } from "../../../i18n/utils";
-export const getStaticPaths = () => STATIC_PATHS;
+export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: { ...params } }));
 
 const lang = getLangFromUrl(Astro.url);
 const t = useTranslations(lang);
@@ -39,8 +37,10 @@ const t = useTranslations(lang);
             select={{ select: false }}
             both={{ enabled: false }}
         />
+    </div>
     </SettingsSection>
   </SettingsLayout>
+</Layout>
  <script>
     import { EventHandler } from "@utils/events";
     import { navigate } from "astro:transitions/client";

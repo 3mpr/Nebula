@@ -1,3 +1,5 @@
+import { resolveAddress } from "./browserData";
+
 type TType = "success" | "error" | "multiline";
 type ToastPosition = "top" 
     | "top-start"
@@ -109,14 +111,7 @@ class Elements {
     * search("YES", "https://www.google.com/search?q=%s");
 */
 function search(input: string, template: string) {
-    try { return new URL(input).toString() } catch (_) {};
-
-    try {
-        const url = new URL(`http://${input}`);
-        if (url.hostname.includes(".")) return url.toString();
-    } catch (_) {};
-
-    return template.replace("%s", encodeURIComponent(input));
+    return resolveAddress(input, template);
 }
 
 type LogOpts = { type: "normal" | "warn" | "info", bg: boolean, prefix: boolean } | { type: "error", bg: boolean, prefix: boolean, throw: boolean }

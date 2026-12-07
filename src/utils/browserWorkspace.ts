@@ -1,0 +1,445 @@
+import type { Controller, Frame } from "@mercuryworkshop/scramjet-controller";
+import { defaultStore } from "./storage";
+import { SearchEngines, SettingsVals } from "./values";
+import { waitForProxyController } from "./proxyContext-ready";
+import {
+    MAX_BOOKMARKS, MAX_HISTORY, MAX_TABS, readBrowserData, resolveAddress, savedPages, webUrl,
+    type BrowserData, type SavedPage,
+} from "./browserData";
+
+interface BrowserTab {
+    id: string;
+    url: string;
+    title: string;
+    frame?: Frame;
+    iframe?: HTMLIFrameElement;
+    attempt: number;
+}
+
+const STORAGE_KEY = "browserWorkspace";
+
+export function defineBrowserWorkspace(): void {
+    if (customElements.get("nebula-browser")) return;
+
+    class BrowserWorkspace extends HTMLElement {
+        private tabs: BrowserTab[] = [];
+        private activeId = "";
+        private data: BrowserData = readBrowserData(null);
+        private restorable: SavedPage[] = [];
+        private library: "bookmarks" | "history" = "bookmarks";
+        private events = new AbortController();
+        private interval?: ReturnType<typeof setInterval>;
+        private persistQueue: Promise<unknown> = Promise.resolve();
+
+        private element<T extends HTMLElement>(selector: string): T {
+            return this.querySelector<T>(selector)!;
+        }
+
+        connectedCallback(): void {
+            this.events = new AbortController();
+            void this.start();
+        }
+
+        disconnectedCallback(): void {
+            this.events.abort();
+            clearInterval(this.interval);
+            for (const tab of this.tabs) this.dispose(tab);
+            this.tabs = [];
+        }
+
+        private async start(): Promise<void> {
+            const signal = this.events.signal;
+            try {
+                this.data = readBrowserData(await defaultStore.getVal(STORAGE_KEY));
+            } catch {
+                this.status("Device storage is unavailable. This workspace can still browse without saving.");
+            }
+            if (signal.aborted) return;
+            this.restorable = [...this.data.session];
+            this.element("[data-restore]").hidden = this.restorable.length === 0;
+            this.element<HTMLInputElement>("[data-save-visits]").checked = this.data.saveVisits;
+            this.newTab();
+            this.addEventListener("click", (event) => this.handleClick(event), { signal });
+            this.element("[data-address-form]").addEventListener("submit", (event) => {
+                event.preventDefault();
+                void this.navigate(this.element<HTMLInputElement>("[data-address]").value);
+            }, { signal });
+            this.element("[data-filter]").addEventListener("input", () => this.renderLibrary(), { signal });
+            this.element<HTMLInputElement>("[data-save-visits]").addEventListener("change", (event) => {
+                this.data.saveVisits = (event.target as HTMLInputElement).checked;
+                if (!this.data.saveVisits) {
+                    this.data.history = [];
+                    this.data.session = [];
+                    this.restorable = [];
+                    this.element("[data-restore]").hidden = true;
+                }
+                this.persist();
+                this.renderLibrary();
+                this.status(this.data.saveVisits ? "History and session saving enabled on this device." : "Saved history and sessions removed. New visits will not be saved.");
+            }, { signal });
+            this.element<HTMLInputElement>("[data-import]").addEventListener("change", (event) => {
+                void this.importBookmarks(event.target as HTMLInputElement);
+            }, { signal });
+            this.element("[data-tabs]").addEventListener("keydown", (event) => this.tabKeys(event as KeyboardEvent), { signal });
+            window.addEventListener("online", () => this.network(), { signal });
+            window.addEventListener("offline", () => this.network(), { signal });
+            this.network();
+            this.interval = setInterval(() => {
+                for (const tab of this.tabs) this.syncFrame(tab);
+            }, 1500);
+            // Explicit browser links (for example, the AI partner CTA) use the
+            // same proxied navigation path as the address bar, never a raw src.
+            const destination = new URLSearchParams(window.location.search).get("url");
+            if (destination !== null) {
+                const url = webUrl(destination);
+                if (url) void this.navigate(url);
+                else this.status("This browser link is invalid. Use an HTTP or HTTPS address without embedded credentials.");
+            }
+        }
+
+        private active(): BrowserTab | undefined {
+            return this.tabs.find((tab) => tab.id === this.activeId);
+        }
+
+        private status(message: string): void {
+            this.element("[data-status]").textContent = message;
+        }
+
+        private network(): void {
+            this.element("[data-network]").textContent = navigator.onLine ? "Online" : "Offline";
+            if (!navigator.onLine) this.status("You are offline. Saved bookmarks are available; web pages need a connection.");
+        }
+
+        private newTab(): BrowserTab | undefined {
+            if (this.tabs.length >= MAX_TABS) {
+                this.status(`Up to ${MAX_TABS} tabs can be open. Close a tab to add another.`);
+                return;
+            }
+            const tab: BrowserTab = { id: crypto.randomUUID(), title: "New tab", url: "", attempt: 0 };
+            this.tabs.push(tab);
+            this.select(tab.id);
+            return tab;
+        }
+
+        private select(id: string): void {
+            this.activeId = id;
+            const active = this.active();
+            for (const tab of this.tabs) if (tab.iframe) tab.iframe.hidden = tab !== active;
+            this.element("[data-empty]").hidden = !!active?.iframe;
+            this.element<HTMLInputElement>("[data-address]").value = active?.url ?? "";
+            this.renderTabs();
+            this.updateBookmark();
+        }
+
+        private renderTabs(): void {
+            const root = this.element("[data-tabs]");
+            const focusedId = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>('[role="tab"]')?.dataset.id;
+            root.replaceChildren();
+            for (const tab of this.tabs) {
+                const wrapper = document.createElement("div");
+                wrapper.className = "workspace-tab";
+                const select = document.createElement("button");
+                select.type = "button";
+                select.setAttribute("role", "tab");
+                select.setAttribute("aria-selected", String(tab.id === this.activeId));
+                select.setAttribute("aria-controls", "workspace-stage");
+                select.tabIndex = tab.id === this.activeId ? 0 : -1;
+                select.dataset.action = "select-tab";
+                select.dataset.id = tab.id;
+                select.textContent = tab.title;
+                select.title = tab.url || tab.title;
+                const close = document.createElement("button");
+                close.type = "button";
+                close.dataset.action = "close-tab";
+                close.dataset.id = tab.id;
+                close.setAttribute("aria-label", `Close ${tab.title}`);
+                close.textContent = "×";
+                wrapper.append(select, close);
+                root.append(wrapper);
+            }
+            if (focusedId) root.querySelector<HTMLElement>(`[data-id="${focusedId}"][role="tab"]`)?.focus();
+        }
+
+        private tabKeys(event: KeyboardEvent): void {
+            const target = (event.target as HTMLElement).closest<HTMLElement>('[role="tab"]');
+            if (!target || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+            event.preventDefault();
+            const index = this.tabs.findIndex((tab) => tab.id === target.dataset.id);
+            const next = event.key === "Home" ? 0 : event.key === "End" ? this.tabs.length - 1
+                : (index + (event.key === "ArrowRight" ? 1 : -1) + this.tabs.length) % this.tabs.length;
+            this.select(this.tabs[next].id);
+            this.element<HTMLElement>('[role="tab"][aria-selected="true"]').focus();
+        }
+
+        private async runtime(): Promise<Controller> {
+            const controller = await waitForProxyController(window) as Controller;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+                await Promise.race([
+                    controller.wait(),
+                    new Promise<never>((_, reject) => {
+                        timer = setTimeout(() => reject(new Error("Proxy startup timed out. Check your connection and proxy settings, then try again.")), 15000);
+                    }),
+                ]);
+            } finally {
+                clearTimeout(timer);
+            }
+            return controller;
+        }
+
+        private async navigate(input: string, target = this.active()): Promise<void> {
+            if (!target) return;
+            const attempt = ++target.attempt;
+            try {
+                const engine = await defaultStore.getVal(SettingsVals.proxy.searchEngine).catch(() => null);
+                const template = engine && Object.prototype.hasOwnProperty.call(SearchEngines, engine) ? SearchEngines[engine] : SearchEngines.ddg;
+                const url = resolveAddress(input, template);
+                this.status("Connecting…");
+                const controller = await this.runtime();
+                if (!this.isConnected || target.attempt !== attempt || !this.tabs.includes(target)) return;
+                if (!target.iframe) {
+                    const iframe = document.createElement("iframe");
+                    iframe.title = "Proxied web page";
+                    iframe.referrerPolicy = "no-referrer";
+                    iframe.allowFullscreen = true;
+                    target.iframe = iframe;
+                    target.frame = controller.createFrame(iframe);
+                    iframe.addEventListener("load", () => {
+                        this.syncFrame(target);
+                        if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
+                    }, { signal: this.events.signal });
+                    this.element("[data-stage]").append(iframe);
+                }
+                target.url = url;
+                target.title = new URL(url).hostname;
+                target.frame!.go(url);
+                this.record(target);
+                this.select(this.activeId);
+            } catch (error) {
+                if (this.isConnected && target.attempt === attempt) this.status(error instanceof Error ? error.message : "Could not open this page. Try again.");
+            }
+        }
+
+        private syncFrame(tab: BrowserTab): void {
+            if (!tab.iframe || !tab.frame) return;
+            try {
+                const location = new URL(tab.iframe.contentWindow!.location.href);
+                if (location.origin !== window.location.origin || !location.pathname.startsWith(tab.frame.prefix)) return;
+                const url = webUrl(tab.frame.controller.config.codec.decode(location.pathname.slice(tab.frame.prefix.length)) + location.search + location.hash);
+                if (!url) return;
+                const title = tab.iframe.contentDocument?.title?.trim().slice(0, 200) || new URL(url).hostname;
+                if (url === tab.url && title === tab.title) return;
+                const changedUrl = url !== tab.url;
+                tab.url = url;
+                tab.title = title;
+                tab.iframe.title = `${title} — proxied web page`;
+                if (this.active() === tab && document.activeElement !== this.element("[data-address]")) {
+                    this.element<HTMLInputElement>("[data-address]").value = url;
+                }
+                this.renderTabs();
+                this.updateBookmark();
+                if (changedUrl) this.record(tab);
+                else this.persist();
+            } catch {
+                // Cross-origin/error pages are not readable; keep the last verified address.
+            }
+        }
+
+        private record(tab: BrowserTab): void {
+            if (this.data.saveVisits && tab.url) {
+                this.data.history = savedPages([{ url: tab.url, title: tab.title, visitedAt: Date.now() }, ...this.data.history], MAX_HISTORY);
+            }
+            this.persist();
+        }
+
+        private persist(): void {
+            this.data.session = this.data.saveVisits ? this.tabs.filter((tab) => tab.url).map((tab) => ({ url: tab.url, title: tab.title, visitedAt: Date.now() })) : [];
+            const serialized = JSON.stringify(this.data);
+            // Serialize writes so a slower old snapshot cannot overwrite a newer one.
+            this.persistQueue = this.persistQueue.catch(() => {}).then(() => defaultStore.setVal(STORAGE_KEY, serialized)).catch(() => {
+                if (this.isConnected) this.status("Changes could not be saved on this device. Browsing is still available.");
+            });
+        }
+
+        private dispose(tab: BrowserTab): void {
+            tab.attempt++;
+            if (tab.frame) {
+                const frames = tab.frame.controller.frames;
+                const index = frames.indexOf(tab.frame);
+                if (index !== -1) frames.splice(index, 1);
+            }
+            tab.iframe?.remove();
+        }
+
+        private updateBookmark(): void {
+            const tab = this.active();
+            const button = this.element<HTMLButtonElement>('[data-action="bookmark"]');
+            const saved = !!tab?.url && this.data.bookmarks.some((page) => page.url === tab.url);
+            button.disabled = !tab?.url;
+            button.setAttribute("aria-pressed", String(saved));
+            button.setAttribute("aria-label", saved ? "Remove bookmark for this page" : "Bookmark this page");
+            button.textContent = saved ? "★" : "☆";
+        }
+
+        private toggleBookmark(): void {
+            const tab = this.active();
+            if (!tab?.url) return;
+            const exists = this.data.bookmarks.some((page) => page.url === tab.url);
+            if (exists) this.data.bookmarks = this.data.bookmarks.filter((page) => page.url !== tab.url);
+            else {
+                if (this.data.bookmarks.length >= MAX_BOOKMARKS) {
+                    this.status(`You can save up to ${MAX_BOOKMARKS} bookmarks. Remove one first.`);
+                    return;
+                }
+                this.data.bookmarks.unshift({ url: tab.url, title: tab.title, visitedAt: Date.now() });
+            }
+            this.persist();
+            this.updateBookmark();
+            this.renderLibrary();
+            this.status(exists ? "Bookmark removed." : "Bookmark saved on this device.");
+        }
+
+        private showLibrary(kind: "bookmarks" | "history"): void {
+            this.library = kind;
+            this.element("[data-library]").hidden = false;
+            this.element<HTMLInputElement>("[data-filter]").value = "";
+            this.renderLibrary();
+            this.element<HTMLInputElement>("[data-filter]").focus();
+            this.libraryExpanded();
+        }
+
+        private libraryExpanded(): void {
+            for (const kind of ["bookmarks", "history"]) {
+                this.element(`[data-action="${kind}"]`).setAttribute("aria-expanded", String(!this.element("[data-library]").hidden && kind === this.library));
+            }
+        }
+
+        private renderLibrary(): void {
+            this.element("[data-library-title]").textContent = this.library === "bookmarks" ? "Bookmarks" : "History";
+            const query = this.element<HTMLInputElement>("[data-filter]").value.trim().toLocaleLowerCase();
+            const pages = this.data[this.library].filter((page) => `${page.title} ${page.url}`.toLocaleLowerCase().includes(query));
+            const root = this.element("[data-library-items]");
+            root.replaceChildren();
+            if (!pages.length) {
+                const empty = document.createElement("li");
+                empty.textContent = query ? "No matching saved pages." : this.library === "history" && !this.data.saveVisits ? "History saving is off." : "No saved pages yet.";
+                root.append(empty);
+            }
+            for (const page of pages) {
+                const item = document.createElement("li");
+                const open = document.createElement("button");
+                open.type = "button";
+                open.dataset.action = "open-page";
+                open.dataset.url = page.url;
+                const title = document.createElement("span");
+                title.textContent = page.title || new URL(page.url).hostname;
+                const url = document.createElement("small");
+                url.textContent = page.url;
+                open.append(title, url);
+                item.append(open);
+                const remove = document.createElement("button");
+                remove.type = "button";
+                remove.dataset.action = "remove-page";
+                remove.dataset.url = page.url;
+                remove.textContent = "×";
+                remove.setAttribute("aria-label", `Remove ${page.title || page.url}`);
+                item.append(remove);
+                root.append(item);
+            }
+        }
+
+        private async importBookmarks(input: HTMLInputElement): Promise<void> {
+            try {
+                const file = input.files?.[0];
+                if (!file) return;
+                if (file.size > 1_000_000) throw new Error("Choose a bookmark JSON file smaller than 1 MB.");
+                const value = JSON.parse(await file.text());
+                if (!value || value.version !== 1 || !Array.isArray(value.bookmarks)) throw new Error("This is not a supported Nebula bookmark export.");
+                const imported = savedPages(value.bookmarks, MAX_BOOKMARKS);
+                if (!imported.length) throw new Error("No valid HTTP(S) bookmarks were found in this file.");
+                this.data.bookmarks = savedPages([...this.data.bookmarks, ...imported], MAX_BOOKMARKS);
+                this.persist();
+                this.updateBookmark();
+                this.renderLibrary();
+                this.status(`Bookmarks imported. ${this.data.bookmarks.length} saved in total (limit ${MAX_BOOKMARKS}).`);
+            } catch (error) {
+                this.status(error instanceof Error ? error.message : "Bookmarks could not be imported.");
+            } finally {
+                input.value = "";
+            }
+        }
+
+        private exportBookmarks(): void {
+            const blob = new Blob([JSON.stringify({ version: 1, bookmarks: this.data.bookmarks }, null, 2)], { type: "application/json" });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = "nebula-bookmarks.json";
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            this.status("Bookmark export prepared. It includes saved page addresses; share it carefully.");
+        }
+
+        private handleClick(event: MouseEvent): void {
+            const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action]");
+            if (!target || !this.contains(target)) return;
+            const action = target.dataset.action;
+            const tab = this.active();
+            if (action === "new-tab") {
+                this.newTab();
+                this.element<HTMLInputElement>("[data-address]").focus();
+            } else if (action === "select-tab") this.select(target.dataset.id!);
+            else if (action === "close-tab") {
+                const index = this.tabs.findIndex((item) => item.id === target.dataset.id);
+                if (index < 0) return;
+                this.dispose(this.tabs[index]);
+                this.tabs.splice(index, 1);
+                if (!this.tabs.length) this.newTab();
+                else this.select(this.active() ? this.activeId : this.tabs[Math.min(index, this.tabs.length - 1)].id);
+                this.persist();
+                this.element<HTMLElement>('[role="tab"][aria-selected="true"]').focus();
+            } else if (action === "back" || action === "forward" || action === "reload") {
+                try { tab?.frame?.[action](); } catch { this.status("This page could not be navigated. Try entering its address again."); }
+            } else if (action === "focus-address") this.element<HTMLInputElement>("[data-address]").focus();
+            else if (action === "bookmark") this.toggleBookmark();
+            else if (action === "bookmarks" || action === "history") this.showLibrary(action);
+            else if (action === "close-library") {
+                this.element("[data-library]").hidden = true;
+                this.libraryExpanded();
+                this.element(`[data-action="${this.library}"]`).focus();
+            } else if (action === "open-page") {
+                void this.navigate(target.dataset.url!);
+                this.element("[data-library]").hidden = true;
+                this.libraryExpanded();
+            } else if (action === "remove-page") {
+                this.data[this.library] = this.data[this.library].filter((page) => page.url !== target.dataset.url);
+                this.persist();
+                this.updateBookmark();
+                this.renderLibrary();
+            } else if (action === "clear-history") {
+                this.data.history = [];
+                this.persist();
+                this.renderLibrary();
+                this.status("Saved history cleared. Open tabs and bookmarks were kept.");
+            } else if (action === "restore") {
+                const pages = this.restorable;
+                this.restorable = [];
+                this.element("[data-restore]").hidden = true;
+                for (const page of pages) {
+                    const destination = this.tabs.length === 1 && !this.active()?.url ? this.active() : this.newTab();
+                    if (destination) {
+                        // Set the destination immediately so subsequent restores use distinct tabs.
+                        destination.url = page.url;
+                        void this.navigate(page.url, destination);
+                    }
+                }
+            } else if (action === "dismiss-restore") {
+                this.restorable = [];
+                this.element("[data-restore]").hidden = true;
+                this.persist();
+            } else if (action === "export") this.exportBookmarks();
+        }
+    }
+
+    customElements.define("nebula-browser", BrowserWorkspace);
+}

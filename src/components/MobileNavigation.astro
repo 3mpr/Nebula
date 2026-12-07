@@ -7,12 +7,18 @@ const t = useTranslations(lang);
 import { MARKETPLACE_ENABLED } from "astro:env/client";
 ---
 
-<div class="h-full mt-16 flex w-full flex-col justify-evenly bg-navbar-color m-auto" id="mobilenav">
+<nav class="h-full mt-16 flex w-full flex-col justify-evenly bg-navbar-color m-auto" id="mobilenav" aria-label="Main navigation">
   <HeaderButton text={t("header.home")} route={`/${lang}/`}>
     <Icon
       name="ph:house-bold"
       class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color md:h-6 md:w-6"
     />
+  </HeaderButton>
+  <HeaderButton text="Browser" route={`/${lang}/browser/`}>
+    <Icon name="ph:browser" class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color" />
+  </HeaderButton>
+  <HeaderButton text="AI Chat" route={`/${lang}/ai/`}>
+    <Icon name="ph:chat-circle-dots" class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color" />
   </HeaderButton>
   <HeaderButton text={t("header.games")} route={`/${lang}/games/`}>
     <Icon
@@ -37,13 +43,13 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
         />
     </HeaderButton>
   }
-  <HeaderButton text={t("header.morelinks")}>
+  <HeaderButton text={t("header.morelinks")} route="https://discord.gg/g6aHY2Ufhx">
     <Icon
       name="ph:link-bold"
       class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color md:h-6 md:w-6"
     />
   </HeaderButton>
-</div>
+</nav>
 <style is:global>
     #mobilenav {
         -webkit-transition-duration: 600ms;
@@ -68,19 +74,24 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
             { type: 'id', val: 'mobilenavwrapper' },
             { type: 'id', val: 'mobilenav' }
         ]);
-        const trigger = Elements.exists<HTMLDivElement>(await els.next());
+        const trigger = Elements.exists<HTMLButtonElement>(await els.next());
         const rightCaret = Elements.exists<SVGElement>(await els.next());
         const hamburgerMenu = Elements.exists<SVGElement>(await els.next());
         const wrapper = Elements.exists<HTMLDivElement>(await els.next());
         const mnm = Elements.exists<HTMLDivElement>(await els.next());
         let isOpen = false;
+        wrapper.inert = true;
+        wrapper.setAttribute("aria-hidden", "true");
         Elements.attachEvent(trigger, "click", async () => {
-            console.log(isOpen); 
             if (isOpen) {
                 rightCaret.style.display = "none";
                 hamburgerMenu.style.display = "block"; 
                 mnm.style.transform = "translateX(100%)";
                 wrapper.style.transform = "translateX(100%)";
+                wrapper.inert = true;
+                wrapper.setAttribute("aria-hidden", "true");
+                trigger.setAttribute("aria-expanded", "false");
+                trigger.setAttribute("aria-label", "Open navigation");
                 isOpen = false;
             }
             else { 
@@ -89,7 +100,17 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
                 mnm.style.display = "flex";
                 mnm.style.transform = "translateX(0%)";
                 wrapper.style.transform = "translateX(0%)";
+                wrapper.inert = false;
+                wrapper.setAttribute("aria-hidden", "false");
+                trigger.setAttribute("aria-expanded", "true");
+                trigger.setAttribute("aria-label", "Close navigation");
                 isOpen = true;
+            }
+        });
+        wrapper.addEventListener("keydown", (event) => {
+            if (event.key === "Escape" && isOpen) {
+                trigger.click();
+                trigger.focus();
             }
         });
     }

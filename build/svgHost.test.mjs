@@ -14,6 +14,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 import { JSDOM } from 'jsdom';
 import { createSvgHost } from './svgHost.ts';
+import { partnerBrowserUrl } from '../src/utils/aiPartner.ts';
 import {
 	buildStaticSvg,
 	buildLocalizedStaticSvg,
@@ -207,6 +208,29 @@ test('root standalone SVG prefixes localized navigation links with the selected 
 	assert.match(svg, /href="\.\/en_US\/games\/index\.svg"/);
 	assert.match(svg, /href="\.\/en_US\/index\.svg"/);
 	assert.match(svg, /href="\.\/app\.css"/);
+});
+
+test('AI partner handoffs preserve their destination in package-local SVG browser links', () => {
+	for (const lang of ['en_US', 'jp']) {
+		const svg = buildLocalizedStaticSvg(
+			`<html><body><a href="${partnerBrowserUrl(lang)}" target="_blank" rel="noopener noreferrer">Get a free API key</a></body></html>`,
+			`${lang}/ai/index.html`
+		);
+		parseSvg(svg);
+		const dom = new JSDOM(svg, {
+			contentType: 'image/svg+xml',
+			url: `https://cdn.example/nebula/${lang}/ai/index.svg`
+		});
+		try {
+			const anchor = dom.window.document.querySelector('a');
+			const destination = new URL(anchor.href);
+			assert.equal(destination.pathname, `/nebula/${lang}/browser/index.svg`);
+			assert.equal(destination.searchParams.get('url'), 'https://gpt.crax.lol');
+			assert.equal(anchor.target, '_blank');
+		} finally {
+			dom.window.close();
+		}
+	}
 });
 
 test('root SVG rewrites minified cross-locale and previously rehosted routes without directory navigation', () => {

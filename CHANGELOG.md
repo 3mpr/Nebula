@@ -1,3 +1,18 @@
+# Unreleased — browser workspace and deployment modernization
+
+- Added a localized browser workspace with 12 tabs, back/forward/reload, local bookmarks, JSON import/export, opt-in history, and explicit session restore.
+- Improved omnibox keyboard/IME accessibility, debouncing, stale-response guards, input validation, and retry feedback.
+- Added Wisp endpoint validation and optional WebSocket handshake diagnostics.
+- Added installable web-app metadata and 192/512 px icons; no offline-proxy guarantee.
+- Added accessible settings navigation, mobile menu controls, catalog filters, and loading/empty/retry states.
+- Made analytics opt-in, respected browser privacy signals, and removed remote font preloads.
+- Loaded proxy transports on demand and copied only browser runtime assets rather than declaration trees and duplicate bundles.
+- Hardened marketplace write authentication, metadata and path validation, upload limits, partial-upload cleanup, pagination, and conflict responses.
+- Added liveness/readiness probes, correct awaited DB seeding, shutdown handling, and unsupported-WebSocket rejection.
+- Reworked Docker/Compose with multi-stage non-root builds, production dependencies, healthchecks, read-only runtime, and persistent volumes. Existing data must be migrated before replacing an old deployment.
+- Added standalone unit/DOM/backend tests and made the combined build wait for server compilation.
+- Updated framework/integration dependencies; Node.js 22.23.4+ is required.
+
 # v10.0.0
 
 - Nebula V10! Major release:

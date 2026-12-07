@@ -1,7 +1,7 @@
 ---
 import Layout from "@layouts/Layout.astro";
 import { getLangFromUrl, STATIC_PATHS } from "../../../i18n/utils";
-export const getStaticPaths = () => STATIC_PATHS;
+export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: { ...params } }));
 const lang = getLangFromUrl(Astro.url);
 ---
 
@@ -18,15 +18,102 @@ const lang = getLangFromUrl(Astro.url);
         plugins.
       </p>
     </div>
+    <form
+      id="catalog-search"
+      role="search"
+      aria-label="Filter catalog packages"
+      aria-describedby="catalog-filter-help"
+      class="w-full max-w-5xl px-6 mt-8 text-text-color"
+    >
+      <fieldset
+        id="catalog-filters"
+        disabled
+        class="flex flex-col sm:flex-row gap-4 sm:items-end"
+      >
+        <legend class="sr-only">Search and filter packages on this page</legend>
+        <div class="flex-1">
+          <label for="catalog-query" class="block mb-2 font-semibold">
+            Search this page
+          </label>
+          <input
+            id="catalog-query"
+            name="q"
+            type="search"
+            placeholder="Title, author, description, or tag"
+            aria-controls="catalog-cards"
+            aria-describedby="catalog-filter-help"
+            class="w-full rounded-lg border border-input-border-color bg-input text-input-text px-4 py-3 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+          />
+        </div>
+        <div>
+          <label for="catalog-type" class="block mb-2 font-semibold">
+            Package type
+          </label>
+          <select
+            id="catalog-type"
+            name="type"
+            aria-controls="catalog-cards"
+            aria-describedby="catalog-filter-help"
+            class="w-full rounded-lg border border-input-border-color bg-input text-input-text px-4 py-3 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+          >
+            <option value="all">All types</option>
+            <option value="theme">Themes</option>
+            <option value="plugin">Plugins (all kinds)</option>
+          </select>
+        </div>
+        <button
+          id="catalog-clear"
+          type="button"
+          disabled
+          class="rounded-lg bg-navbar-color px-4 py-3 font-semibold disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+        >Clear filters</button>
+      </fieldset>
+      <p id="catalog-filter-help" class="mt-3 text-sm">
+        Results update as you type. Filters apply only to the current page, not the
+        entire catalog, and stay applied when you change pages.
+      </p>
+    </form>
+    <p
+      id="catalog-status"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+      class="px-6 mt-4 text-sm text-text-color text-center"
+    >Loading catalog…</p>
+    <button
+      id="catalog-retry"
+      type="button"
+      hidden
+      class="mt-4 rounded-lg bg-navbar-color px-4 py-3 text-text-color focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+    >Retry loading</button>
     <div
       id="catalog-cards"
-      class="text-2xl font-roboto font-bold text-text-color p-10"
+      role="region"
+      aria-label="Catalog packages"
+      aria-busy="true"
+      class="w-full flex flex-row gap-6 flex-wrap justify-center px-6 py-8"
       data-lang={lang}
     >
-      Loading catalog…
     </div>
-    <div id="catalog-pagination" class="flex flex-row pb-8 gap-4 font-roboto">
+    <div id="catalog-empty" hidden class="px-6 pb-8 text-center text-text-color">
+      <h2 id="catalog-empty-title" class="text-xl font-semibold">
+        No matches on this page
+      </h2>
+      <p id="catalog-empty-help" class="mt-2">
+        Try a different search, clear the filters, or browse another page.
+      </p>
     </div>
+    <nav
+      id="catalog-pagination"
+      aria-label="Catalog pages"
+      class="flex flex-row flex-wrap justify-center px-6 pb-8 gap-2 font-roboto"
+    >
+    </nav>
+    <noscript>
+      <p class="px-6 pb-8 text-text-color">
+        Enable JavaScript to load and search the catalog.
+      </p>
+    </noscript>
   </div>
 </Layout>
 <script>
@@ -53,34 +140,31 @@ const lang = getLangFromUrl(Astro.url);
     );
 
   const currentPage = (): number => {
-    const p = parseInt(new URLSearchParams(location.search).get("page") || "1");
-    return Number.isFinite(p) && p > 0 ? p : 1;
+    const p = Number(new URLSearchParams(location.search).get("page") || "1");
+    return Number.isSafeInteger(p) && p > 0 && p <= 1_000_000 ? p : 1;
   };
 
-  const renderCards = (lang: string, assets: Record<string, Asset>) => {
-    const root = document.getElementById("catalog-cards")!;
-    const names = Object.keys(assets || {});
-    if (names.length === 0) {
-      root.textContent = "No packages found.";
-      return;
-    }
-    root.classList.remove("p-10");
-    root.innerHTML = `<div class="flex flex-row gap-6 flex-wrap justify-center">${names
-      .map((pName) => {
-        const a = assets[pName];
+  const renderCards = (
+    root: HTMLElement,
+    lang: string,
+    assets: [string, Asset][],
+  ) => {
+    root.innerHTML = assets
+      .map(([pName, a]) => {
         const type =
           a.type === "plugin-page" || a.type === "plugin-sw" ? "plugin" : a.type;
-        const tags = (a.tags || [])
+        const tags = (Array.isArray(a.tags) ? a.tags : [])
           .map(
             (t) =>
               `<p class="bg-navbar-text-color text-navbar-color font-bold px-3 py-1 rounded-md text-center">${esc(t)}</p>`,
           )
           .join("");
-        return `<a href="/${esc(lang)}/catalog/package/?pkg=${encodeURIComponent(pName)}">
+        return `<a data-catalog-card href="/${esc(lang)}/catalog/package/?pkg=${esc(encodeURIComponent(pName))}" class="rounded-3xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-text-color">
           <div class="bg-navbar-color w-64 rounded-3xl shadow-lg overflow-hidden transition-transform duration-300 hover:scale-105 text-text-color">
             <img data-catalog-src="${esc(`/packages/${pName}/${a.image}`)}" alt="${esc(a.title)}" class="w-full h-40 object-cover bg-navbar-text-color/10" />
-            <div class="p-6 text-sm">
-              <p class="font-semibold text-2xl mb-2">${esc(a.title)}</p>
+            <div class="p-6 text-sm break-words">
+              <h2 class="font-semibold text-2xl mb-2">${esc(a.title)}</h2>
+              <p class="mb-2">By ${esc(a.author)}</p>
               <p class="mb-4">${esc(a.description)}</p>
               <div class="flex flex-wrap gap-2 mb-4 w-full">${tags}</div>
               <p><strong>Version: </strong>${esc(a.version)}</p>
@@ -89,39 +173,169 @@ const lang = getLangFromUrl(Astro.url);
           </div>
         </a>`;
       })
-      .join("")}</div>`;
+      .join("");
     // Proxy each card image through the transport (blob: URL) so cross-origin
     // catalog images aren't blocked by COEP.
     void applyCatalogMedia(root);
   };
 
-  const renderPagination = (lang: string, page: number, pages: number) => {
+  const renderPagination = (
+    lang: string,
+    page: number,
+    pages: number,
+    query: string,
+    type: string,
+  ) => {
     const root = document.getElementById("catalog-pagination")!;
-    const link = (n: number, label: string, active = false) =>
-      `<a href="/${esc(lang)}/catalog/?page=${n}" class="w-8 h-8 ${active ? "bg-lighter" : "bg-navbar-color"} items-center text-center content-center text-text-color rounded-md">${esc(label)}</a>`;
+    const link = (n: number, label: string, active = false) => {
+      const params = new URLSearchParams({ page: String(n) });
+      if (query) params.set("q", query);
+      if (type !== "all") params.set("type", type);
+      const accessibleLabel = label === String(n) ? `Page ${n}` : `${label} page (${n})`;
+      return `<a href="/${esc(lang)}/catalog/?${esc(params.toString())}" aria-label="${esc(accessibleLabel)}" ${active ? 'aria-current="page"' : ""} class="min-w-9 h-9 px-3 inline-flex items-center justify-center ${active ? "bg-lighter" : "bg-navbar-color"} text-text-color rounded-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color">${esc(label)}</a>`;
+    };
     const parts: string[] = [];
-    if (page > 2) parts.push(link(1, "1"));
-    if (page - 1 > 0) parts.push(link(page - 1, String(page - 1)));
-    parts.push(link(page, String(page), true));
-    if (page + 1 < pages) parts.push(link(page + 1, String(page + 1)));
-    if (page !== pages && pages > 0) parts.push(link(pages, String(pages)));
+    if (page > 1) parts.push(link(Math.min(page - 1, pages), "Previous"));
+    const numbers = [...new Set([1, page - 1, page, page + 1, pages])]
+      .filter((n) => n > 0 && n <= pages)
+      .sort((a, b) => a - b);
+    numbers.forEach((n, index) => {
+      if (index > 0 && n - numbers[index - 1] > 1) {
+        parts.push('<span aria-hidden="true" class="px-1 text-text-color">…</span>');
+      }
+      parts.push(link(n, String(n), n === page));
+    });
+    if (page < pages) parts.push(link(page + 1, "Next"));
     root.innerHTML = parts.join("");
   };
 
   const load = async () => {
     const root = document.getElementById("catalog-cards");
-    if (!root) return;
+    if (!root || root.dataset.initialized) return;
+    root.dataset.initialized = "true";
     const lang = root.getAttribute("data-lang") || "en_US";
     const page = currentPage();
-    try {
-      const res = await catalogFetch(`/api/catalog-assets?page=${page}`);
-      const data = await res.json();
-      renderCards(lang, data.assets || {});
-      renderPagination(lang, page, parseInt(data.pages) || 1);
-    } catch (e) {
-      root.textContent = "Failed to load the catalog.";
-      console.error("[catalog] load failed", e);
-    }
+    const form = document.getElementById("catalog-search") as HTMLFormElement;
+    const filters = document.getElementById(
+      "catalog-filters",
+    ) as HTMLFieldSetElement;
+    const search = document.getElementById("catalog-query") as HTMLInputElement;
+    const type = document.getElementById("catalog-type") as HTMLSelectElement;
+    const clear = document.getElementById("catalog-clear") as HTMLButtonElement;
+    const retry = document.getElementById("catalog-retry") as HTMLButtonElement;
+    const status = document.getElementById("catalog-status")!;
+    const empty = document.getElementById("catalog-empty")!;
+    const emptyTitle = document.getElementById("catalog-empty-title")!;
+    const emptyHelp = document.getElementById("catalog-empty-help")!;
+    const params = new URLSearchParams(location.search);
+    search.value = params.get("q") || "";
+    const initialType = params.get("type");
+    type.value =
+      initialType === "theme" || initialType === "plugin" ? initialType : "all";
+
+    let pages = 1;
+    let packages: {
+      card: HTMLAnchorElement;
+      searchText: string;
+      type: Asset["type"];
+    }[] = [];
+
+    const applyFilters = (updateUrl = false) => {
+      const query = search.value.trim();
+      const normalizedQuery = query.toLocaleLowerCase();
+      let visible = 0;
+      packages.forEach((pkg) => {
+        const matchesType =
+          type.value === "all" ||
+          (type.value === "theme"
+            ? pkg.type === "theme"
+            : pkg.type === "plugin-page" || pkg.type === "plugin-sw");
+        const matches = matchesType && pkg.searchText.includes(normalizedQuery);
+        // Keep the original cards and proxied media instead of rebuilding them.
+        pkg.card.hidden = !matches;
+        if (matches) visible++;
+      });
+      clear.disabled = !query && type.value === "all";
+      empty.hidden = visible > 0;
+      emptyTitle.textContent = packages.length
+        ? "No matches on this page"
+        : "No packages on this page";
+      emptyHelp.textContent = packages.length
+        ? "Try a different search, clear the filters, or browse another page."
+        : pages === 1 && page === 1
+          ? "The catalog has no packages yet. Check back soon."
+          : "Choose another page below to continue browsing the catalog.";
+      status.textContent =
+        page <= pages
+          ? `${visible} of ${packages.length} packages shown on page ${page} of ${pages}.`
+          : `No packages on page ${page}. The catalog has ${pages} ${pages === 1 ? "page" : "pages"}.`;
+      renderPagination(lang, page, pages, query, type.value);
+
+      if (updateUrl) {
+        const url = new URL(location.href);
+        if (query) url.searchParams.set("q", query);
+        else url.searchParams.delete("q");
+        if (type.value !== "all") url.searchParams.set("type", type.value);
+        else url.searchParams.delete("type");
+        // Preserve Astro's history state while making filters bookmarkable.
+        history.replaceState(history.state, "", url);
+      }
+    };
+
+    form.addEventListener("submit", (event) => event.preventDefault());
+    search.addEventListener("input", () => applyFilters(true));
+    type.addEventListener("change", () => applyFilters(true));
+    clear.addEventListener("click", () => {
+      search.value = "";
+      type.value = "all";
+      applyFilters(true);
+      search.focus();
+    });
+
+    const fetchAssets = async () => {
+      retry.hidden = true;
+      filters.disabled = true;
+      root.setAttribute("aria-busy", "true");
+      status.textContent = "Loading catalog…";
+      try {
+        const res = await catalogFetch(`/api/catalog-assets?page=${page}`);
+        if (!res.ok) throw new Error(`Catalog request failed (${res.status})`);
+        const data = await res.json();
+        if (!root.isConnected) return;
+        const assets = Object.entries(data.assets || {}) as [string, Asset][];
+        pages = Math.max(1, parseInt(data.pages, 10) || 1);
+        renderCards(root, lang, assets);
+        const cards = root.querySelectorAll<HTMLAnchorElement>(
+          "[data-catalog-card]",
+        );
+        packages = assets.map(([, asset], index) => ({
+          card: cards[index],
+          type: asset.type,
+          searchText: [
+            asset.title,
+            asset.author,
+            asset.description,
+            ...(Array.isArray(asset.tags) ? asset.tags : []),
+          ]
+            .join(" ")
+            .toLocaleLowerCase(),
+        }));
+        filters.disabled = false;
+        applyFilters();
+      } catch (e) {
+        if (!root.isConnected) return;
+        status.textContent = "Failed to load the catalog. Try loading it again.";
+        retry.hidden = false;
+        console.error("[catalog] load failed", e);
+      } finally {
+        root.setAttribute("aria-busy", "false");
+      }
+    };
+    retry.addEventListener("click", async () => {
+      await fetchAssets();
+      if (!filters.disabled && root.isConnected) search.focus();
+    });
+    await fetchAssets();
   };
 
   new EventHandler({

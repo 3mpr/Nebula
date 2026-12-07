@@ -17,7 +17,7 @@ export function waitForProxyController(
 			win.removeEventListener(HOST_READY, finish);
 			reject(
 				new Error(
-					'Proxy runtime did not become ready; reload to open Space games.'
+                    'Proxy runtime did not become ready; check your proxy settings and reload.'
 				)
 			);
 		}, timeoutMs);

@@ -1,0 +1,18 @@
+---
+import { ANALYTICS_ENABLED } from "astro:env/client";
+---
+
+{/* Disabled by default. Explicit deployment opt-in still honors browser privacy signals. */}
+{ANALYTICS_ENABLED && <script is:inline>
+  if (navigator.doNotTrack !== "1" && !navigator.globalPrivacyControl && !document.getElementById("nebula-analytics")) {
+    window.dataLayer = window.dataLayer || [];
+    function gtag(){dataLayer.push(arguments);}
+    gtag('js', new Date());
+    gtag('config', 'G-5CFVV589W6');
+    const analytics = document.createElement("script");
+    analytics.id = "nebula-analytics";
+    analytics.async = true;
+    analytics.src = "https://www.googletagmanager.com/gtag/js?id=G-5CFVV589W6";
+    document.head.appendChild(analytics);
+  }
+</script>}

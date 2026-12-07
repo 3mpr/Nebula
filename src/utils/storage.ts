@@ -51,7 +51,7 @@ class StoreManager<Prefix extends string /* This is here so I know what prefix i
         return null;
     }
     async setVal(key: string, val: string): Promise<void> {
-        log({ type: 'info', bg: false, prefix: true }, `Setting ${key} with value: ${val}`);
+        log({ type: 'info', bg: false, prefix: true }, `Setting key: ${key}`);
         await this.#backend.setItem(`${this.#prefix}||${key}`, val);
     }
     async removeVal(key: string): Promise<void> {

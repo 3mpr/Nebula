@@ -1,32 +1,52 @@
 services:
   nebula:
-    image: motortruck1221/nebula:latest
-    container_name: nebula
-    build: .
+    image: "${NEBULA_IMAGE:-ghcr.io/nebulaservices/nebula:latest}"
+    build:
+      context: .
+      target: runtime
+      # Some client settings are compiled in. Use the same configuration for
+      # the build and runtime without baking its credentials into image layers.
+      # After changing those settings, rebuild with:
+      # docker compose -f docker-compose.build.yml build --no-cache
+      secrets:
+        - nebula_config
+    init: true
     restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
     ports:
-      # HOST:CONTAINER (DO NOT CHANGE THE CONTAINER PORT, UNLESS EDITED IN THE config.toml FILE)
-      - 8080:8080
+      - "${NEBULA_BIND_ADDRESS:-0.0.0.0}:${NEBULA_PORT:-8080}:8080"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     volumes:
-      - ./config.toml:/app/config.toml
-  nebula-2:
-    image: motortruck1221/nebula:9.1.4
-    container_name: nebula
-    build: .
-    restart: unless-stopped
-    ports:
-      # HOST:CONTAINER (DO NOT CHANGE THE CONTAINER PORT, UNLESS EDITED IN THE config.toml FILE)
-      - 8080:8080
-    volumes:
-      - ./config.toml:/app/config.toml
+      # Copy config.example.toml to config.toml before building or starting.
+      # The file must be readable by the image's node user (UID 1000).
+      - type: bind
+        source: ./config.toml
+        target: /app/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: nebula-data
+        target: /app/data
+      - type: volume
+        source: nebula-assets
+        target: /app/database_assets
 
-# Uncomment the the below stuff to use POSTGRES!
-#  db:
-#    image: postgres
-#    restart: unless-stopped
-#    environment:
-#      POSTGRES_PASSWORD: password #CHANGE THIS
-#      POSTGRES_USER: username
-#      POSTGRES_DB: db
-#    volumes:
-#      - ./db:/var/lib/postgresql/data
+volumes:
+  # Migrate existing SQLite data/uploads here before replacing an old deployment.
+  # The SQLite file is stored as database.sqlite inside nebula-data.
+  nebula-data:
+  nebula-assets:
+
+secrets:
+  nebula_config:
+    file: ./config.toml

@@ -1,0 +1,37 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { AI_PARTNER, partnerBrowserUrl } from "./aiPartner.ts";
+
+test("the partner website opens through the localized Nebula browser", () => {
+    for (const lang of ["en_US", "jp"]) {
+        const link = new URL(partnerBrowserUrl(lang), "https://nebula.example");
+        assert.equal(link.pathname, `/${lang}/browser/`);
+        assert.equal(link.searchParams.get("url"), "https://gpt.crax.lol");
+        assert.equal(link.searchParams.size, 1);
+    }
+    assert.equal(partnerBrowserUrl("../unsafe"), partnerBrowserUrl("en_US"));
+});
+
+test("the partner uses its documented OpenAI-compatible API base", () => {
+    assert.equal(AI_PARTNER.apiBase, `${AI_PARTNER.website}/v1`);
+});
+
+test("AI chat advertises the partnership with a browser-routed link and private key input", async () => {
+    const markup = await readFile(new URL("../components/AIChat.astro", import.meta.url), "utf8");
+    assert.match(markup, /Nebula partner/);
+    assert.match(markup, /Free API keys\./);
+    assert.match(markup, /Generous limits\./);
+    assert.match(markup, /Nebula is partnered with/);
+    assert.match(markup, /href=\{partnerBrowserUrl\(lang\)\}[\s\S]*?target="_blank"[\s\S]*?rel="noopener noreferrer"/);
+    assert.match(markup, /data-api-key type="password"/);
+    assert.match(markup, /Only use providers and Wisp servers you trust/);
+    assert.match(markup, /Nebula does not save your chats; API providers may retain requests/);
+});
+
+test("AI chat is reachable from desktop and mobile navigation", async () => {
+    for (const file of ["Header.astro", "MobileNavigation.astro"]) {
+        const markup = await readFile(new URL(`../components/${file}`, import.meta.url), "utf8");
+        assert.match(markup, /text="AI Chat" route=\{`\/\$\{lang\}\/ai\/`\}/);
+    }
+});

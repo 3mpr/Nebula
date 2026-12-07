@@ -1,0 +1,218 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import vm from "node:vm";
+import test from "node:test";
+import ts from "typescript";
+import { JSDOM } from "jsdom";
+import * as browserData from "./browserData.ts";
+import { partnerBrowserUrl } from "./aiPartner.ts";
+
+const source = await readFile(new URL("./browserWorkspace.ts", import.meta.url), "utf8");
+const markup = (await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8")).split("<script>")[0];
+const compiled = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+}).outputText;
+const settle = async () => { for (let index = 0; index < 30; index++) await Promise.resolve(); };
+
+async function fixture(initial = null, options = {}) {
+    const dom = new JSDOM(markup, { url: options.url ?? "https://nebula.example/en_US/browser/", runScripts: "outside-only" });
+    const { window } = dom;
+    const state = { raw: initial, navigations: [], writes: [], frames: [] };
+    const runtime = {
+        frames: state.frames,
+        config: { codec: { decode: decodeURIComponent } },
+        wait: options.wait ?? (async () => {}),
+        createFrame(element) {
+            const frame = {
+                controller: runtime, element, prefix: `/study/science/${state.frames.length}/`,
+                go(url) { state.navigations.push(url); },
+                back() { state.navigations.push("back"); },
+                forward() { state.navigations.push("forward"); },
+                reload() { state.navigations.push("reload"); },
+            };
+            state.frames.push(frame);
+            return frame;
+        },
+    };
+    const dependencies = {
+        "./storage": { defaultStore: {
+            async getVal(key) { return key === "browserWorkspace" ? state.raw : options.engine ?? null; },
+            async setVal(_key, value) { state.writes.push(value); state.raw = value; },
+        } },
+        "./values": {
+            SearchEngines: { ddg: "https://duckduckgo.com/?q=%s" },
+            SettingsVals: { proxy: { searchEngine: "searchEngine" } },
+        },
+        "./proxyContext-ready": { waitForProxyController: async () => runtime },
+        "./browserData": browserData,
+    };
+    const context = dom.getInternalVMContext();
+    // Imported pure helpers and the simulated page share Error identity in production.
+    context.Error = Error;
+    context.exports = {};
+    context.require = (name) => {
+        assert.ok(name in dependencies, `Unexpected dependency ${name}`);
+        return dependencies[name];
+    };
+    vm.runInContext(compiled, context);
+    context.exports.defineBrowserWorkspace();
+    await settle();
+    const root = window.document.querySelector("nebula-browser");
+    return {
+        state, window, root, runtime,
+        query: (selector) => root.querySelector(selector),
+        async click(action) { root.querySelector(`[data-action="${action}"]`).click(); await settle(); },
+        async go(value) {
+            root.querySelector("[data-address]").value = value;
+            root.querySelector("[data-address-form]").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+            await settle();
+        },
+        async saving(value) {
+            const input = root.querySelector("[data-save-visits]");
+            input.checked = value;
+            input.dispatchEvent(new window.Event("change", { bubbles: true }));
+            await settle();
+        },
+        close() { root.remove(); dom.window.close(); },
+    };
+}
+
+test("workspace starts without contacting or saving any destination", async () => {
+    const app = await fixture();
+    try {
+        assert.equal(app.root.querySelectorAll('[role="tab"]').length, 1);
+        assert.equal(app.root.querySelectorAll("iframe").length, 0);
+        assert.deepEqual(app.state.navigations, []);
+        assert.deepEqual(app.state.writes, []);
+        assert.equal(app.query("[data-save-visits]").checked, false);
+    } finally { app.close(); }
+});
+
+test("the AI partner link opens its destination in a proxied Nebula browser frame", async () => {
+    for (const lang of ["en_US", "jp"]) {
+        const app = await fixture(null, { url: new URL(partnerBrowserUrl(lang), "https://nebula.example").href });
+        try {
+            assert.deepEqual(app.state.navigations, ["https://gpt.crax.lol/"]);
+            assert.equal(app.state.frames.length, 1);
+            assert.equal(app.query("[data-address]").value, "https://gpt.crax.lol/");
+            assert.equal(app.query("iframe").getAttribute("src"), null);
+            assert.equal(new URL(app.window.location.href).origin, "https://nebula.example");
+            assert.equal(JSON.parse(app.state.raw).history.length, 0);
+        } finally { app.close(); }
+    }
+});
+
+test("explicit browser links reject searches, executable URLs, and embedded credentials", async () => {
+    for (const destination of ["", "search terms", "example.com", "//example.com", "javascript:alert(1)", "data:text/html,hello", "file:///etc/hosts", "https://user:secret@example.com/", "https://example.com/" + "x".repeat(4096)]) {
+        const app = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent(destination)}` });
+        try {
+            assert.deepEqual(app.state.navigations, []);
+            assert.equal(app.state.frames.length, 0);
+            assert.match(app.query("[data-status]").textContent, /browser link is invalid/);
+            assert.doesNotMatch(app.query("[data-status]").textContent, /secret/);
+        } finally { app.close(); }
+    }
+});
+
+test("navigation is HTTPS-first, blocks unsafe schemes, and reuses a tab frame", async () => {
+    const app = await fixture(null, { engine: "__proto__" });
+    try {
+        await app.go("javascript:alert(1)");
+        assert.equal(app.state.frames.length, 0);
+        assert.match(app.query("[data-status]").textContent, /HTTP and HTTPS/);
+        await app.go("example.com");
+        await app.go("search terms");
+        assert.deepEqual(app.state.navigations, ["https://example.com/", "https://duckduckgo.com/?q=search%20terms"]);
+        assert.equal(app.state.frames.length, 1);
+        assert.equal(JSON.parse(app.state.raw).history.length, 0);
+        assert.equal(JSON.parse(app.state.raw).session.length, 0);
+    } finally { app.close(); }
+});
+
+test("tabs isolate frames, switch visibility, support arrows, and release closed frames", async () => {
+    const app = await fixture();
+    try {
+        await app.go("one.example");
+        await app.click("new-tab");
+        await app.go("two.example");
+        assert.equal(app.state.frames.length, 2);
+        const frames = app.root.querySelectorAll("iframe");
+        assert.equal(frames[0].hidden, true);
+        assert.equal(frames[1].hidden, false);
+        app.query('[role="tab"][aria-selected="true"]').dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+        assert.equal(app.query("[data-address]").value, "https://one.example/");
+        assert.equal(frames[0].hidden, false);
+        await app.click("close-tab");
+        assert.equal(app.state.frames.length, 1);
+        assert.equal(app.query("[data-address]").value, "https://two.example/");
+        await app.click("back");
+        await app.click("forward");
+        await app.click("reload");
+        assert.deepEqual(app.state.navigations.slice(-3), ["back", "forward", "reload"]);
+    } finally { app.close(); }
+});
+
+test("bookmarks are explicit, local, removable, and rendered as text", async () => {
+    const app = await fixture();
+    try {
+        await app.go("example.com");
+        await app.click("bookmark");
+        await app.click("bookmarks");
+        assert.equal(app.query('[data-action="bookmark"]').getAttribute("aria-pressed"), "true");
+        const data = JSON.parse(app.state.raw);
+        assert.equal(data.bookmarks[0].url, "https://example.com/");
+        data.bookmarks[0].title = '<img src=x onerror="alert(1)">';
+        // Test the stored-data renderer on a fresh element, as in a later visit.
+        const restored = await fixture(JSON.stringify(data));
+        try {
+            await restored.click("bookmarks");
+            assert.equal(restored.query("[data-library-items] img"), null);
+            assert.match(restored.query("[data-library-items]").textContent, /<img src=x/);
+            await restored.click("remove-page");
+            assert.equal(JSON.parse(restored.state.raw).bookmarks.length, 0);
+        } finally { restored.close(); }
+    } finally { app.close(); }
+});
+
+test("history/session saving is opt-in and disabling it deletes saved visits", async () => {
+    const app = await fixture();
+    try {
+        await app.saving(true);
+        await app.go("example.com");
+        let data = JSON.parse(app.state.raw);
+        assert.equal(data.history.length, 1);
+        assert.equal(data.session.length, 1);
+        await app.click("bookmark");
+        await app.saving(false);
+        data = JSON.parse(app.state.raw);
+        assert.equal(data.history.length, 0);
+        assert.equal(data.session.length, 0);
+        assert.equal(data.bookmarks.length, 1);
+    } finally { app.close(); }
+});
+
+test("saved sessions never auto-connect; explicit restore creates distinct tabs", async () => {
+    const pages = ["https://one.example/", "https://two.example/"].map((url) => ({ url, title: url, visitedAt: 1 }));
+    const app = await fixture(JSON.stringify({ version: 1, saveVisits: true, bookmarks: [], history: [], session: pages }));
+    try {
+        assert.equal(app.query("[data-restore]").hidden, false);
+        assert.deepEqual(app.state.navigations, []);
+        await app.click("restore");
+        assert.deepEqual(app.state.navigations, pages.map((page) => page.url));
+        assert.equal(app.state.frames.length, 2);
+        assert.equal(app.query("[data-restore]").hidden, true);
+    } finally { app.close(); }
+});
+
+test("closing the workspace during runtime startup cannot create a late frame", async () => {
+    let resolve;
+    const app = await fixture(null, { wait: () => new Promise((done) => { resolve = done; }) });
+    try {
+        await app.go("example.com");
+        app.root.remove();
+        resolve();
+        await settle();
+        assert.deepEqual(app.state.navigations, []);
+        assert.equal(app.state.frames.length, 0);
+    } finally { app.close(); }
+});

@@ -5,7 +5,7 @@ import SettingsLayout from "@layouts/SettingsLayout.astro";
 import SettingsSection from "@layouts/SettingsSection.astro";
 import { Icon } from "astro-icon/components";
 import { getLangFromUrl, useTranslations, STATIC_PATHS } from "../../../i18n/utils";
-export const getStaticPaths = () => STATIC_PATHS;
+export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: { ...params } }));
 const lang = getLangFromUrl(Astro.url);
 const t = useTranslations(lang);
 import { MARKETPLACE_ENABLED } from "astro:env/client";

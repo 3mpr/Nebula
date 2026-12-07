@@ -10,7 +10,7 @@ interface Items extends Omit<Catalog, "background_video" | "background_image"> {
 }
 
 async function installItems(db: ModelStatic<CatalogModel>, items: Items[]) {
-    items.forEach(async (item) => {
+    for (const item of items) {
         await db.create({
             package_name: item.package_name,
             title: item.title,
@@ -24,7 +24,7 @@ async function installItems(db: ModelStatic<CatalogModel>, items: Items[]) {
             background_image: item.background_image,
             type: item.type
         });
-    });
+    }
 }
 
 async function setupDB(db: ModelStatic<CatalogModel>) {

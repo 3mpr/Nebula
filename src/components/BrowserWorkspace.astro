@@ -1,0 +1,113 @@
+<nebula-browser>
+  <div class="workspace-tabs" aria-label="Browser tabs">
+    <div data-tabs role="tablist" aria-label="Open pages"></div>
+    <button type="button" data-action="new-tab" aria-label="New tab" title="New tab">+</button>
+  </div>
+  <div class="workspace-toolbar" role="toolbar" aria-label="Page navigation">
+    <button type="button" data-action="back" aria-label="Go back" title="Go back">←</button>
+    <button type="button" data-action="forward" aria-label="Go forward" title="Go forward">→</button>
+    <button type="button" data-action="reload" aria-label="Reload page" title="Reload page">↻</button>
+    <form data-address-form role="search">
+      <label class="workspace-sr" for="workspace-address">Web address or search</label>
+      <input id="workspace-address" data-address type="text" placeholder="Search or enter a web address" autocomplete="off" spellcheck="false" />
+      <button type="submit">Go</button>
+    </form>
+    <button type="button" data-action="bookmark" aria-label="Bookmark this page" title="Bookmark this page" aria-pressed="false">☆</button>
+    <button type="button" data-action="bookmarks" aria-controls="workspace-library" aria-expanded="false">Bookmarks</button>
+    <button type="button" data-action="history" aria-controls="workspace-library" aria-expanded="false">History</button>
+  </div>
+  <div class="workspace-status-row">
+    <p data-status role="status" aria-live="polite">Ready. History and session saving are off by default.</p>
+    <span data-network></span>
+  </div>
+  <div data-restore class="workspace-restore" hidden>
+    <p>A previous session is available. Pages connect only when you restore them.</p>
+    <button type="button" data-action="restore">Restore session</button>
+    <button type="button" data-action="dismiss-restore">Dismiss</button>
+  </div>
+  <div class="workspace-content">
+    <aside id="workspace-library" data-library aria-label="Saved pages" hidden>
+      <div class="workspace-library-heading">
+        <h2 data-library-title>Bookmarks</h2>
+        <button type="button" data-action="close-library" aria-label="Close saved pages">×</button>
+      </div>
+      <label for="workspace-filter">Filter saved pages</label>
+      <input id="workspace-filter" data-filter type="search" placeholder="Title or address" />
+      <label class="workspace-preference"><input data-save-visits type="checkbox" /> Save history &amp; sessions on this device</label>
+      <p class="workspace-help">Turning this off removes saved history and sessions. It does not clear website cookies, hide traffic from the server, or provide anonymity.</p>
+      <div class="workspace-library-actions">
+        <button type="button" data-action="export">Export bookmarks</button>
+        <label class="workspace-import">Import bookmarks<input data-import type="file" accept="application/json,.json" /></label>
+        <button type="button" data-action="clear-history">Clear saved history</button>
+      </div>
+      <ul data-library-items></ul>
+    </aside>
+    <div id="workspace-stage" data-stage class="workspace-stage" role="tabpanel" aria-label="Active web page">
+      <section data-empty class="workspace-empty" aria-label="New tab">
+        <span class="workspace-eyebrow">YOUR BROWSING WORKSPACE</span>
+        <h1>A little more room to explore.</h1>
+        <p>Keep pages in tabs, save your favorites, and pick up where you left off—on your terms.</p>
+        <button type="button" data-action="focus-address">Start browsing</button>
+        <p class="workspace-help">HTTPS by default · Local bookmarks · Opt-in visit history</p>
+      </section>
+    </div>
+  </div>
+  <noscript>This browser workspace requires JavaScript and service worker support.</noscript>
+</nebula-browser>
+
+<script>
+  import { defineBrowserWorkspace } from "@utils/browserWorkspace";
+  defineBrowserWorkspace();
+</script>
+
+<style is:global>
+  nebula-browser { display: flex; flex-direction: column; height: calc(100dvh - 4rem); width: 100%; color: var(--input-text-color); background: var(--background-primary); font: 400 14px/1.5 var(--font-family, system-ui), system-ui, sans-serif; }
+  nebula-browser [hidden] { display: none !important; }
+  nebula-browser button, nebula-browser .workspace-import { min-height: 40px; padding: 8px 12px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--navbar-color); color: inherit; cursor: pointer; white-space: nowrap; }
+  nebula-browser button:hover, nebula-browser .workspace-import:hover { background: var(--background-lighter); }
+  nebula-browser button:disabled { opacity: .45; cursor: not-allowed; }
+  nebula-browser :focus-visible { outline: 2px solid var(--navbar-link-color); outline-offset: 3px; }
+  nebula-browser input { min-width: 0; padding: 8px 12px; border: 1px solid var(--input-border-color); border-radius: 8px; background: var(--input-background-color); color: var(--input-text-color); font: inherit; }
+  nebula-browser .workspace-tabs { display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--border-color); background: var(--navbar-color); }
+  nebula-browser [data-tabs] { display: flex; gap: 8px; overflow-x: auto; flex: 1; }
+  nebula-browser .workspace-tab { display: flex; align-items: center; flex: 0 0 auto; max-width: 240px; border: 1px solid var(--border-color); border-radius: 8px; }
+  nebula-browser .workspace-tab [role="tab"] { min-width: 96px; max-width: 192px; border: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+  nebula-browser .workspace-tab [aria-selected="true"] { background: var(--background-lighter); box-shadow: inset 0 -2px var(--navbar-link-color); }
+  nebula-browser .workspace-tab [data-action="close-tab"] { padding: 8px; border: 0; }
+  nebula-browser .workspace-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--border-color); }
+  nebula-browser [data-address-form] { display: flex; gap: 8px; flex: 1; min-width: 200px; }
+  nebula-browser [data-address] { width: 100%; }
+  nebula-browser .workspace-status-row { display: flex; justify-content: space-between; gap: 16px; padding: 4px 16px; font-size: 12px; border-bottom: 1px solid var(--border-color); }
+  nebula-browser [data-status] { margin: 0; }
+  nebula-browser .workspace-content { display: flex; min-height: 0; flex: 1; position: relative; }
+  nebula-browser .workspace-stage { flex: 1; min-width: 0; min-height: 0; position: relative; }
+  nebula-browser iframe { border: 0; width: 100%; height: 100%; position: absolute; inset: 0; background: white; }
+  nebula-browser .workspace-empty { display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 24px; height: 100%; max-width: 800px; margin: auto; padding: 48px; }
+  nebula-browser .workspace-eyebrow { font-size: 12px; letter-spacing: .15em; color: var(--navbar-link-color); }
+  nebula-browser h1 { font-size: clamp(32px, 5vw, 56px); line-height: 1.1; margin: 0; font-weight: 600; max-width: 600px; }
+  nebula-browser .workspace-empty p { font-size: 16px; max-width: 540px; margin: 0; }
+  nebula-browser .workspace-help { font-size: 12px !important; opacity: .8; }
+  nebula-browser .workspace-restore { display: flex; align-items: center; gap: 16px; padding: 8px 16px; border-bottom: 1px solid var(--border-color); background: var(--background-lighter); }
+  nebula-browser .workspace-restore p { flex: 1; }
+  nebula-browser [data-library] { width: 340px; max-width: 100%; overflow: auto; padding: 16px; border-right: 1px solid var(--border-color); background: var(--background-primary); }
+  nebula-browser .workspace-library-heading { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+  nebula-browser h2 { font-size: 20px; font-weight: 600; margin: 0; }
+  nebula-browser [data-filter] { width: 100%; margin: 8px 0 16px; }
+  nebula-browser .workspace-preference { display: flex; gap: 8px; align-items: center; }
+  nebula-browser .workspace-library-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; font-size: 12px; }
+  nebula-browser .workspace-import { position: relative; overflow: hidden; }
+  nebula-browser [data-import] { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+  nebula-browser [data-library-items] { list-style: none; padding: 0; }
+  nebula-browser [data-library-items] li { display: flex; gap: 8px; margin: 8px 0; align-items: center; }
+  nebula-browser [data-library-items] li button:first-child { display: flex; flex-direction: column; align-items: flex-start; overflow: hidden; flex: 1; min-width: 0; text-align: left; }
+  nebula-browser [data-library-items] li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; width: 100%; }
+  nebula-browser [data-library-items] li small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; width: 100%; opacity: .75; }
+  .workspace-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+  @media (max-width: 640px) {
+    nebula-browser .workspace-toolbar, nebula-browser .workspace-tabs { padding: 8px; }
+    nebula-browser [data-address-form] { order: -1; flex-basis: 100%; }
+    nebula-browser .workspace-empty { padding: 24px; gap: 16px; }
+    nebula-browser [data-library] { position: absolute; inset: 0; z-index: 2; width: 100%; }
+    nebula-browser .workspace-restore { flex-wrap: wrap; gap: 8px; }
+  }
+</style>

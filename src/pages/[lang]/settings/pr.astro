@@ -8,7 +8,7 @@ import SettingsLayout from "@layouts/SettingsLayout.astro";
 import SettingsSection from "@layouts/SettingsSection.astro";
 import { Icon } from "astro-icon/components";
 import { getLangFromUrl, useTranslations, STATIC_PATHS } from "../../../i18n/utils";
-export const getStaticPaths = () => STATIC_PATHS;
+export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: { ...params } }));
 
 const lang = getLangFromUrl(Astro.url);
 const t = useTranslations(lang);
@@ -56,25 +56,54 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
             }} 
             both={{enabled: false}}
         />
-        <SettingsCard
-          title="Wisp Server"
-          description="Choose the wisp server you feel is the fastest"
-          input={{ input: true, required: false, placeholder: 'wss://nebulaservices.org/wisp/' }}
-          button={{ name: "Select", id: "setwispurl" }}
-          select={{
-            select: true,
-            name: "wispurl",
-            options: [
-              { name: "Default", value: "default", disabled: false },
-              { name: "Generated", value: "generated", disabled: false },
-              { name: "Custom", value: "custom", disabled: false }
-            ],
+        <div class="w-64 flex flex-col gap-2">
+          <label for="wispurl" class="sr-only">Wisp server</label>
+          <label for="inputOnSelectValuecustom" class="sr-only">Custom Wisp WebSocket URL</label>
+          <SettingsCard
+            title="Wisp Server"
+            description="Choose the Wisp server to use"
+            input={{ input: true, required: false, placeholder: 'wss://nebulaservices.org/wisp/' }}
+            button={{ name: "Save selection", id: "setwispurl" }}
+            select={{
+              select: true,
+              name: "wispurl",
+              options: [
+                { name: "Default", value: "default", disabled: false },
+                { name: "Generated", value: "generated", disabled: false },
+                { name: "Custom", value: "custom", disabled: false }
+              ],
             }}
             both={{
-                enabled: true,
-                showOnSelect: {value: 'custom'}
+              enabled: true,
+              showOnSelect: { value: 'custom' }
             }}
-        />
+          />
+          <div class="w-full rounded-xl bg-navbar-color p-3">
+            <button
+              id="testwispurl"
+              type="button"
+              aria-describedby="wispTestHint"
+              class="w-full min-h-10 rounded-md border border-input-border-color text-input-text bg-input hover:border-input hover:bg-input-border-color hover:text-input hover:font-bold active:bg-input active:text-input-text disabled:opacity-50 disabled:cursor-wait transition-all duration-200"
+            >
+              Test selected server
+            </button>
+            <p
+              id="wispFeedback"
+              class="mt-2 min-h-10 text-sm text-input-text break-words"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              No connectivity test run yet.
+            </p>
+            <p id="wispTestHint" class="mt-2 text-xs text-input-text">
+              Tests do not save settings. Latency measures WebSocket connection setup, not proxy speed or Wisp compatibility.
+            </p>
+          </div>
+          <p id="wispInputHint" class="sr-only">
+            Enter a complete WebSocket URL beginning with ws:// or wss://.
+          </p>
+        </div>
         <SettingsCard
           title="Transport"
           description="Select the transport to use"
@@ -163,9 +192,68 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
   import { EventHandler } from "@utils/events";
   import { Elements, toast } from "@utils/index";
   import { defaultStore } from "@utils/storage";
-  import { SettingsVals } from "@utils/values";
+  import { genWispServer, preferredWispServer, SettingsVals, WispServers } from "@utils/values";
   import { Settings } from "@utils/settings";
-  import { SW } from "@utils/serviceWorker";
+
+  const parseCustomWispUrl = (value: string): string => {
+      let url: URL;
+      try {
+          url = new URL(value.trim());
+      } catch {
+          throw new Error("Enter a complete ws:// or wss:// URL, such as wss://example.org/wisp/.");
+      }
+
+      if (!/^wss?:\/\//i.test(value.trim()) || (url.protocol !== "ws:" && url.protocol !== "wss:") || !url.hostname) {
+          throw new Error("Use a complete ws:// or wss:// URL with a host.");
+      }
+      // WebSocket URLs cannot contain fragments, including an empty trailing #.
+      if (url.username || url.password || url.href.includes("#")) {
+          throw new Error("Wisp URLs cannot contain credentials or URL fragments.");
+      }
+      return url.href;
+  };
+
+  const measureWispConnection = (url: string, signal: AbortSignal, timeoutMs = 5000): Promise<number> => new Promise((resolve, reject) => {
+      const startedAt = performance.now();
+      let socket: WebSocket | undefined;
+      let timeoutId: number | undefined;
+      let settled = false;
+      const finish = (error?: Error) => {
+          if (settled) return;
+          settled = true;
+          const elapsed = performance.now() - startedAt;
+          window.clearTimeout(timeoutId);
+          signal.removeEventListener("abort", onAbort);
+          if (socket) {
+              socket.removeEventListener("open", onOpen);
+              socket.removeEventListener("error", onFailure);
+              socket.removeEventListener("close", onFailure);
+              try { socket.close(); } catch { /* The socket may already be closed. */ }
+          }
+          if (error) reject(error);
+          else resolve(elapsed);
+      };
+      const onOpen = () => finish();
+      const onFailure = () => finish(new Error("The server could not be reached or closed the connection."));
+      const onAbort = () => finish(new Error("Connection test cancelled."));
+      if (signal.aborted) {
+          onAbort();
+          return;
+      }
+
+      try {
+          socket = new WebSocket(url);
+          socket.addEventListener("open", onOpen);
+          socket.addEventListener("error", onFailure);
+          socket.addEventListener("close", onFailure);
+          signal.addEventListener("abort", onAbort, { once: true });
+          timeoutId = window.setTimeout(() => finish(new Error("The connection timed out after 5 seconds.")), timeoutMs);
+      } catch {
+          finish(new Error("The browser could not open a WebSocket connection."));
+      }
+  });
+
+  let cancelWispTest = () => {};
 
   const init = async (): Promise<AsyncGenerator> => {
       return Elements.select([
@@ -174,6 +262,8 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
           { type: 'id', val: 'setwispurl' },
           { type: 'id', val: 'wispurl' },
           { type: 'id', val: 'inputOnSelectValuecustom' },
+          { type: 'id', val: 'testwispurl' },
+          { type: 'id', val: 'wispFeedback' },
           { type: 'id', val: 'settransport' },
           { type: 'id', val: 'transport' },
       ]);
@@ -190,22 +280,152 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
   }
 
   const handleWispServers = async (vals: AsyncGenerator) => {
-      const handleCustom = async (c: HTMLInputElement, removeClass: boolean) => { 
-          if (!removeClass) return c.classList.add("hidden");
-          c.classList.remove("hidden");
-          if (c.value === "") return c.value = await defaultStore.getVal("customWispUrl") ?? "";
-          await defaultStore.setVal("customWispUrl", c.value);
-          toast(".wispUrlMessage");
-      }
-    
       const button = Elements.exists<HTMLButtonElement>(await vals.next());
       const selectEl = Elements.exists<HTMLSelectElement>(await vals.next());
       const custom = Elements.exists<HTMLInputElement>(await vals.next());
-      selectEl.value = await defaultStore.getVal(SettingsVals.proxy.wispServer) ?? "";
-      Elements.attachEvent(button, "click", () => {
-          Settings.proxy.wisp(selectEl.value);
-          selectEl.value === "custom" ? handleCustom(custom, true) : handleCustom(custom, false)
-          toast(".wispUrlMessage");
+      const testButton = Elements.exists<HTMLButtonElement>(await vals.next());
+      const feedback = Elements.exists<HTMLParagraphElement>(await vals.next());
+      const savedChoice = await defaultStore.getVal(SettingsVals.proxy.wispServer);
+      selectEl.value = savedChoice && ["default", "generated", "custom"].includes(savedChoice)
+          ? savedChoice : preferredWispServer(null);
+      custom.value = await defaultStore.getVal("customWispUrl") ?? "";
+      custom.type = "url";
+      custom.inputMode = "url";
+      custom.autocomplete = "off";
+      custom.spellcheck = false;
+      custom.setAttribute("aria-describedby", "wispInputHint");
+
+      const setFeedback = (message: string, kind: "info" | "success" | "error" = "info") => {
+          feedback.textContent = message;
+          feedback.dataset.state = kind;
+      };
+
+      const validateCustomUrl = (): string | null => {
+          try {
+              const url = parseCustomWispUrl(custom.value);
+              custom.removeAttribute("aria-invalid");
+              custom.setAttribute("aria-describedby", "wispInputHint");
+              return url;
+          } catch (error) {
+              custom.setAttribute("aria-invalid", "true");
+              custom.setAttribute("aria-describedby", "wispInputHint wispFeedback");
+              setFeedback((error as Error).message, "error");
+              custom.focus();
+              return null;
+          }
+      };
+
+      let activeTest: AbortController | undefined;
+      cancelWispTest();
+      const cancelTest = () => {
+          activeTest?.abort();
+          activeTest = undefined;
+          testButton.disabled = false;
+          testButton.removeAttribute("aria-busy");
+          testButton.textContent = "Test selected server";
+      };
+      cancelWispTest = cancelTest;
+
+      const showCustomInput = () => {
+          const isCustom = selectEl.value === "custom";
+          custom.classList.toggle("hidden", !isCustom);
+          custom.disabled = !isCustom;
+          custom.required = isCustom;
+          if (!isCustom) {
+              custom.removeAttribute("aria-invalid");
+              custom.setAttribute("aria-describedby", "wispInputHint");
+          }
+      };
+      showCustomInput();
+      selectEl.addEventListener("change", () => {
+          cancelTest();
+          showCustomInput();
+          setFeedback("Selection changed. Test it or save when ready.");
+      });
+      custom.addEventListener("input", () => {
+          cancelTest();
+          custom.removeAttribute("aria-invalid");
+          custom.setAttribute("aria-describedby", "wispInputHint");
+          setFeedback("Custom URL changed. Test it or save when ready.");
+      });
+
+      Elements.attachEvent(button, "click", async () => {
+          if (button.disabled) return;
+          cancelTest();
+          const choice = selectEl.value;
+          if (choice !== "default" && choice !== "generated" && choice !== "custom") {
+              setFeedback("Choose a Wisp server before saving.", "error");
+              return;
+          }
+          let customUrl: string | null = null;
+          if (choice === "custom") {
+              customUrl = validateCustomUrl();
+              if (!customUrl) return;
+          }
+
+          button.disabled = true;
+          selectEl.disabled = true;
+          custom.disabled = true;
+          testButton.disabled = true;
+          try {
+              if (customUrl) await defaultStore.setVal("customWispUrl", customUrl);
+              await Settings.proxy.wisp(choice);
+          } catch {
+              setFeedback("Could not save the Wisp server selection. Please try again.", "error");
+              return;
+          } finally {
+              button.disabled = false;
+              selectEl.disabled = false;
+              custom.disabled = choice !== "custom";
+              testButton.disabled = false;
+          }
+          if (customUrl) custom.value = customUrl;
+          setFeedback("Wisp server selection saved.", "success");
+          try { toast(".wispUrlMessage"); } catch { /* Inline feedback is available before toast hydration. */ }
+      });
+
+      Elements.attachEvent(testButton, "click", async () => {
+          if (testButton.disabled) return;
+          const choice = selectEl.value;
+          const customUrl = choice === "custom" ? validateCustomUrl() : null;
+          if (choice === "custom" && !customUrl) return;
+
+          const controller = new AbortController();
+          activeTest = controller;
+          testButton.disabled = true;
+          testButton.setAttribute("aria-busy", "true");
+          testButton.textContent = "Testing…";
+          try {
+              if (choice !== "default" && choice !== "generated" && choice !== "custom") {
+                  setFeedback("Select a Wisp server before testing it.", "error");
+                  return;
+              }
+
+              // Generated endpoints use the same generator and retry limit as the proxy,
+              // but this probe never resolves a fallback or changes saved settings.
+              const attempts = choice === "generated" ? 5 : 1;
+              for (let attempt = 1; attempt <= attempts; attempt++) {
+                  const url = choice === "generated" ? genWispServer() : customUrl ?? WispServers.default;
+                  setFeedback(choice === "generated"
+                      ? `Testing generated Wisp server (${attempt} of ${attempts})…`
+                      : "Connecting to the selected Wisp server…");
+                  try {
+                      const latency = await measureWispConnection(url, controller.signal);
+                      if (controller.signal.aborted) return;
+                      setFeedback(`Connected successfully. WebSocket handshake: ${Math.round(latency)} ms.`, "success");
+                      return;
+                  } catch (error) {
+                      if (controller.signal.aborted) return;
+                      if (attempt === attempts) throw error;
+                  }
+              }
+          } catch (error) {
+              if (controller.signal.aborted) return;
+              const message = (error as Error).message;
+              setFeedback(`${message} Check the URL and server availability. On HTTPS pages, use wss://.`, "error");
+          } finally {
+              if (activeTest === controller) cancelTest();
+          }
       });
   };
 
@@ -221,6 +441,7 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
 
   new EventHandler({
       events: {
+          "astro:before-swap": () => cancelWispTest(),
           "astro:page-load": async () => {
               const v = await init();
               await handleSearchEngine(v);

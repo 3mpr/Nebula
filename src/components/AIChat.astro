@@ -1,0 +1,165 @@
+---
+import { AI_PARTNER, partnerBrowserUrl } from "../utils/aiPartner";
+
+interface Props {
+    lang: string;
+}
+
+const { lang } = Astro.props;
+---
+
+<nebula-ai-chat class="ai-chat">
+    <header class="ai-heading">
+        <div>
+            <p class="ai-eyebrow">Nebula workspace</p>
+            <h1>AI Chat</h1>
+            <p>Bring your own API key. Chat through your selected Wisp connection.</p>
+        </div>
+        <button type="button" class="ai-button ai-secondary" data-action="new-chat">New chat</button>
+    </header>
+
+    <div class="ai-layout">
+        <aside class="ai-sidebar" aria-label="AI connection settings">
+            <section class="ai-card ai-partner" aria-labelledby="ai-partner-title">
+                <p class="ai-eyebrow">Nebula partner</p>
+                <h2 id="ai-partner-title">Free API keys.<br />Generous limits.</h2>
+                <p>Nebula is partnered with <strong>{AI_PARTNER.name}</strong>. It is a great place to get a free API key for your next conversation.</p>
+                <a
+                    class="ai-button ai-primary"
+                    href={partnerBrowserUrl(lang)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-astro-reload
+                    aria-describedby="ai-partner-hint"
+                >Get a free API key <span aria-hidden="true">↗</span></a>
+                <small id="ai-partner-hint">Opens {AI_PARTNER.website} in a new Nebula browser tab. Create an account and link Discord to unlock API keys. Availability and limits are set by the provider.</small>
+            </section>
+
+            <section class="ai-card" aria-labelledby="ai-connection-title">
+                <h2 id="ai-connection-title">Your connection</h2>
+                <label class="ai-field" for="ai-base-url">
+                    <span>API base URL</span>
+                    <input id="ai-base-url" data-base-url type="url" value={AI_PARTNER.apiBase} maxlength="4096" required autocomplete="off" spellcheck="false" aria-describedby="ai-base-hint" />
+                </label>
+                <small id="ai-base-hint">Use crax-gpt or another OpenAI-compatible HTTPS endpoint, including its /v1 path.</small>
+
+                <label class="ai-field" for="ai-api-key">
+                    <span>API key</span>
+                    <input id="ai-api-key" data-api-key type="password" placeholder="Paste your API key" maxlength="8192" required autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="ai-key-hint" />
+                </label>
+                <small id="ai-key-hint">Kept in memory for this page only. Never added to links or saved to browser storage.</small>
+
+                <label class="ai-field" for="ai-model">
+                    <span>Model</span>
+                    <input id="ai-model" data-model type="text" list="ai-models" placeholder="Load models or enter a model ID" maxlength="256" required autocomplete="off" spellcheck="false" />
+                </label>
+                <datalist id="ai-models" data-models></datalist>
+                <button type="button" class="ai-button ai-secondary ai-full-width" data-action="load-models">Load models</button>
+                <p class="ai-privacy">Model lists and messages are sent through Wisp to the API provider you choose, avoiding browser CORS restrictions. Only use providers and Wisp servers you trust.</p>
+            </section>
+        </aside>
+
+        <section class="ai-card ai-conversation" aria-label="Conversation">
+            <div class="ai-conversation-heading">
+                <h2>Your conversation</h2>
+                <span class="ai-badge">Via Wisp</span>
+            </div>
+            <div class="ai-thread" data-thread role="log" aria-label="Chat messages" aria-live="polite" aria-relevant="additions text" aria-busy="false" tabindex="0"></div>
+            <div class="ai-empty" data-empty>
+                <span class="ai-empty-mark" aria-hidden="true">✦</span>
+                <h2>A little help for your next idea.</h2>
+                <p>Get a key from our partner, paste it into your connection settings, and load the available models to get started.</p>
+            </div>
+            <p class="ai-status" data-status role="status" aria-live="polite" aria-atomic="true">Ready when you are. Add an API key and choose a model.</p>
+            <form class="ai-composer" data-composer>
+                <label for="ai-message" class="ai-message-label">Message</label>
+                <textarea id="ai-message" data-message rows="3" maxlength="32000" placeholder="Ask a question, write something, or explore an idea…" required aria-describedby="ai-message-hint"></textarea>
+                <div class="ai-composer-footer">
+                    <small id="ai-message-hint">Nebula does not save your chats; API providers may retain requests. Stop ends the wait, but the provider may still finish processing. AI responses can be inaccurate.</small>
+                    <div class="ai-composer-actions">
+                        <button type="button" class="ai-button ai-secondary" data-action="stop" hidden>Stop</button>
+                        <button type="submit" class="ai-button ai-primary" data-send>Send message <span aria-hidden="true">↑</span></button>
+                    </div>
+                </div>
+            </form>
+        </section>
+    </div>
+    <noscript>AI chat requires JavaScript and a working Wisp connection.</noscript>
+</nebula-ai-chat>
+
+<script>
+    import { defineAIChat } from "../utils/aiChatWorkspace";
+    defineAIChat();
+</script>
+
+<style>
+    .ai-chat {
+        display: block;
+        box-sizing: border-box;
+        height: calc(100dvh - 4rem);
+        overflow-y: auto;
+        padding: 32px;
+        color: var(--input-text-color);
+        font-family: var(--font-family), Roboto, sans-serif;
+    }
+    .ai-heading, .ai-layout { max-width: 1400px; margin-inline: auto; }
+    .ai-heading { display: flex; justify-content: space-between; align-items: center; gap: 24px; margin-bottom: 24px; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 32px; font-weight: 600; line-height: 1.2; margin: 4px 0 8px; }
+    h2 { font-size: 20px; font-weight: 500; line-height: 1.4; }
+    p { font-size: 14px; line-height: 1.6; }
+    small { display: block; font-size: 12px; line-height: 1.6; opacity: 0.8; }
+    .ai-eyebrow { color: var(--navbar-link-color); font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+    .ai-layout { display: grid; grid-template-columns: minmax(256px, 320px) minmax(0, 1fr); gap: 24px; align-items: start; }
+    .ai-sidebar { display: grid; gap: 16px; }
+    .ai-card { background: var(--background-lighter); border: 1px solid var(--border-color); border-radius: 16px; padding: 24px; }
+    .ai-partner { border-color: var(--navbar-link-color); }
+    .ai-partner h2 { font-size: 24px; margin: 8px 0 12px; }
+    .ai-partner .ai-button { margin: 20px 0 12px; }
+    .ai-field { display: grid; gap: 8px; margin: 20px 0 8px; font-size: 13px; }
+    input, textarea { box-sizing: border-box; width: 100%; min-width: 0; border: 1px solid var(--input-border-color); border-radius: 8px; padding: 12px; background: var(--input-background-color); color: var(--input-text-color); font: inherit; font-size: 14px; }
+    input::placeholder, textarea::placeholder { color: inherit; opacity: 0.6; }
+    .ai-button { display: inline-flex; align-items: center; justify-content: center; gap: 12px; min-height: 44px; padding: 10px 16px; border: 1px solid var(--border-color); border-radius: 8px; font-size: 13px; font-weight: 500; line-height: 1.4; text-decoration: none; cursor: pointer; }
+    .ai-primary { background: var(--navbar-link-color); color: var(--background-primary); border-color: var(--navbar-link-color); }
+    .ai-secondary { background: var(--input-background-color); color: var(--input-text-color); }
+    .ai-button:hover { filter: brightness(1.12); }
+    .ai-button:disabled { opacity: 0.5; cursor: wait; }
+    .ai-button:focus-visible, input:focus-visible, textarea:focus-visible, .ai-thread:focus-visible { outline: 2px solid var(--navbar-link-color); outline-offset: 3px; }
+    .ai-full-width { width: 100%; margin-top: 4px; }
+    .ai-privacy { font-size: 12px; opacity: 0.8; margin-top: 16px; }
+    .ai-conversation { display: flex; flex-direction: column; min-height: 640px; height: max(640px, calc(100dvh - 228px)); }
+    .ai-conversation-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-bottom: 16px; border-bottom: 1px solid var(--border-color); }
+    .ai-badge { font-size: 11px; border: 1px solid var(--border-color); border-radius: 24px; padding: 4px 8px; white-space: nowrap; }
+    .ai-thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-top: 16px; }
+    .ai-thread:empty { display: none; }
+    .ai-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 16px; padding: 32px; }
+    .ai-empty[hidden], .ai-button[hidden] { display: none; }
+    .ai-empty-mark { font-size: 40px; color: var(--navbar-link-color); }
+    .ai-empty p { max-width: 400px; opacity: 0.8; }
+    .ai-status { font-size: 13px; min-height: 24px; padding: 16px 0; overflow-wrap: anywhere; }
+    .ai-status[data-error="true"] { border-left: 3px solid var(--navbar-link-color); padding-left: 12px; }
+    .ai-composer { border-top: 1px solid var(--border-color); padding-top: 16px; }
+    .ai-message-label { display: block; margin-bottom: 8px; font-size: 13px; }
+    textarea { display: block; resize: vertical; min-height: 88px; max-height: 240px; }
+    .ai-composer-footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 12px; }
+    .ai-composer-actions { display: flex; gap: 8px; flex-shrink: 0; }
+    .ai-thread :global(.ai-message) { margin: 0 0 16px; padding: 16px; border: 1px solid var(--border-color); border-radius: 12px; background: var(--input-background-color); }
+    .ai-thread :global(.ai-message-label) { display: block; margin-bottom: 8px; font-size: 12px; font-weight: 600; color: var(--navbar-link-color); }
+    .ai-thread :global(.ai-message-content) { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.7; }
+    @media (max-width: 900px) {
+        .ai-chat { padding: 24px 16px; }
+        .ai-layout { grid-template-columns: 1fr; }
+        .ai-sidebar { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+        .ai-conversation { height: 680px; min-height: 520px; }
+    }
+    @media (max-width: 560px) {
+        .ai-heading { align-items: flex-start; gap: 16px; }
+        .ai-heading .ai-button { flex-shrink: 0; }
+        .ai-heading > div > p:last-child { max-width: 240px; }
+        .ai-sidebar { grid-template-columns: 1fr; }
+        .ai-card { padding: 16px; }
+        .ai-composer-footer { align-items: flex-start; flex-direction: column; }
+        .ai-composer-actions { align-self: flex-end; }
+        .ai-empty { padding: 24px 8px; }
+    }
+</style>

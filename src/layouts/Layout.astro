@@ -5,6 +5,9 @@ import MobileNavigation from "@components/MobileNavigation.astro";
 import SettingsLoader from "@components/settings/Loader.astro";
 import { SEO } from "astro-seo";
 import { SEO as SEOC } from "astro:env/client";
+import Analytics from "@components/Analytics.astro";
+import { getLangFromUrl } from "../i18n/utils";
+import "../styles/tailwind.css";
 interface Props {
   title: string;
   noHeader?: string;
@@ -15,10 +18,11 @@ interface Props {
 const { title, noHeader, description, image } = Astro.props;
 const SEOConfig = JSON.parse(SEOC);
 const Host = Astro.url.host;
+const lang = getLangFromUrl(Astro.url);
 ---
 
 <!doctype html>
-<html lang="en">
+<html lang={lang === "jp" ? "ja" : "en"}>
   <head>
     <SettingsLoader transition:persist />
     <meta charset="UTF-8" />
@@ -32,15 +36,7 @@ const Host = Astro.url.host;
         obfuscatePlaceholders: false,
       };
     </script>
-    {/* Google tag (gtag.js), loaded directly; never server-proxied. */}
-    <script is:inline async src="https://www.googletagmanager.com/gtag/js?id=G-5CFVV589W6"></script>
-    <script is:inline>
-      window.dataLayer = window.dataLayer || [];
-      function gtag(){dataLayer.push(arguments);}
-      gtag('js', new Date());
-
-      gtag('config', 'G-5CFVV589W6');
-    </script>
+    <Analytics />
     <link
       rel="stylesheet"
       href="/ob-fonts.css"
@@ -49,11 +45,11 @@ const Host = Astro.url.host;
     />
     <script is:inline src="/ob-fonts.js"></script>
     <SEO
-        title={title},
-        titleTemplate={SEOConfig.enabled && Host === SEOConfig.domain  ? 'Nebula | %s': '%s'},
-        titleDefault={SEOConfig.enabled && Host === SEOConfig.domain ? 'Nebula': ''},
-        description={SEOConfig.enabled && Host === SEOConfig.domain ? description ? description : 'A stunning and sleek web proxy with support for hundreds of popular sites.' : ''},
-        charset="UTF-8",
+        title={title}
+        titleTemplate={SEOConfig.enabled && Host === SEOConfig.domain  ? 'Nebula | %s': '%s'}
+        titleDefault={SEOConfig.enabled && Host === SEOConfig.domain ? 'Nebula': ''}
+        description={SEOConfig.enabled && Host === SEOConfig.domain ? description ? description : 'A stunning and sleek web proxy with support for hundreds of popular sites.' : ''}
+        charset="UTF-8"
         openGraph={{
             basic: {
                 title: SEOConfig.enabled && Host === SEOConfig.domain ? 'Nebula' :'',
@@ -64,34 +60,27 @@ const Host = Astro.url.host;
             optional: {
                 description: SEOConfig.enabled && Host === SEOConfig.domain ? description ? description : 'A stunning and sleek web proxy with support for hundreds of popular sites.' : ''
             }
-        }},
+        }}
         twitter={{
             card: "summary_large_image",
             title: SEOConfig.enabled && Host === SEOConfig.domain ? 'Nebula' : '',
             description: SEOConfig.enabled && Host === SEOConfig.domain ? description ? description : 'A stunning and sleek web proxy with support for hundreds of popular sites.' : '',
             image: SEOConfig.enabled && Host === SEOConfig.domain ? image ? image : '/logo.png': '',
             imageAlt: image ? 'Catalog image' : `${SEOConfig.enabled && Host === SEOConfig.domain && "Nebula services's"} logo`
-        }},
+        }}
         extend={{
             link: [
                 { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg', id: 'favicon' },
-                SEOConfig.enabled && Host === SEOConfig.domain && { rel: 'sitemap', href: '/sitemap-index.xml' },
-                { 
-                    rel: 'preload', 
-                    href: "https://fonts.googleapis.com/css2?family=Roboto:ital,wght@0,100;0,300;0,400;0,500;0,700;0,900;1,100;1,300;1,400;1,500;1,700;1,900&display=swap",
-                    as: 'style',
-                    crossorigin: 'anonymous'
-                },
-                {
-                    rel: 'preload',
-                    href: "https://fonts.gstatic.com/s/roboto/v32/KFOmCnqEu92Fr1Mu4mxK.woff2",
-                    as: 'font',
-                    type: 'font/woff2',
-                    crossorigin: 'anonymous'
-                }
+                { rel: 'manifest', href: '/manifest.webmanifest' },
+                { rel: 'apple-touch-icon', href: '/logo.png' },
+                SEOConfig.enabled && Host === SEOConfig.domain && { rel: 'sitemap', href: '/sitemap-index.xml' }
             ],
             meta: [
                 { name: 'viewport', content: 'width=device-width, initial-scale=1.0' },
+                { name: 'theme-color', content: '#191724' },
+                { name: 'mobile-web-app-capable', content: 'yes' },
+                { name: 'apple-mobile-web-app-capable', content: 'yes' },
+                { name: 'apple-mobile-web-app-title', content: 'Nebula' },
                 { name: 'generator', content: `${Astro.generator}` }
             ]
         }}
@@ -110,7 +99,7 @@ const Host = Astro.url.host;
     <div class="h-full z-10 w-full fixed">
       <slot />
     </div>
-    <div id="mobilenavwrapper" class="w-full fixed inset-0 h-[calc(100%-4rem)] z-20">
+    <div id="mobilenavwrapper" class="w-full fixed inset-0 h-[calc(100%-4rem)] z-20" inert aria-hidden="true">
       <MobileNavigation />
     </div>
     <video

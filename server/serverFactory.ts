@@ -11,11 +11,20 @@ const serverFactory: FastifyServerFactory = (
         handler(req, res);
     });
     httpServer.on("upgrade", (req, socket, head) => {
-        if (parsedDoc.server.server.wisp) {
-            if (req.url?.endsWith("/wisp/")) {
+        socket.once("error", () => socket.destroy());
+        try {
+            const pathname = req.url?.split("?", 1)[0];
+            if (parsedDoc.server.server.wisp && pathname === "/wisp/") {
+                // Wisp selects its protocol from the trailing slash of the raw URL.
+                req.url = pathname;
                 wisp.routeRequest(req, socket as any, head);
+                return;
             }
+        } catch {
+            // Malformed requests and Wisp routing failures must not crash the server.
         }
+
+        socket.destroy();
     });
     return httpServer;
 };

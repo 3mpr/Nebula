@@ -1,7 +1,8 @@
 import { fileURLToPath } from 'node:url';
 import node from '@astrojs/node';
 import svelte from '@astrojs/svelte';
-import tailwind from '@astrojs/tailwind';
+import tailwind from 'tailwindcss';
+import autoprefixer from 'autoprefixer';
 import playformCompress from '@playform/compress';
 import { scramjetPath } from '@mercuryworkshop/scramjet/path';
 import icon from 'astro-icon';
@@ -25,11 +26,18 @@ await runCopyProxyContext(fileURLToPath(new URL('./', import.meta.url)));
 const STATIC_BUILD = process.env.STATIC_BUILD === '1';
 
 export default defineConfig({
+	compressHTML: true,
 	site: parsedDoc.seo.enabled
 		? parsedDoc.seo.domain || process.env.SITE
 		: 'http://localhost:4321',
 	env: {
 		schema: {
+			ANALYTICS_ENABLED: envField.boolean({
+				context: 'client',
+				access: 'public',
+				optional: true,
+				default: false
+			}),
 			API_URL: envField.string({
 				context: 'server',
 				access: 'secret',
@@ -84,7 +92,6 @@ export default defineConfig({
 		}
 	},
 	integrations: [
-		tailwind(),
 		//sitemap(),
 		icon(),
 		svelte(),
@@ -161,17 +168,23 @@ export default defineConfig({
 		}
 	],
 	vite: {
+		css: {
+			postcss: { plugins: [tailwind(), autoprefixer()] }
+		},
 		plugins: [
 			viteStaticCopy({
 				targets: [
 					{
-						src: `${scramjetPath}/**/*`.replace(/\\/g, '/'),
+						// Ship runtime files only, not declaration trees, source maps, or duplicate bundles.
+						src: `${scramjetPath}/{scramjet.js,scramjet.wasm}`.replace(/\\/g, '/'),
 						dest: 'scram',
+						rename: { stripBase: true },
 						overwrite: false
 					},
 					{
-						src: `node_modules/@mercuryworkshop/scramjet-controller/dist/*`,
+						src: `node_modules/@mercuryworkshop/scramjet-controller/dist/{controller.api.js,controller.inject.js,controller.sw.js}`,
 						dest: 'scram-controller',
+						rename: { stripBase: true },
 						overwrite: false
 					}
 				]

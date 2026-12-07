@@ -1,0 +1,10 @@
+---
+import BrowserWorkspace from "@components/BrowserWorkspace.astro";
+import Layout from "@layouts/Layout.astro";
+import { STATIC_PATHS } from "../../i18n/utils";
+export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: { ...params } }));
+---
+
+<Layout title="Browser workspace">
+  <BrowserWorkspace />
+</Layout>

@@ -11,8 +11,6 @@
     import { installProxyContext } from "@utils/proxyContext";
     import { CATALOG_ORIGIN, STATIC_MARKETPLACE } from "astro:env/client";
     import { BareCompatibleClient, type ProxyTransport } from "@mercuryworkshop/proxy-transports";
-    import LibcurlClient from "@mercuryworkshop/libcurl-transport";
-    import EpoxyClient from "@mercuryworkshop/epoxy-transport";
     const titleText = ` 
      _   _      _           _         ____                  _               
     | \\ | | ___| |__  _   _| | __ _  / ___|  ___ _ ____   _(_) ___ ___  ___ 
@@ -50,19 +48,25 @@
         const wispUrl = await resolveWispServer(server);
         let transport: ProxyTransport;
         switch (transportType) {
-            case 'epoxy':
+            case 'epoxy': {
+                const { default: EpoxyClient } = await import("@mercuryworkshop/epoxy-transport");
                 transport = new EpoxyClient({ wisp: wispUrl });
                 break;
+            }
             case 'libcurl':
-            default:
+            default: {
+                const { default: LibcurlClient } = await import("@mercuryworkshop/libcurl-transport");
                 transport = new LibcurlClient({ wisp: wispUrl });
                 break;
+            }
         }
         window.client = new BareCompatibleClient(transport);
         if (STATIC_MARKETPLACE && CATALOG_ORIGIN) {
-            const marketplaceClient = transportType === "epoxy"
-                ? new BareCompatibleClient(new LibcurlClient({ wisp: wispUrl }))
-                : window.client;
+            let marketplaceClient = window.client;
+            if (transportType === "epoxy") {
+                const { default: LibcurlClient } = await import("@mercuryworkshop/libcurl-transport");
+                marketplaceClient = new BareCompatibleClient(new LibcurlClient({ wisp: wispUrl }));
+            }
             installMarketplaceBridge(navigator.serviceWorker, marketplaceClient, CATALOG_ORIGIN);
             if (!navigator.serviceWorker.controller) {
                 await new Promise<void>((resolve) => {

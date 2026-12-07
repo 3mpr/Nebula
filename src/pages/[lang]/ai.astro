@@ -1,0 +1,12 @@
+---
+import Layout from "@layouts/Layout.astro";
+import AIChat from "@components/AIChat.astro";
+import { getLangFromUrl, STATIC_PATHS } from "../../i18n/utils";
+
+export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: { ...params } }));
+const lang = getLangFromUrl(Astro.url);
+---
+
+<Layout title="AI Chat">
+    <AIChat lang={lang} />
+</Layout>
