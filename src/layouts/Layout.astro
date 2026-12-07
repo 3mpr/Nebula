@@ -43,7 +43,7 @@ const lang = getLangFromUrl(Astro.url);
       id="obfuscated-font-stylesheet"
       transition:persist
     />
-    <script is:inline src="/ob-fonts.js"></script>
+    <script is:inline defer src="/ob-fonts.js"></script>
     <SEO
         title={title}
         titleTemplate={SEOConfig.enabled && Host === SEOConfig.domain  ? 'Nebula | %s': '%s'}

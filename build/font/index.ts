@@ -27,7 +27,7 @@ export function fontObfuscationPlugin() {
     async generateBundle(options: any, bundle: any) {
       const availableFonts = [
         {
-          path: "./public/ttf/Roboto-Regular.ttf",
+          path: "./build/font/Roboto-Regular.ttf",
           name: "roboto-obf",
         },
       ];

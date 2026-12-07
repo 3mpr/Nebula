@@ -1,35 +1,26 @@
 ---
 import LoadingComponent from "@components/Loading.astro";
-import Layout from "@layouts/Layout.astro";
+
+export const prerender = true;
 ---
 
-<Layout title="Loading page..." noHeader="true">
-    <LoadingComponent />
-</Layout>
-<script>
-    import { EventHandler } from "@utils/events";
-    import { navigate } from "astro:transitions/client";
-    function isComingFromIframe() {
-        try {
-            return window.self !== window.top;
-        }
-        catch (e) {
-            return true;
-        }
-    }
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>Loading page...</title>
+        <link rel="stylesheet" href="/nebula.css" />
+    </head>
+    <body>
+        <LoadingComponent />
+    </body>
+</html>
 
-    const eHandle = new EventHandler({
-        events: {
-            "DOMContentLoaded": (() => {
-                const isIframe = isComingFromIframe();
-                if (!isIframe) {
-                    console.log("Assuming request isn't coming from iframe. Redirecting...");
-                    //navigate("/");
-                }
-            }),
-        },
-        logging: false
-    });
-    //Handle the events
-    eHandle.bind();
-</script>
+<style is:global>
+    html,
+    body {
+        height: 100%;
+        margin: 0;
+    }
+</style>

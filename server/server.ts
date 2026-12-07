@@ -12,6 +12,7 @@ import { masqr } from '@rubynetwork/corlink-fastify';
 import { handler as ssrHandler } from "../dist/server/entry.mjs";
 import { parsedDoc } from "./config.js";
 import { serverFactory } from "./serverFactory.js";
+import { clientStaticOptions } from "./staticAssets.js";
 
 const app = Fastify({
     logger: parsedDoc.server.server.logging,
@@ -104,9 +105,9 @@ async function startServer() {
         });
     }
 
-    await app.register(fastifyStatic, {
-        root: fileURLToPath(new URL("../dist/client", import.meta.url))
-    });
+    await app.register(fastifyStatic, clientStaticOptions(
+        fileURLToPath(new URL("../dist/client", import.meta.url))
+    ));
 
     // Avoid loading the DB driver or constructing a DB client when the marketplace is disabled.
     if (parsedDoc.marketplace.enabled) {

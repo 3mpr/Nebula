@@ -29,7 +29,8 @@ export function defineBrowserWorkspace(): void {
         private library: "bookmarks" | "history" = "bookmarks";
         private events = new AbortController();
         private interval?: ReturnType<typeof setInterval>;
-        private persistQueue: Promise<unknown> = Promise.resolve();
+        private pendingPersist?: string;
+        private persisting = false;
 
         private element<T extends HTMLElement>(selector: string): T {
             return this.querySelector<T>(selector)!;
@@ -134,7 +135,7 @@ export function defineBrowserWorkspace(): void {
         private renderTabs(): void {
             const root = this.element("[data-tabs]");
             const focusedId = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>('[role="tab"]')?.dataset.id;
-            root.replaceChildren();
+            const fragment = document.createDocumentFragment();
             for (const tab of this.tabs) {
                 const wrapper = document.createElement("div");
                 wrapper.className = "workspace-tab";
@@ -155,8 +156,9 @@ export function defineBrowserWorkspace(): void {
                 close.setAttribute("aria-label", `Close ${tab.title}`);
                 close.textContent = "×";
                 wrapper.append(select, close);
-                root.append(wrapper);
+                fragment.append(wrapper);
             }
+            root.replaceChildren(fragment);
             if (focusedId) root.querySelector<HTMLElement>(`[data-id="${focusedId}"][role="tab"]`)?.focus();
         }
 
@@ -191,9 +193,11 @@ export function defineBrowserWorkspace(): void {
             if (!target) return;
             const attempt = ++target.attempt;
             try {
-                const engine = await defaultStore.getVal(SettingsVals.proxy.searchEngine).catch(() => null);
+                // Explicit web URLs do not depend on the search-engine preference.
+                const direct = webUrl(input.trim());
+                const engine = direct ? null : await defaultStore.getVal(SettingsVals.proxy.searchEngine).catch(() => null);
                 const template = engine && Object.prototype.hasOwnProperty.call(SearchEngines, engine) ? SearchEngines[engine] : SearchEngines.ddg;
-                const url = resolveAddress(input, template);
+                const url = direct ?? resolveAddress(input, template);
                 this.status("Connecting…");
                 const controller = await this.runtime();
                 if (!this.isConnected || target.attempt !== attempt || !this.tabs.includes(target)) return;
@@ -247,18 +251,35 @@ export function defineBrowserWorkspace(): void {
 
         private record(tab: BrowserTab): void {
             if (this.data.saveVisits && tab.url) {
-                this.data.history = savedPages([{ url: tab.url, title: tab.title, visitedAt: Date.now() }, ...this.data.history], MAX_HISTORY);
+                // Only the new visit needs validation; existing history is already normalized.
+                const [page] = savedPages([{ url: tab.url, title: tab.title, visitedAt: Date.now() }], 1);
+                if (page) this.data.history = [page, ...this.data.history.filter((entry) => entry.url !== page.url)].slice(0, MAX_HISTORY);
             }
             this.persist();
         }
 
         private persist(): void {
             this.data.session = this.data.saveVisits ? this.tabs.filter((tab) => tab.url).map((tab) => ({ url: tab.url, title: tab.title, visitedAt: Date.now() })) : [];
-            const serialized = JSON.stringify(this.data);
-            // Serialize writes so a slower old snapshot cannot overwrite a newer one.
-            this.persistQueue = this.persistQueue.catch(() => {}).then(() => defaultStore.setVal(STORAGE_KEY, serialized)).catch(() => {
-                if (this.isConnected) this.status("Changes could not be saved on this device. Browsing is still available.");
-            });
+            this.pendingPersist = JSON.stringify(this.data);
+            if (!this.persisting) void this.flushPersistence();
+        }
+
+        private async flushPersistence(): Promise<void> {
+            this.persisting = true;
+            try {
+                // Keep writes ordered, but skip obsolete snapshots while storage is busy.
+                while (this.pendingPersist !== undefined) {
+                    const serialized = this.pendingPersist;
+                    this.pendingPersist = undefined;
+                    try {
+                        await defaultStore.setVal(STORAGE_KEY, serialized);
+                    } catch {
+                        if (this.isConnected) this.status("Changes could not be saved on this device. Browsing is still available.");
+                    }
+                }
+            } finally {
+                this.persisting = false;
+            }
         }
 
         private dispose(tab: BrowserTab): void {
@@ -317,13 +338,13 @@ export function defineBrowserWorkspace(): void {
         private renderLibrary(): void {
             this.element("[data-library-title]").textContent = this.library === "bookmarks" ? "Bookmarks" : "History";
             const query = this.element<HTMLInputElement>("[data-filter]").value.trim().toLocaleLowerCase();
-            const pages = this.data[this.library].filter((page) => `${page.title} ${page.url}`.toLocaleLowerCase().includes(query));
+            const pages = query ? this.data[this.library].filter((page) => `${page.title} ${page.url}`.toLocaleLowerCase().includes(query)) : this.data[this.library];
             const root = this.element("[data-library-items]");
-            root.replaceChildren();
+            const fragment = document.createDocumentFragment();
             if (!pages.length) {
                 const empty = document.createElement("li");
                 empty.textContent = query ? "No matching saved pages." : this.library === "history" && !this.data.saveVisits ? "History saving is off." : "No saved pages yet.";
-                root.append(empty);
+                fragment.append(empty);
             }
             for (const page of pages) {
                 const item = document.createElement("li");
@@ -344,8 +365,9 @@ export function defineBrowserWorkspace(): void {
                 remove.textContent = "×";
                 remove.setAttribute("aria-label", `Remove ${page.title || page.url}`);
                 item.append(remove);
-                root.append(item);
+                fragment.append(item);
             }
+            root.replaceChildren(fragment);
         }
 
         private async importBookmarks(input: HTMLInputElement): Promise<void> {

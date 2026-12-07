@@ -1,23 +1,125 @@
 importScripts('./scram-controller/controller.sw.js');
 importScripts('./marketplace-config.js');
 
+const workerScope = self.registration?.scope
+	? new URL(self.registration.scope)
+	: null;
+// Cache only build-fingerprinted assets, never mutable runtime scripts or HTML.
+const staticCachePrefix = workerScope
+	? `nebula-static:${workerScope.href}:`
+	: '';
+const staticCacheName = `${staticCachePrefix}v1`;
+const staticCacheLimit = 128;
+
+async function clearOldStaticCaches() {
+	if (!workerScope || typeof caches === 'undefined') return;
+	try {
+		const names = await caches.keys();
+		await Promise.all(
+			names
+				.filter(
+					name =>
+						name.startsWith(staticCachePrefix) &&
+						name !== staticCacheName
+				)
+				.map(name => caches.delete(name))
+		);
+	} catch {
+		// Storage access must not prevent the proxy worker from activating.
+	}
+}
+
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', event =>
-	event.waitUntil(self.clients.claim())
+	event.waitUntil(Promise.all([self.clients.claim(), clearOldStaticCaches()]))
 );
 
-function isPackageHtml(request) {
+function isStaticAsset(request, url) {
+	if (
+		request.method !== 'GET' ||
+		request.mode === 'navigate' ||
+		['no-store', 'reload', 'no-cache'].includes(request.cache) ||
+		!workerScope ||
+		typeof caches === 'undefined' ||
+		url.origin !== workerScope.origin ||
+		url.search ||
+		!url.pathname.startsWith(workerScope.pathname) ||
+		!/^_astro\/(?:[^/]+\/)*[^/]+\.[\w-]{8,}\.(?:css|m?js|woff2?|ttf|otf|png|jpe?g|gif|webp|avif|svg|ico)$/.test(
+			url.pathname.slice(workerScope.pathname.length)
+		) ||
+		[
+			'range',
+			'authorization',
+			'cache-control',
+			'pragma',
+			'if-none-match',
+			'if-modified-since',
+			'if-match',
+			'if-unmodified-since'
+		].some(name => request.headers.has(name))
+	)
+		return false;
+	return true;
+}
+
+function canCacheStaticResponse(response) {
+	return (
+		response.status === 200 &&
+		!response.redirected &&
+		!/(?:^|,)\s*(?:no-store|no-cache|private)\b/i.test(
+			response.headers.get('cache-control') || ''
+		) &&
+		!response.headers.get('vary')
+			?.split(',').some(name => name.trim() === '*') &&
+		!/^(?:text\/html|application\/xhtml\+xml)\b/i.test(
+			response.headers.get('content-type') || ''
+		)
+	);
+}
+
+function staticAssetResponse(event) {
+	const result = (async () => {
+		let cache;
+		try {
+			cache = await caches.open(staticCacheName);
+			const cached = await cache.match(event.request);
+			if (cached) return { response: cached };
+		} catch {
+			// Private browsing, eviction or quota errors fall back to the network.
+		}
+		return { response: await fetch(event.request), cache };
+	})();
+	// Register lifetime work synchronously; cache writes never delay the response.
+	event.waitUntil(
+		result
+			.then(async ({ response, cache }) => {
+				if (!cache || !canCacheStaticResponse(response)) return;
+				await cache.put(event.request, response.clone());
+				const keys = await cache.keys();
+				await Promise.all(
+					keys
+						.slice(0, Math.max(0, keys.length - staticCacheLimit))
+						.map(key => cache.delete(key))
+				);
+			})
+			.catch(() => {})
+	);
+	return result.then(({ response }) => response);
+}
+
+function isPackageHtml(request, url = new URL(request.url)) {
 	if (
 		request.method !== 'GET' ||
 		request.headers.has('range') ||
-		!self.registration?.scope
+		!workerScope
 	)
 		return false;
-	const url = new URL(request.url);
-	const scope = new URL(self.registration.scope);
-	if (url.origin !== scope.origin || !url.pathname.startsWith(scope.pathname))
+	if (
+		url.origin !== workerScope.origin ||
+		!url.pathname.startsWith(workerScope.pathname)
+	)
 		return false;
-	const path = url.pathname.slice(scope.pathname.length);
+	const path = url.pathname.slice(workerScope.pathname.length);
 	return /^(?:index\.html|(?:loading|en_US|jp)\/(?:[\w-]+\/)*index\.html)$/.test(
 		path
 	);
@@ -184,6 +286,10 @@ self.addEventListener('fetch', function (event) {
 		event.respondWith($scramjetController.route(event));
 		return;
 	}
-	if (isPackageHtml(event.request))
+	if (isStaticAsset(event.request, url)) {
+		event.respondWith(staticAssetResponse(event));
+		return;
+	}
+	if (isPackageHtml(event.request, url))
 		event.respondWith(packageHtmlResponse(event.request));
 });

@@ -173,13 +173,14 @@ export function defineAIChat(): void {
                 const models = await fetchAIModels({ baseUrl: connection.baseUrl, apiKey: connection.apiKey }, operation.controller.signal);
                 if (!this.current(operation)) return;
                 const list = this.element<HTMLDataListElement>("[data-models]");
-                list.replaceChildren();
+                const options = document.createDocumentFragment();
                 for (const model of models) {
                     const option = document.createElement("option");
                     option.value = model;
                     option.textContent = model;
-                    list.append(option);
+                    options.append(option);
                 }
+                list.replaceChildren(options);
                 const input = this.element<HTMLInputElement>("[data-model]");
                 if (!input.value.trim() && models.length) {
                     input.value = models[0];
@@ -217,9 +218,10 @@ export function defineAIChat(): void {
                 const response = await requestAIChat(connection, history, operation.controller.signal);
                 if (!this.current(operation)) return;
                 // Only commit complete pairs. Failed or stopped drafts stay retryable, without duplicate turns.
+                const firstNewMessage = this.messages.length;
                 this.messages.push({ role: "user", content }, { role: "assistant", content: response });
                 if (input.value === draft) input.value = "";
-                this.renderMessages();
+                this.renderMessages(firstNewMessage);
                 this.status("Response received. Ready for your next message.");
             } catch (error) {
                 if (this.current(operation)) {
@@ -264,10 +266,14 @@ export function defineAIChat(): void {
             status.dataset.error = String(error);
         }
 
-        private renderMessages(): void {
+        private renderMessages(start = 0): void {
             const thread = this.element("[data-thread]");
-            thread.replaceChildren();
-            for (const message of this.messages) {
+            // Completed turns are immutable. Keep their nodes (and any text
+            // selection) instead of rebuilding the entire transcript per reply.
+            if (start === 0) thread.replaceChildren();
+            const additions = document.createDocumentFragment();
+            for (let index = start; index < this.messages.length; index++) {
+                const message = this.messages[index];
                 const item = document.createElement("article");
                 item.className = `ai-message ai-message-${message.role}`;
                 item.dataset.role = message.role;
@@ -278,8 +284,9 @@ export function defineAIChat(): void {
                 content.className = "ai-message-content";
                 content.textContent = message.content;
                 item.append(label, content);
-                thread.append(item);
+                additions.append(item);
             }
+            thread.append(additions);
             this.element("[data-empty]").hidden = this.messages.length > 0;
             thread.scrollTop = thread.scrollHeight;
         }

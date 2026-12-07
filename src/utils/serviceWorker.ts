@@ -49,7 +49,7 @@ function* createProxyScripts() {
 }
 
 /**
- * Function that resolves ONLY when uv and Scramjet are not undefined. This prevents us from using these values before they are added and executed.
+ * Resolves only when both Scramjet scripts are ready to use.
  *
  * @example
  * await checkProxyScripts() ;
@@ -57,18 +57,35 @@ function* createProxyScripts() {
  * checkProxyScripts().then(() => { // Do something });
  */
 const checkProxyScripts = (): Promise<void> => {
+	const ready = () =>
+		typeof $scramjet !== 'undefined' &&
+		typeof $scramjetController !== 'undefined';
+	// Scripts commonly finish loading before this check; avoid a polling tick.
+	if (ready()) return Promise.resolve();
 	return new Promise(resolve => {
 		const checkScript = setInterval(() => {
-			if (
-				typeof $scramjet !== 'undefined' &&
-				typeof $scramjetController !== 'undefined'
-			) {
+			if (ready()) {
 				clearInterval(checkScript);
 				resolve();
 			}
 		}, 100);
 	});
 };
+
+/** Fetch both classic scripts together, retaining their dependency execution order. */
+async function loadProxyScripts(): Promise<void> {
+	await Promise.all(Array.from(createProxyScripts(), script => {
+		// Dynamically inserted scripts default to async. Opt out before insertion
+		// so the controller executes after Scramjet, without serial downloads.
+		script.async = false;
+		return new Promise<void>((resolve, reject) => {
+			script.addEventListener('load', () => resolve(), { once: true });
+			script.addEventListener('error', () => reject(new Error('Proxy script failed to load')), { once: true });
+			document.body.appendChild(script);
+		});
+	}));
+	await checkProxyScripts();
+}
 
 type SWInit = {
 	serviceWorker: ServiceWorkerRegistration;
@@ -245,4 +262,4 @@ class SW {
 	}
 }
 
-export { createScript, createProxyScripts, checkProxyScripts, SW };
+export { createScript, createProxyScripts, checkProxyScripts, loadProxyScripts, SW };

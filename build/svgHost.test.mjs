@@ -448,7 +448,8 @@ test('rehosts minified local resource and directory URLs without duplicating the
 			join(dir, 'en_US/games/index.html'),
 			'<!DOCTYPE html><html><head><link rel=stylesheet href=/_astro/app.css><style>body{background:url(/logo.png)}</style></head><body><script type=module src=/_astro/app.js></script><iframe src=/loading></iframe><iframe src="/loading/?boot=1#ready"></iframe><a href=/en_US/games>Games</a><a href=/en_US/games/>Games</a><img src=/logo.png><img src=//images.example/logo.png><a href=https://external.example/>External</a></body></html>'
 		);
-		assert.equal(rehostStaticHtmlFiles(dir), 2);
+		assert.equal(rehostStaticHtmlFiles(dir), 1);
+		assert.equal(readFileSync(join(dir, 'loading/index.html'), 'utf8'), '<html><body>Loading</body></html>');
 		const path = join(dir, 'en_US/games/index.html');
 		const html = readFileSync(path, 'utf8');
 		assert.match(html, /href="\.\.\/\.\.\/_astro\/app\.css"/);
@@ -470,6 +471,22 @@ test('rehosts minified local resource and directory URLs without duplicating the
 		assert.equal(rehostStaticHtmlFiles(dir), 0);
 		assert.equal(readFileSync(path, 'utf8'), html);
 		assert.equal((html.match(/self\.__ddxBase=/g) || []).length, 1);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('the script-free loading placeholder rebases its stylesheet without bootstrapping JavaScript', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'nebula-static-loader-'));
+	try {
+		mkdirSync(join(dir, 'loading'), { recursive: true });
+		const path = join(dir, 'loading/index.html');
+		writeFileSync(path, '<!doctype html><html><head><link rel="stylesheet" href="/nebula.css"></head><body>Loading</body></html>');
+		assert.equal(rehostStaticHtmlFiles(dir), 1);
+		const html = readFileSync(path, 'utf8');
+		assert.match(html, /href="\.\.\/nebula\.css"/);
+		assert.doesNotMatch(html, /<script\b|__ddxBase/);
+		assert.equal(rehostStaticHtmlFiles(dir), 0);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

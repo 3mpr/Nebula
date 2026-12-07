@@ -1,6 +1,6 @@
 <script>
     import { EventHandler } from "@utils/events";
-    import { SW, createProxyScripts, checkProxyScripts } from "@utils/serviceWorker";
+    import { SW, loadProxyScripts } from "@utils/serviceWorker";
     import { staticAssetLocation } from "@utils/staticAssetLocation";
     import { defaultStore } from "@utils/storage";
     import { Settings } from "@utils/settings";
@@ -25,41 +25,27 @@
         log({ type: 'normal', bg: true, prefix: false }, info);
         log({ type: 'normal', bg: true, prefix: false }, sysInfo);
         log({ type: 'info', bg: true, prefix: true }, "General init...");
-        for (const script of createProxyScripts()) {
-            let { promise, resolve, reject } = Promise.withResolvers();
-            console.log(promise)
-            script.addEventListener('load', () => {
-                console.log(script.src)
-                resolve(script.src);
-            });
-            script.addEventListener('error', () => {
-                reject();
-            });
-            document.body.appendChild(script);
-            await promise;
-        }
-        await checkProxyScripts();
         const sw = new SW();
-        const { serviceWorker } = await sw.getSWInfo();
-        const server = await defaultStore.getVal(SettingsVals.proxy.wispServer);
-        const transportType = await defaultStore.getVal(SettingsVals.proxy.transport.key);
-        // Resolve the wisp URL (the "generated" option validates a live
-        // nightwisp endpoint; "default"/"custom" resolve synchronously).
-        const wispUrl = await resolveWispServer(server);
-        let transport: ProxyTransport;
-        switch (transportType) {
-            case 'epoxy': {
-                const { default: EpoxyClient } = await import("@mercuryworkshop/epoxy-transport");
-                transport = new EpoxyClient({ wisp: wispUrl });
-                break;
-            }
-            case 'libcurl':
-            default: {
-                const { default: LibcurlClient } = await import("@mercuryworkshop/libcurl-transport");
-                transport = new LibcurlClient({ wisp: wispUrl });
-                break;
-            }
-        }
+        // Worker activation, script downloads and stored preferences are independent.
+        // Likewise, overlap the selected transport download with endpoint probing.
+        const transportReady = Promise.all([
+            defaultStore.getVal(SettingsVals.proxy.wispServer),
+            defaultStore.getVal(SettingsVals.proxy.transport.key),
+        ]).then(async ([server, transportType]) => {
+            const [wispUrl, { default: Transport }] = await Promise.all([
+                resolveWispServer(server),
+                transportType === 'epoxy'
+                    ? import("@mercuryworkshop/epoxy-transport")
+                    : import("@mercuryworkshop/libcurl-transport"),
+            ]);
+            const transport: ProxyTransport = new Transport({ wisp: wispUrl });
+            return { transportType, transport, wispUrl };
+        });
+        const [{ serviceWorker }, { transportType, transport, wispUrl }] = await Promise.all([
+            sw.getSWInfo(),
+            transportReady,
+            loadProxyScripts(),
+        ]);
         window.client = new BareCompatibleClient(transport);
         if (STATIC_MARKETPLACE && CATALOG_ORIGIN) {
             let marketplaceClient = window.client;
@@ -141,10 +127,12 @@
     }
     
     const handleTheme = async (marketplace: Marketplace) => {
-        const name = await marketplace.getValueFromStore(SettingsVals.marketPlace.appearance.theme.name);
-        const payload = await marketplace.getValueFromStore(SettingsVals.marketPlace.appearance.theme.payload);
-        const video = await marketplace.getValueFromStore(SettingsVals.marketPlace.appearance.video);
-        const image = await marketplace.getValueFromStore(SettingsVals.marketPlace.appearance.image);
+        const [name, payload, video, image] = await Promise.all([
+            marketplace.getValueFromStore(SettingsVals.marketPlace.appearance.theme.name),
+            marketplace.getValueFromStore(SettingsVals.marketPlace.appearance.theme.payload),
+            marketplace.getValueFromStore(SettingsVals.marketPlace.appearance.video),
+            marketplace.getValueFromStore(SettingsVals.marketPlace.appearance.image),
+        ]);
         if (name !== null) {
             marketplace.theme({
                 type: 'normal',

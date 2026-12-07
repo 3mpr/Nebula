@@ -17,7 +17,7 @@ const settle = async () => { for (let index = 0; index < 30; index++) await Prom
 async function fixture(initial = null, options = {}) {
     const dom = new JSDOM(markup, { url: options.url ?? "https://nebula.example/en_US/browser/", runScripts: "outside-only" });
     const { window } = dom;
-    const state = { raw: initial, navigations: [], writes: [], frames: [] };
+    const state = { raw: initial, navigations: [], reads: [], writes: [], frames: [], pageNormalizationCandidates: 0 };
     const runtime = {
         frames: state.frames,
         config: { codec: { decode: decodeURIComponent } },
@@ -36,15 +36,25 @@ async function fixture(initial = null, options = {}) {
     };
     const dependencies = {
         "./storage": { defaultStore: {
-            async getVal(key) { return key === "browserWorkspace" ? state.raw : options.engine ?? null; },
-            async setVal(_key, value) { state.writes.push(value); state.raw = value; },
+            async getVal(key) { state.reads.push(key); return key === "browserWorkspace" ? state.raw : options.engine ?? null; },
+            async setVal(_key, value) {
+                state.writes.push(value);
+                if (options.write) await options.write(value, state.writes.length);
+                state.raw = value;
+            },
         } },
         "./values": {
-            SearchEngines: { ddg: "https://duckduckgo.com/?q=%s" },
+            SearchEngines: { ddg: "https://duckduckgo.com/?q=%s", other: "https://search.example/?q=%s" },
             SettingsVals: { proxy: { searchEngine: "searchEngine" } },
         },
         "./proxyContext-ready": { waitForProxyController: async () => runtime },
-        "./browserData": browserData,
+        "./browserData": {
+            ...browserData,
+            savedPages(value, limit) {
+                state.pageNormalizationCandidates += Array.isArray(value) ? value.length : 0;
+                return browserData.savedPages(value, limit);
+            },
+        },
     };
     const context = dom.getInternalVMContext();
     // Imported pure helpers and the simulated page share Error identity in production.
@@ -129,6 +139,24 @@ test("navigation is HTTPS-first, blocks unsafe schemes, and reuses a tab frame",
     } finally { app.close(); }
 });
 
+test("direct web addresses bypass search-engine storage while searches read the current preference", async () => {
+    const options = { engine: "ddg" };
+    const app = await fixture(null, options);
+    try {
+        await app.go(" https://example.com/path ");
+        await app.go("http://two.example/");
+        assert.equal(app.state.reads.filter((key) => key === "searchEngine").length, 0);
+        await app.go("first search");
+        options.engine = "other";
+        await app.go("second search");
+        assert.equal(app.state.reads.filter((key) => key === "searchEngine").length, 2);
+        assert.deepEqual(app.state.navigations, [
+            "https://example.com/path", "http://two.example/",
+            "https://duckduckgo.com/?q=first%20search", "https://search.example/?q=second%20search",
+        ]);
+    } finally { app.close(); }
+});
+
 test("tabs isolate frames, switch visibility, support arrows, and release closed frames", async () => {
     const app = await fixture();
     try {
@@ -150,6 +178,44 @@ test("tabs isolate frames, switch visibility, support arrows, and release closed
         await app.click("reload");
         assert.deepEqual(app.state.navigations.slice(-3), ["back", "forward", "reload"]);
     } finally { app.close(); }
+});
+
+test("tab and saved-page renders each replace the live list in a single mutation", async () => {
+    const bookmarks = Array.from({ length: browserData.MAX_BOOKMARKS }, (_, index) => ({
+        url: `https://page${index}.example/`, title: `Page ${index}`, visitedAt: index,
+    }));
+    const app = await fixture(JSON.stringify({ version: 1, bookmarks }));
+    const mutations = [];
+    const observer = new app.window.MutationObserver((records) => mutations.push(...records));
+    try {
+        observer.observe(app.query("[data-tabs]"), { childList: true });
+        await app.click("new-tab");
+        assert.equal(mutations.length, 1);
+        assert.equal(mutations[0].addedNodes.length, 2);
+        observer.disconnect();
+        mutations.length = 0;
+        observer.observe(app.query("[data-library-items]"), { childList: true });
+        await app.click("bookmarks");
+        assert.equal(mutations.length, 1);
+        assert.equal(mutations[0].addedNodes.length, browserData.MAX_BOOKMARKS);
+        assert.equal(app.query("[data-library-items]").children.length, browserData.MAX_BOOKMARKS);
+        mutations.length = 0;
+        const filter = app.query("[data-filter]");
+        filter.value = " PaGe 199 ";
+        filter.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+        await settle();
+        assert.equal(mutations.length, 1);
+        assert.equal(app.query("[data-library-items]").children.length, 1);
+        assert.equal(app.query('[data-action="open-page"]').dataset.url, "https://page199.example/");
+        filter.value = "no matches";
+        filter.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+        await settle();
+        assert.equal(app.query("[data-library-items]").textContent, "No matching saved pages.");
+        filter.value = "";
+        filter.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+        await settle();
+        assert.equal(app.query("[data-library-items]").children.length, browserData.MAX_BOOKMARKS);
+    } finally { observer.disconnect(); app.close(); }
 });
 
 test("bookmarks are explicit, local, removable, and rendered as text", async () => {
@@ -189,6 +255,76 @@ test("history/session saving is opt-in and disabling it deletes saved visits", a
         assert.equal(data.session.length, 0);
         assert.equal(data.bookmarks.length, 1);
     } finally { app.close(); }
+});
+
+test("recording visits reuses normalized history while keeping recency, limits, and title bounds", async () => {
+    const history = Array.from({ length: browserData.MAX_HISTORY }, (_, index) => ({
+        url: `https://page${index}.example/`, title: `Page ${index}`, visitedAt: index,
+    }));
+    const app = await fixture(JSON.stringify({ version: 1, saveVisits: true, history }));
+    try {
+        await app.go("https://page250.example");
+        let saved = JSON.parse(app.state.raw).history;
+        assert.equal(saved.length, browserData.MAX_HISTORY);
+        assert.equal(saved[0].url, "https://page250.example/");
+        assert.equal(saved.filter((page) => page.url === saved[0].url).length, 1);
+        assert.deepEqual(saved.slice(1), history.filter((page) => page.url !== saved[0].url));
+        const hostname = `${"x".repeat(220)}.example`;
+        await app.go(`https://${hostname}/`);
+        saved = JSON.parse(app.state.raw).history;
+        assert.equal(saved.length, browserData.MAX_HISTORY);
+        assert.equal(saved[0].title, hostname.slice(0, 200));
+        assert.equal(saved.at(-1).url, "https://page498.example/");
+        assert.equal(app.state.pageNormalizationCandidates, 2);
+        // Normalization can expand an otherwise allowed input beyond the saved-URL limit.
+        const expanded = `https://example.com/${"é".repeat(1000)}`;
+        await app.go(expanded);
+        assert.equal(app.state.navigations.at(-1), new URL(expanded).href);
+        assert.deepEqual(JSON.parse(app.state.raw).history, saved);
+    } finally { app.close(); }
+});
+
+test("slow storage coalesces pending snapshots without losing bookmarks or newer visits", async () => {
+    let release;
+    const blocked = new Promise((resolve) => { release = resolve; });
+    const app = await fixture(null, { write: (_value, index) => index === 1 ? blocked : undefined });
+    try {
+        await app.saving(true);
+        await app.go("https://one.example/");
+        await app.click("bookmark");
+        await app.go("https://two.example/");
+        assert.equal(app.state.writes.length, 1);
+        app.root.remove();
+        release();
+        await settle();
+        assert.equal(app.state.writes.length, 2);
+        const data = JSON.parse(app.state.raw);
+        assert.equal(data.bookmarks[0].url, "https://one.example/");
+        assert.deepEqual(data.history.map((page) => page.url), ["https://two.example/", "https://one.example/"]);
+        assert.deepEqual(data.session.map((page) => page.url), ["https://two.example/"]);
+    } finally { release(); await settle(); app.close(); }
+});
+
+test("a failed write does not block the newest pending snapshot or clearing saved visits", async () => {
+    let reject;
+    const blocked = new Promise((_resolve, fail) => { reject = fail; });
+    const app = await fixture(null, { write: (_value, index) => index === 1 ? blocked : undefined });
+    try {
+        await app.saving(true);
+        await app.go("https://one.example/");
+        await app.click("bookmark");
+        await app.saving(false);
+        reject(new Error("Storage unavailable"));
+        await settle();
+        assert.equal(app.state.writes.length, 2);
+        const data = JSON.parse(app.state.raw);
+        assert.equal(data.saveVisits, false);
+        assert.deepEqual(data.history, []);
+        assert.deepEqual(data.session, []);
+        assert.equal(data.bookmarks[0].url, "https://one.example/");
+        await app.click("bookmark");
+        assert.equal(JSON.parse(app.state.raw).bookmarks.length, 0);
+    } finally { reject(new Error("Storage unavailable")); await settle(); app.close(); }
 });
 
 test("saved sessions never auto-connect; explicit restore creates distinct tabs", async () => {

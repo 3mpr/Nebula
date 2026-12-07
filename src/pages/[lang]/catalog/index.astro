@@ -161,7 +161,7 @@ const lang = getLangFromUrl(Astro.url);
           .join("");
         return `<a data-catalog-card href="/${esc(lang)}/catalog/package/?pkg=${esc(encodeURIComponent(pName))}" class="rounded-3xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-text-color">
           <div class="bg-navbar-color w-64 rounded-3xl shadow-lg overflow-hidden transition-transform duration-300 hover:scale-105 text-text-color">
-            <img data-catalog-src="${esc(`/packages/${pName}/${a.image}`)}" alt="${esc(a.title)}" class="w-full h-40 object-cover bg-navbar-text-color/10" />
+            <img loading="lazy" decoding="async" data-catalog-src="${esc(`/packages/${pName}/${a.image}`)}" alt="${esc(a.title)}" class="w-full h-40 object-cover bg-navbar-text-color/10" />
             <div class="p-6 text-sm break-words">
               <h2 class="font-semibold text-2xl mb-2">${esc(a.title)}</h2>
               <p class="mb-2">By ${esc(a.author)}</p>
@@ -174,9 +174,6 @@ const lang = getLangFromUrl(Astro.url);
         </a>`;
       })
       .join("");
-    // Proxy each card image through the transport (blob: URL) so cross-origin
-    // catalog images aren't blocked by COEP.
-    void applyCatalogMedia(root);
   };
 
   const renderPagination = (
@@ -239,22 +236,37 @@ const lang = getLangFromUrl(Astro.url);
       searchText: string;
       type: Asset["type"];
     }[] = [];
+    let filterFrame = 0;
+    let filteredQuery: string | undefined;
+    let filteredType: string | undefined;
+    let visible = 0;
+
+    const cancelFilterFrame = () => {
+      if (filterFrame) cancelAnimationFrame(filterFrame);
+      filterFrame = 0;
+    };
+    document.addEventListener("astro:before-swap", cancelFilterFrame, { once: true });
 
     const applyFilters = (updateUrl = false) => {
+      cancelFilterFrame();
       const query = search.value.trim();
       const normalizedQuery = query.toLocaleLowerCase();
-      let visible = 0;
-      packages.forEach((pkg) => {
-        const matchesType =
-          type.value === "all" ||
-          (type.value === "theme"
-            ? pkg.type === "theme"
-            : pkg.type === "plugin-page" || pkg.type === "plugin-sw");
-        const matches = matchesType && pkg.searchText.includes(normalizedQuery);
-        // Keep the original cards and proxied media instead of rebuilding them.
-        pkg.card.hidden = !matches;
-        if (matches) visible++;
-      });
+      if (filteredQuery !== normalizedQuery || filteredType !== type.value) {
+        visible = 0;
+        packages.forEach((pkg) => {
+          const matchesType =
+            type.value === "all" ||
+            (type.value === "theme"
+              ? pkg.type === "theme"
+              : pkg.type === "plugin-page" || pkg.type === "plugin-sw");
+          const matches = matchesType && pkg.searchText.includes(normalizedQuery);
+          // Keep cards/media and avoid redundant attribute mutations.
+          if (pkg.card.hidden !== !matches) pkg.card.hidden = !matches;
+          if (matches) visible++;
+        });
+        filteredQuery = normalizedQuery;
+        filteredType = type.value;
+      }
       clear.disabled = !query && type.value === "all";
       empty.hidden = visible > 0;
       emptyTitle.textContent = packages.length
@@ -282,8 +294,17 @@ const lang = getLangFromUrl(Astro.url);
       }
     };
 
-    form.addEventListener("submit", (event) => event.preventDefault());
-    search.addEventListener("input", () => applyFilters(true));
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      applyFilters(true);
+    });
+    search.addEventListener("input", () => {
+      if (filterFrame) return;
+      filterFrame = requestAnimationFrame(() => {
+        filterFrame = 0;
+        if (root.isConnected) applyFilters(true);
+      });
+    });
     type.addEventListener("change", () => applyFilters(true));
     clear.addEventListener("click", () => {
       search.value = "";
@@ -320,8 +341,13 @@ const lang = getLangFromUrl(Astro.url);
             .join(" ")
             .toLocaleLowerCase(),
         }));
+        filteredQuery = undefined;
+        filteredType = undefined;
         filters.disabled = false;
         applyFilters();
+        // Register only after initial filtering; hidden/offscreen cards do not
+        // start proxy requests until they approach the viewport.
+        void applyCatalogMedia(root);
       } catch (e) {
         if (!root.isConnected) return;
         status.textContent = "Failed to load the catalog. Try loading it again.";

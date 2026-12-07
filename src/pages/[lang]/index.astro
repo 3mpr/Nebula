@@ -50,6 +50,7 @@ function getCurrentYear() {
     </div>
     <iframe
       id="neb-iframe"
+      loading="lazy"
       class="hidden z-100 w-full h-full absolute top-0 bottom-0 bg-primary"
       src="/loading/"></iframe>
     <div
@@ -152,6 +153,7 @@ function getCurrentYear() {
         };
 
         const setActiveOption = (index: number) => {
+            if (index === activeOption) return;
             const options = Array.from(omnibox.querySelectorAll<HTMLElement>('[role="option"]'));
             if (options.length === 0) return;
 

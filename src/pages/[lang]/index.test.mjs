@@ -15,6 +15,7 @@ class Element extends EventTarget {
         super();
         this.id = id;
         this.attributes = new Map();
+        this.attributeWrites = 0;
         this.children = [];
         this.value = "";
         this.text = "";
@@ -45,7 +46,7 @@ class Element extends EventTarget {
         throw new Error("Search content must not be assigned as HTML");
     }
 
-    setAttribute(name, value) { this.attributes.set(name, value); }
+    setAttribute(name, value) { this.attributeWrites += 1; this.attributes.set(name, value); }
     getAttribute(name) { return this.attributes.get(name) ?? null; }
     removeAttribute(name) { this.attributes.delete(name); }
     appendChild(child) { this.children.push(child); }
@@ -198,6 +199,21 @@ test("markup exposes a labelled combobox, listbox, and live status", () => {
     assert.doesNotMatch(script, /\.innerHTML\s*=/);
 });
 
+test("the hidden proxy iframe defers its loading document until it is needed", () => {
+    const iframe = page.match(/<iframe\b[^>]*id="neb-iframe"[^>]*>/)[0];
+    assert.match(iframe, /loading="lazy"/);
+    assert.match(iframe, /src="\/loading\/"/);
+});
+
+test("the shared layout defers its font runtime after configuring it", () => {
+    const layout = readFileSync(new URL("../../layouts/Layout.astro", import.meta.url), "utf8");
+    const scripts = [...layout.matchAll(/<script\b[^>]*\bsrc="\/ob-fonts\.js"[^>]*>/g)];
+    assert.equal(scripts.length, 1);
+    assert.match(scripts[0][0], /\bdefer\b/);
+    assert.match(scripts[0][0], /\bis:inline\b/);
+    assert.ok(layout.indexOf("window.FONT_OBFUSCATION_CONFIG") < scripts[0].index);
+});
+
 test("typing is debounced and uses an encoded, trimmed query", async () => {
     const home = createHome();
     home.type("ne");
@@ -293,6 +309,23 @@ test("pointer selection keeps input focus and clicks submit directly", async () 
     option.dispatchEvent(new Event("click"));
     await settle();
     assert.equal(home.navigations[0], "https://duckduckgo.com/?q=clicked%20result");
+});
+
+test("pointer movement within the active suggestion does not rewrite ARIA state", async () => {
+    const home = createHome();
+    await home.suggest(["one", "two", "three", "four", "five", "six"]);
+    const option = home.omnibox.children[1];
+    option.dispatchEvent(new Event("pointermove"));
+    const elements = [home.input, ...home.omnibox.children];
+    const before = elements.reduce((total, element) => total + element.attributeWrites, 0);
+
+    for (let i = 0; i < 100; i += 1) option.dispatchEvent(new Event("pointermove"));
+
+    const after = elements.reduce((total, element) => total + element.attributeWrites, 0);
+    assert.equal(after - before, 0);
+    assert.equal(home.input.getAttribute("aria-activedescendant"), option.id);
+    home.key("ArrowDown");
+    assert.equal(home.input.getAttribute("aria-activedescendant"), home.omnibox.children[2].id);
 });
 
 test("IME composition does not submit or request incomplete text", async () => {

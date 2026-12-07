@@ -212,6 +212,25 @@ test("an empty model list leaves manual model entry available", async () => {
     } finally { app.close(); }
 });
 
+test("large model lists replace the live datalist in one DOM mutation", async () => {
+    const models = Array.from({ length: 2000 }, (_, index) => `model-${index}`);
+    const app = await fixture({ models: async () => models });
+    try {
+        await app.configure({ model: "" });
+        const list = app.query("[data-models]");
+        const mutations = [];
+        const observer = new app.window.MutationObserver((records) => mutations.push(...records));
+        observer.observe(list, { childList: true });
+        await app.click("load-models");
+        observer.disconnect();
+        assert.equal(list.children.length, models.length);
+        assert.equal(mutations.length, 1);
+        assert.equal(mutations[0].addedNodes.length, models.length);
+        assert.equal(list.lastElementChild.value, "model-1999");
+        assert.equal(app.query("[data-model]").value, "model-0");
+    } finally { app.close(); }
+});
+
 test("model loading locks competing actions and Stop aborts without accepting a late result", async () => {
     const old = deferred();
     const next = deferred();
@@ -334,6 +353,38 @@ test("duplicate sends are blocked and stopped drafts retry without a duplicate t
         assert.deepEqual(contents(app), ["Retry this draft", "Retried response"]);
         assert.equal(app.query("[data-message]").value, "");
         assertBusy(app, false);
+    } finally { app.close(); }
+});
+
+test("successful replies only append new message nodes and preserve earlier text ranges", async () => {
+    const app = await fixture();
+    try {
+        await app.configure();
+        await app.send("The first question");
+        const thread = app.query("[data-thread]");
+        const firstPair = Array.from(thread.children);
+        const selectedText = firstPair[0].querySelector("p").firstChild;
+        const range = app.window.document.createRange();
+        range.setStart(selectedText, 4);
+        range.setEnd(selectedText, 9);
+        const mutations = [];
+        const observer = new app.window.MutationObserver((records) => mutations.push(...records));
+        observer.observe(thread, { childList: true });
+        for (let index = 0; index < 20; index++) await app.send(`Follow-up ${index}`);
+        observer.disconnect();
+        assert.equal(thread.children.length, 42);
+        assert.equal(thread.children[0], firstPair[0]);
+        assert.equal(thread.children[1], firstPair[1]);
+        assert.equal(range.startContainer, selectedText);
+        assert.equal(range.toString(), "first");
+        assert.equal(mutations.length, 20);
+        assert.ok(mutations.every((record) => record.addedNodes.length === 2 && record.removedNodes.length === 0));
+        await app.click("new-chat");
+        assert.equal(thread.children.length, 0);
+        assert.equal(app.query("[data-empty]").hidden, false);
+        await app.send("Fresh chat");
+        assert.equal(thread.children.length, 2);
+        assert.notEqual(thread.firstElementChild, firstPair[0]);
     } finally { app.close(); }
 });
 

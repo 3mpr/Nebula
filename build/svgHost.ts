@@ -189,7 +189,10 @@ export function rehostStaticHtmlFiles(distDirectory: string): number {
 						`url(${quote}${prefix}${target.slice(1)}${suffix}${quote})`
 				);
 			const baseScript = `<script>self.__ddxBase=new URL(${JSON.stringify(prefix)},location.href).href</script>`;
-			if (rebased.includes(baseScript)) {
+			if (rel.split(sep).join('/') === 'loading/index.html' && !/<script\b/i.test(rebased)) {
+				// The loading iframe is deliberately script-free. Its rebased CSS
+				// needs no runtime package base or application initialization.
+			} else if (rebased.includes(baseScript)) {
 				// Already rehosted: retain the existing package base script.
 			} else if (/<head\b[^>]*>/i.test(rebased)) {
 				rebased = rebased.replace(

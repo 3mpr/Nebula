@@ -12,6 +12,8 @@ function fontObfuscationRuntime() {
   let mappingsLoaded = false;
   let bootPromise = null;
   let currentObserver = null;
+  let pendingTrees = new Map();
+  let treeProcessingScheduled = false;
   let globalObfuscationEnabled = true;
   let defaultFontType = "roboto";
   if (typeof window !== "undefined" && window.FONT_OBFUSCATION_CONFIG) {
@@ -55,29 +57,34 @@ function fontObfuscationRuntime() {
     if (mappingsLoaded) return true;
     try {
       var _base = self.__ddxBase || new URL("./", document.baseURI).href;
-      const [robotoResponse, robotoRevResponse] = await Promise.all([
-        fetch(_base + "roboto-obf-mappings.json"),
-        fetch(_base + "roboto-obf-reverse-mappings.json"),
-      ]);
-      if (robotoResponse.ok === false || robotoRevResponse.ok === false) {
+      const robotoResponse = await fetch(_base + "roboto-obf-mappings.json");
+      if (robotoResponse.ok === false) {
         return false;
       }
 
-      const [robotoMap, robotoRev] = await Promise.all([
-        robotoResponse.json(),
-        robotoRevResponse.json(),
-      ]);
+      const robotoMap = await robotoResponse.json();
       if (
         !robotoMap ||
         typeof robotoMap !== "object" ||
         Array.isArray(robotoMap) ||
-        Object.keys(robotoMap).length === 0 ||
-        !robotoRev ||
-        typeof robotoRev !== "object" ||
-        Array.isArray(robotoRev) ||
-        Object.keys(robotoRev).length === 0
+        Object.keys(robotoMap).length === 0
       ) {
         return false;
+      }
+
+      // Both files describe the same bijection. Derive the inverse once rather
+      // than making every page load fetch a second copy of the mapping.
+      const robotoRev = {};
+      for (const [encoded, decoded] of Object.entries(robotoMap)) {
+        if (
+          encoded.length !== 1 ||
+          typeof decoded !== "string" ||
+          decoded.length !== 1 ||
+          Object.hasOwn(robotoRev, decoded)
+        ) {
+          return false;
+        }
+        robotoRev[decoded] = encoded;
       }
 
       mappings = { roboto: robotoMap };
@@ -126,68 +133,54 @@ function fontObfuscationRuntime() {
     return "roboto";
   }
 
+  function matchesAny(element, selectors, ancestors = false) {
+    if (!selectors.length) return false;
+    const match = ancestors && element.closest ? element.closest : element.matches;
+    if (!match) return false;
+    try {
+      return !!match.call(element, selectors.join(","));
+    } catch (e) {
+      // The public config is mutable. One invalid custom selector must not
+      // disable the other selectors (or break a native DOM setter).
+      return selectors.some((selector) => {
+        try {
+          return !!match.call(element, selector);
+        } catch (e) {
+          return false;
+        }
+      });
+    }
+  }
+
   function shouldObfuscate(element) {
     if (!element || !initialized) return false;
 
-    for (const selector of obfuscationConfig.forceObfuscateSelectors) {
-      try {
-        if (element.matches && element.matches(selector)) return true;
-      } catch (e) {}
-    }
+    if (matchesAny(element, obfuscationConfig.forceObfuscateSelectors)) return true;
 
     if (!globalObfuscationEnabled) return false;
 
-    for (const selector of obfuscationConfig.excludeSelectors) {
-      try {
-        if (element.matches && element.matches(selector)) return false;
-        if (element.closest && element.closest(selector)) return false;
-      } catch (e) {}
-    }
-
-    for (const selector of obfuscationConfig.inputElements) {
-      try {
-        if (element.matches && element.matches(selector)) {
-          return true;
-        }
-      } catch (e) {}
-    }
-
-    if (element.hasAttribute && element.hasAttribute("data-lucide")) {
+    if (matchesAny(element, obfuscationConfig.excludeSelectors, true)) {
       return false;
     }
 
+    // Preserve the input exception and these built-in safeguards even when a
+    // caller removes their selectors from the public excludeSelectors array.
     if (
-      element.closest &&
-      element.closest(".no-obfuscate, [data-no-obfuscate]")
+      (element.hasAttribute && element.hasAttribute("data-lucide")) ||
+      (element.closest && element.closest(".no-obfuscate, [data-no-obfuscate]"))
     ) {
-      return false;
+      return matchesAny(element, obfuscationConfig.inputElements);
     }
 
     return true;
   }
 
-  function processText(element, text) {
-    if (!shouldObfuscate(element)) return text;
-    const fontType = detectFontType(element);
-    return encode(text, fontType);
-  }
-
+  // Call only after shouldObfuscate. Do not cache eligibility: nodes can move,
+  // and callers can change exclusions/force selectors through the public API.
   function applyObfuscatedFont(element) {
-    if (!element || !shouldObfuscate(element)) return;
-
-    const isInputElement = obfuscationConfig.inputElements.some((selector) => {
-      try {
-        return element.matches && element.matches(selector);
-      } catch (e) {
-        return false;
-      }
-    });
-
-    if (isInputElement) {
+    if (matchesAny(element, obfuscationConfig.inputElements)) {
       return;
     }
-
-    const fontType = detectFontType(element);
 
     if (
       !element.classList.contains("ob-p") &&
@@ -196,8 +189,19 @@ function fontObfuscationRuntime() {
       element.classList.add("ob-p");
     }
 
-    element.style.fontFamily = "'roboto-obf', sans-serif";
-    element.style.fontVariantLigatures = "none";
+    // CSSOM implementations normalize font-family quotes differently. Compare
+    // the equivalent serializations instead of reassigning on every visit.
+    const family = element.style.fontFamily;
+    if (
+      family !== "'roboto-obf', sans-serif" &&
+      family !== '"roboto-obf", sans-serif' &&
+      family !== "roboto-obf, sans-serif"
+    ) {
+      element.style.fontFamily = "'roboto-obf', sans-serif";
+    }
+    if (element.style.fontVariantLigatures !== "none") {
+      element.style.fontVariantLigatures = "none";
+    }
   }
 
   const originalTextContent = Object.getOwnPropertyDescriptor(
@@ -212,20 +216,21 @@ function fontObfuscationRuntime() {
     Element.prototype,
     "innerHTML",
   );
-  const originalCreateTextNode = Document.prototype.createTextNode;
   const originalAppendChild = Node.prototype.appendChild;
   const originalInsertBefore = Node.prototype.insertBefore;
-  const originalReplaceChild = Node.prototype.replaceChild;
   const originalSetAttribute = Element.prototype.setAttribute;
 
   if (originalTextContent && originalTextContent.set) {
     Object.defineProperty(Node.prototype, "textContent", {
       get: originalTextContent.get,
       set: function (value) {
-        if (typeof value === "string" && this.nodeType === 1) {
-          const processed = processText(this, value);
+        if (
+          typeof value === "string" &&
+          this.nodeType === 1 &&
+          shouldObfuscate(this)
+        ) {
           applyObfuscatedFont(this);
-          originalTextContent.set.call(this, processed);
+          originalTextContent.set.call(this, encode(value, detectFontType(this)));
         } else {
           originalTextContent.set.call(this, value);
         }
@@ -239,10 +244,9 @@ function fontObfuscationRuntime() {
     Object.defineProperty(HTMLElement.prototype, "innerText", {
       get: originalInnerText.get,
       set: function (value) {
-        if (typeof value === "string") {
-          const processed = processText(this, value);
+        if (typeof value === "string" && shouldObfuscate(this)) {
           applyObfuscatedFont(this);
-          originalInnerText.set.call(this, processed);
+          originalInnerText.set.call(this, encode(value, detectFontType(this)));
         } else {
           originalInnerText.set.call(this, value);
         }
@@ -257,7 +261,7 @@ function fontObfuscationRuntime() {
       get: originalInnerHTML.get,
       set: function (value) {
         originalInnerHTML.set.call(this, value);
-        setTimeout(() => processElementTree(this), 0);
+        scheduleElementTree(this);
       },
       configurable: true,
       enumerable: true,
@@ -267,11 +271,9 @@ function fontObfuscationRuntime() {
   const originalCreateElement = Document.prototype.createElement;
   Document.prototype.createElement = function (tagName, options) {
     const element = originalCreateElement.call(this, tagName, options);
-    setTimeout(() => {
-      if (element.textContent || element.innerText) {
-        processElementTree(element);
-      }
-    }, 0);
+    // Retain the detached-element fallback for unhooked APIs such as append(),
+    // but share one batch and do no work for elements that remain empty.
+    scheduleElementTree(element, true);
     return element;
   };
 
@@ -280,15 +282,14 @@ function fontObfuscationRuntime() {
 
     if (child && child.nodeType === 1) {
       processElementTree(child);
-      setTimeout(() => processElementTree(child), 0);
     } else if (
       child &&
       child.nodeType === 3 &&
       typeof child.textContent === "string"
     ) {
       if (shouldObfuscate(this)) {
-        child.textContent = encode(child.textContent, detectFontType(this));
         applyObfuscatedFont(this);
+        encodeTextNode(child, this);
       }
     }
 
@@ -300,27 +301,23 @@ function fontObfuscationRuntime() {
 
     if (newNode && newNode.nodeType === 1) {
       processElementTree(newNode);
-      setTimeout(() => processElementTree(newNode), 0);
     } else if (
       newNode &&
       newNode.nodeType === 3 &&
       typeof newNode.textContent === "string"
     ) {
       if (shouldObfuscate(this)) {
-        newNode.textContent = encode(newNode.textContent, detectFontType(this));
         applyObfuscatedFont(this);
+        encodeTextNode(newNode, this);
       }
     }
 
     return result;
   };
 
-  function shouldObfuscateAttribute(element, attributeName) {
-    if (attributeName === "placeholder") {
-      return window.FONT_OBFUSCATION_CONFIG?.obfuscatePlaceholders !== false;
-    }
-
-    return shouldObfuscate(element);
+  function shouldObfuscateAttribute(attributeName) {
+    return attributeName !== "placeholder" ||
+      window.FONT_OBFUSCATION_CONFIG?.obfuscatePlaceholders !== false;
   }
 
   Element.prototype.setAttribute = function (name, value) {
@@ -328,35 +325,64 @@ function fontObfuscationRuntime() {
       typeof value === "string" &&
       (name === "title" || name === "placeholder" || name === "alt")
     ) {
-      if (shouldObfuscateAttribute(this, name)) {
-        value = processText(this, value);
+      if (shouldObfuscateAttribute(name) && shouldObfuscate(this)) {
+        value = encode(value, detectFontType(this));
       }
     }
     return originalSetAttribute.call(this, name, value);
   };
 
-  function processElementTree(element) {
-    if (!element || element.nodeType !== 1) return;
+  function encodeTextNode(node, parent) {
+    const text = node.textContent;
+    const encoded = encode(text, detectFontType(parent));
+    if (encoded !== text) {
+      // Bypass our element setter and preserve the Text node's identity.
+      originalTextContent.set.call(node, encoded);
+    }
+  }
 
-    if (shouldObfuscate(element)) {
-      applyObfuscatedFont(element);
+  function hasAncestorInSet(node, roots) {
+    for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+      if (roots.has(parent)) return true;
+    }
+    return false;
+  }
 
-      if (
-        element.children.length === 0 &&
-        element.textContent &&
-        element.textContent.trim()
-      ) {
-        const currentText = element.textContent;
-        const encodedText = encode(currentText, detectFontType(element));
-        if (encodedText !== currentText) {
-          element.textContent = encodedText;
-        }
+  function scheduleElementTree(element, requireText = false) {
+    if (!initialized) return;
+    pendingTrees.set(element, !requireText || pendingTrees.get(element) === true);
+    if (treeProcessingScheduled) return;
+    treeProcessingScheduled = true;
+    // Keep innerHTML deferred: callers often set exclusions or attach the
+    // element to an excluded parent immediately after populating it. A single
+    // task replaces one timer per setter, while insertion hooks can consume
+    // pending work synchronously using the element's final ancestor context.
+    setTimeout(() => {
+      treeProcessingScheduled = false;
+      const pending = pendingTrees;
+      pendingTrees = new Map();
+      const roots = new Set();
+      for (const [root, includeEmpty] of pending) {
+        if (includeEmpty || root.textContent) roots.add(root);
       }
+      for (const root of roots) {
+        if (!hasAncestorInSet(root, roots)) processElementTree(root);
+      }
+    }, 0);
+  }
+
+  function processElementTree(element) {
+    if (!initialized || !element || element.nodeType !== 1) return;
+    pendingTrees.delete(element);
+
+    const eligible = shouldObfuscate(element);
+    if (eligible) {
+      applyObfuscatedFont(element);
 
       ["title", "placeholder", "alt"].forEach((attr) => {
         const value = element.getAttribute(attr);
         if (value && value.trim()) {
-          if (shouldObfuscateAttribute(element, attr)) {
+          if (shouldObfuscateAttribute(attr)) {
             const encodedValue = encode(value, detectFontType(element));
             if (encodedValue !== value) {
               originalSetAttribute.call(element, attr, encodedValue);
@@ -366,8 +392,14 @@ function fontObfuscationRuntime() {
       });
     }
 
-    for (let child of element.children) {
-      processElementTree(child);
+    // Visit direct text as well as leaf text, without replacing child elements.
+    // Never prune excluded subtrees: a descendant can be explicitly forced.
+    for (const child of element.childNodes) {
+      if (child.nodeType === 1) {
+        processElementTree(child);
+      } else if (eligible && child.nodeType === 3 && child.textContent.trim()) {
+        encodeTextNode(child, element);
+      }
     }
   }
 
@@ -401,25 +433,34 @@ function fontObfuscationRuntime() {
     }
 
     const observer = new MutationObserver((mutations) => {
-      mutations.forEach((mutation) => {
-        mutation.addedNodes.forEach((node) => {
-          if (node.nodeType === 1) {
-            if (shouldObfuscate(node)) {
-              processElementTree(node);
-            }
-          }
-        });
-
-        if (
-          mutation.type === "characterData" &&
-          mutation.target.parentElement
-        ) {
-          const parent = mutation.target.parentElement;
-          if (shouldObfuscate(parent)) {
-            applyObfuscatedFont(parent);
-          }
+      const roots = new Set();
+      const textNodes = new Set();
+      for (const mutation of mutations) {
+        for (const node of mutation.addedNodes) {
+          if (node.nodeType === 1) roots.add(node);
+          else if (node.nodeType === 3) textNodes.add(node);
         }
-      });
+        if (mutation.type === "characterData" && mutation.target.nodeType === 3) {
+          textNodes.add(mutation.target);
+        }
+      }
+
+      // A burst may report both a new subtree and many of its descendants.
+      // Process the outermost roots once rather than once per mutation record.
+      for (const root of roots) {
+        if (!hasAncestorInSet(root, roots)) processElementTree(root);
+      }
+      const eligibleParents = new Map();
+      for (const node of textNodes) {
+        const parent = node.parentElement;
+        if (!parent || hasAncestorInSet(node, roots)) continue;
+        if (!eligibleParents.has(parent)) {
+          const eligible = shouldObfuscate(parent);
+          eligibleParents.set(parent, eligible);
+          if (eligible) applyObfuscatedFont(parent);
+        }
+        if (eligibleParents.get(parent)) encodeTextNode(node, parent);
+      }
     });
 
     observer.observe(document.body || document.documentElement, {
@@ -511,8 +552,11 @@ function fontObfuscationRuntime() {
   async function boot() {
     if (bootPromise) return bootPromise;
     const currentBoot = (async () => {
-      if (!(await initMappings())) return false;
-      if (await waitForFontsToLoad()) enableObfuscation();
+      const [mappingsReady, fontReady] = await Promise.all([
+        initMappings(),
+        waitForFontsToLoad(),
+      ]);
+      if (mappingsReady && fontReady) enableObfuscation();
       return initialized;
     })();
     bootPromise = currentBoot;
