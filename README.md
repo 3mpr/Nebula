@@ -86,6 +86,12 @@ pnpm start
 `pnpm test` runs the standalone unit/DOM/backend suite. `pnpm test:static` checks the static format generator; set `STATIC_DIST` to a completed static output to validate generated route files too. `pnpm test:proxy-integration` additionally needs the sibling `Space-v2` checkout used by `build/proxyContext.test.mjs`. Tests that inspect generated static SVG output require a preceding `pnpm build:static`.
 
 After an SSR build, run `pnpm test:smoke` to start a temporary local server, check the localized pages, monitoring endpoints, manifest, and proxy runtime assets, then verify clean shutdown. `pnpm audit:prod` reports dependency advisories; a passing build is not a clean security audit. Native source builds need a C/C++ toolchain, Python, and a current `node-gyp` (the Docker builder supplies these). The checked-in SQLite patch adapts its source-extraction helper to the patched tar 8 API; keep `patches/` when packaging or installing this repository.
+
+### GitHub Actions static artifact
+
+`.github/workflows/static-build.yml` builds all six static route formats on pushes to `main`, pull requests, and manual workflow runs. It installs Node.js 22.23.4 and pnpm 10.28.2, creates a build-only configuration from `config.example.toml`, runs `pnpm build:static`, validates every generated route, and uploads the complete `dist/` directory as the `nebula-static-<commit-sha>` artifact.
+
+To set it up, push this workflow to GitHub and ensure **Actions** are enabled for the repository. No repository secrets are required. Open the workflow run under the **Actions** tab and download the artifact when the build succeeds; deploy the extracted artifact contents to a static host. The workflow does not publish to a hosting provider automatically, so configure that provider separately if you want continuous deployment.
 ---
 
 ## Contributors

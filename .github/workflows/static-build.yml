@@ -1,0 +1,79 @@
+name: Build static formats
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/static-build.yml'
+      - 'astro.config.ts'
+      - 'build/**'
+      - 'config.example.toml'
+      - 'package.json'
+      - 'patches/**'
+      - 'pnpm-lock.yaml'
+      - 'public/**'
+      - 'src/**'
+  pull_request:
+    paths:
+      - '.github/workflows/static-build.yml'
+      - 'astro.config.ts'
+      - 'build/**'
+      - 'config.example.toml'
+      - 'package.json'
+      - 'patches/**'
+      - 'pnpm-lock.yaml'
+      - 'public/**'
+      - 'src/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_COLOR: '1'
+  # Build every format emitted by build/staticFormats.ts.
+  STATIC_FORMATS: svgz svg.gz xml svg xhtml xsl
+
+jobs:
+  static:
+    name: Build and validate static formats
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.4
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Create build configuration
+        run: cp config.example.toml config.toml
+
+      - name: Build all static formats
+        run: pnpm build:static
+
+      - name: Validate generated static routes
+        env:
+          STATIC_DIST: dist
+        run: pnpm test:static
+
+      - name: Upload static site artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nebula-static-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
