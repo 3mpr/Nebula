@@ -61,11 +61,11 @@ importers:
         specifier: ^1.0.2
         version: 1.0.2
       '@mercuryworkshop/scramjet':
-        specifier: 2.0.67-alpha.2
-        version: 2.0.67-alpha.2
+        specifier: 2.1.0
+        version: 2.1.0
       '@mercuryworkshop/scramjet-controller':
         specifier: ^0.0.14
-        version: 0.0.14(@mercuryworkshop/scramjet@2.0.67-alpha.2)
+        version: 0.0.14(@mercuryworkshop/scramjet@2.1.0)
       '@mercuryworkshop/wisp-js':
         specifier: ^0.5.4
         version: 0.5.4(utf-8-validate@6.0.5)
@@ -1649,9 +1649,8 @@ packages:
     peerDependencies:
       '@mercuryworkshop/scramjet': '*'
 
-  '@mercuryworkshop/scramjet@2.0.67-alpha.2':
-    resolution: {integrity: sha512-E/vmwQTqIoYmPLDb76t8Nv7O9kUdv8C6mRejdsT8APk5vBUYyIMI6CO0gyUVRX77Fc/NyoopfZNSaJ4qufJEww==}
-    deprecated: this alpha has been superceeded by a scramjet v2 stable release, update to that instead
+  '@mercuryworkshop/scramjet@2.1.0':
+    resolution: {integrity: sha512-z2d0Lfak0KnuTKVJLBeAWuvW8DWXOwvGCwlBYoIwacVbSeNwoQcU06vRtY/ke1gbUtiRkhCT6VOL/cc8M1Yo3w==}
 
   '@mercuryworkshop/wisp-js@0.5.4':
     resolution: {integrity: sha512-3pBWmg2L0oMXlwPXZOwzXWhYZjwLo+TOPL8Prv50n5fqdSFQOjWvYCapIInXSjZkJc6L6eO9/PJYMFe1DmwNfg==}
@@ -6405,13 +6404,13 @@ snapshots:
 
   '@mercuryworkshop/proxy-transports@1.0.2': {}
 
-  '@mercuryworkshop/scramjet-controller@0.0.14(@mercuryworkshop/scramjet@2.0.67-alpha.2)':
+  '@mercuryworkshop/scramjet-controller@0.0.14(@mercuryworkshop/scramjet@2.1.0)':
     dependencies:
       '@fastify/deepmerge': 3.2.4
       '@mercuryworkshop/proxy-transports': 1.0.2
-      '@mercuryworkshop/scramjet': 2.0.67-alpha.2
+      '@mercuryworkshop/scramjet': 2.1.0
 
-  '@mercuryworkshop/scramjet@2.0.67-alpha.2':
+  '@mercuryworkshop/scramjet@2.1.0':
     dependencies:
       '@mercuryworkshop/proxy-transports': 1.0.2
       dom-serializer: 2.0.0
