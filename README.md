@@ -26,7 +26,7 @@
 ## Deployment requirements
 
 - Full self-hosting requires Node.js 22.23.4+ (a current Node.js 22 or 24 LTS release recommended) or Docker, persistent storage when using the marketplace, and WebSocket support for the built-in Wisp server.
-- `pnpm build:static` produces a frontend-only deployment. By default, the browser uses the public Wisp relay at `wss://wisp.freewisp.org/`, so a static host does not need to run its own relay. A static host still does **not** provide a marketplace backend; configure an external service for that feature. Browser service workers require HTTPS, except on localhost.
+- `pnpm build:static` produces a frontend-only deployment. It emits the normal HTML tree plus SVGZ/SVG.GZ mirrors and XML, SVG, XHTML, and XSL route variants for every static SVG route. Set `STATIC_FORMATS` to a space- or comma-separated subset when validating one format, for example `STATIC_FORMATS="xml xhtml" pnpm build:static`. By default, the browser uses the public Wisp relay at `wss://wisp.freewisp.org/`, so a static host does not need to run its own relay. A static host still does **not** provide a marketplace backend; configure an external service for that feature. Browser service workers require HTTPS, except on localhost.
 ---
 
 ## How to get links
@@ -83,7 +83,7 @@ pnpm build
 pnpm start
 ```
 
-`pnpm test` runs the standalone unit/DOM/backend suite. `pnpm test:proxy-integration` additionally needs the sibling `Space-v2` checkout used by `build/proxyContext.test.mjs`. Tests that inspect generated static SVG output require a preceding `pnpm build:static`.
+`pnpm test` runs the standalone unit/DOM/backend suite. `pnpm test:static` checks the static format generator; set `STATIC_DIST` to a completed static output to validate generated route files too. `pnpm test:proxy-integration` additionally needs the sibling `Space-v2` checkout used by `build/proxyContext.test.mjs`. Tests that inspect generated static SVG output require a preceding `pnpm build:static`.
 
 After an SSR build, run `pnpm test:smoke` to start a temporary local server, check the localized pages, monitoring endpoints, manifest, and proxy runtime assets, then verify clean shutdown. `pnpm audit:prod` reports dependency advisories; a passing build is not a clean security audit. Native source builds need a C/C++ toolchain, Python, and a current `node-gyp` (the Docker builder supplies these). The checked-in SQLite patch adapts its source-extraction helper to the patched tar 8 API; keep `patches/` when packaging or installing this repository.
 ---

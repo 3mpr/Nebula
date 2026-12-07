@@ -14,6 +14,7 @@ import { svgWrapperPlugin, convertHtmlToSvg } from './build/svg';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { fontObfuscationPlugin } from './build/font/index';
 import { nebulaScrub } from './build/scrub';
+import { emitStaticRouteFormats } from './build/staticFormats';
 import {
 	buildLocalizedStaticSvg,
 	emitLocalizedRouteSvgs,
@@ -162,6 +163,20 @@ export default defineConfig({
 					// eslint-disable-next-line no-console
 					console.log(
 						`  [nebula-scrub] rewrote ${res.replacements} occurrence(s) across ${res.files} file(s)`
+					);
+				}
+			}
+		},
+		// Emit the extension variants only after compression and vocabulary
+		// scrubbing have finalized the canonical static SVG routes.
+		{
+			name: 'nebula-static-formats',
+			hooks: {
+				'astro:build:done': async ({ dir }: { dir: URL }) => {
+					if (!STATIC_BUILD) return;
+					const result = emitStaticRouteFormats(fileURLToPath(dir));
+					console.log(
+						`  Generated ${result.files.length} static format files across ${result.routes.length} routes (${result.formats.join(', ')})`
 					);
 				}
 			}
