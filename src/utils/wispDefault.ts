@@ -1,10 +1,6 @@
-// An empty static host has no same-origin /wisp/ endpoint. Keep existing user
-// choices, but use a generated remote endpoint for a first static visit.
-export function chooseWispServer(
-	saved: string | null | undefined,
-	isStatic: boolean
-): string {
-	if (isStatic && (!saved || saved === 'default')) return 'generated';
+// The configured default is a public remote Wisp, so it works for both static
+// and server deployments without requiring a same-origin /wisp/ endpoint.
+export function chooseWispServer(saved: string | null | undefined): string {
 	return saved || 'default';
 }
 

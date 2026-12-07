@@ -26,7 +26,7 @@
 ## Deployment requirements
 
 - Full self-hosting requires Node.js 22.23.4+ (a current Node.js 22 or 24 LTS release recommended) or Docker, persistent storage when using the marketplace, and WebSocket support for the built-in Wisp server.
-- `pnpm build:static` produces a frontend-only deployment. A static host does **not** provide a Wisp relay or marketplace backend; configure external services for those features. Browser service workers require HTTPS, except on localhost.
+- `pnpm build:static` produces a frontend-only deployment. By default, the browser uses the public Wisp relay at `wss://wisp.freewisp.org/`, so a static host does not need to run its own relay. A static host still does **not** provide a marketplace backend; configure an external service for that feature. Browser service workers require HTTPS, except on localhost.
 ---
 
 ## How to get links

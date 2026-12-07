@@ -4,17 +4,16 @@ import test from 'node:test';
 const { chooseWispServer, resolveDefaultWisp } =
 	await import('./wispDefault.ts').catch(() => ({}));
 
-test('a first static visit selects a generated WISP instead of the absent local server', () => {
+test('first visits use the configured default on static and server deployments', () => {
 	assert.equal(typeof chooseWispServer, 'function');
-	assert.equal(chooseWispServer(null, true), 'generated');
+	assert.equal(chooseWispServer(null), 'default');
 });
 
-test('server deployments and saved WISP choices retain their behavior', () => {
+test('saved WISP choices retain their behavior', () => {
 	assert.equal(typeof chooseWispServer, 'function');
-	assert.equal(chooseWispServer(null, false), 'default');
-	assert.equal(chooseWispServer('custom', true), 'custom');
-	assert.equal(chooseWispServer('default', true), 'generated');
-	assert.equal(chooseWispServer('generated', false), 'generated');
+	assert.equal(chooseWispServer('custom'), 'custom');
+	assert.equal(chooseWispServer('default'), 'default');
+	assert.equal(chooseWispServer('generated'), 'generated');
 });
 
 test('a reachable core WISP is used without changing the saved selection', async () => {

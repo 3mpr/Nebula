@@ -1,5 +1,4 @@
 import { defaultStore } from "./storage"
-import { STATIC_MARKETPLACE } from "astro:env/client";
 import { chooseWispServer, resolveDefaultWisp } from "./wispDefault";
 
 type cloaks = "default" | "google" | "wikipedia" | "canvas" | "classroom" | "powerschool";
@@ -12,7 +11,7 @@ const SearchEngines: Record<string, string> = {
 }
 
 const WispServers: Record<string, string> = {
-    "default": (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/wisp/"
+    "default": "wss://wisp.freewisp.org/"
 }
 
 async function getCustomWispUrl(): Promise<string | null> {
@@ -73,7 +72,7 @@ async function resolveGeneratedWisp(attempts = 5): Promise<string> {
 // ("default" | "custom" | "generated"). Async because "generated" validates a
 // live endpoint before returning it.
 async function resolveWispServer(key: string | null | undefined): Promise<string> {
-    const selected = chooseWispServer(key, STATIC_MARKETPLACE);
+    const selected = chooseWispServer(key);
     if (selected === "generated") return resolveGeneratedWisp();
     if (selected === "default") {
         return resolveDefaultWisp(WispServers.default, wsPing, resolveGeneratedWisp,
@@ -84,7 +83,7 @@ async function resolveWispServer(key: string | null | undefined): Promise<string
 }
 
 function preferredWispServer(saved: string | null | undefined): string {
-    return chooseWispServer(saved, STATIC_MARKETPLACE);
+    return chooseWispServer(saved);
 }
 
 interface SettingsVals {

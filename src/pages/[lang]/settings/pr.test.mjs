@@ -49,7 +49,7 @@ class Element {
 	}
 }
 
-function browser({ savedChoice = 'default', savedUrl = 'wss://saved.example/wisp/', isStatic = false, failWriteFor, constructorFails = false } = {}) {
+function browser({ savedChoice = 'default', savedUrl = 'wss://saved.example/wisp/', failWriteFor, constructorFails = false } = {}) {
 	const values = new Map([['wispServer', savedChoice], ['customWispUrl', savedUrl]]);
 	const writes = [];
 	const toasts = [];
@@ -96,9 +96,9 @@ function browser({ savedChoice = 'default', savedUrl = 'wss://saved.example/wisp
 		defaultStore: store,
 		Settings: { proxy: { wisp: choice => store.setVal('wispServer', choice) } },
 		SettingsVals: { proxy: { wispServer: 'wispServer' } },
-		WispServers: { default: 'wss://nebula.example/wisp/' },
+		WispServers: { default: 'wss://wisp.freewisp.org/' },
 		genWispServer: () => `wss://generated-${++generated}.example/wisp/`,
-		preferredWispServer: () => isStatic ? 'generated' : 'default',
+		preferredWispServer: saved => saved || 'default',
 		toast: name => toasts.push(name),
 		Elements: {
 			exists: result => {
@@ -148,7 +148,7 @@ for (const invalid of ['', 'example.org', '//example.org/wisp/', '/wisp/', 'ws:e
 
 for (const savedChoice of ['default', 'generated', 'custom']) {
 	test(`restores ${savedChoice} selection and custom draft without saving`, async () => {
-		const h = browser({ savedChoice, isStatic: true });
+		const h = browser({ savedChoice });
 		await h.init();
 		assert.equal(h.elements.select.value, savedChoice);
 		assert.equal(h.elements.custom.value, 'wss://saved.example/wisp/');
@@ -159,10 +159,10 @@ for (const savedChoice of ['default', 'generated', 'custom']) {
 	});
 }
 
-test('a first static visit displays the generated default without writing settings', async () => {
-	const h = browser({ savedChoice: null, isStatic: true });
+test('a first visit displays the configured default without writing settings', async () => {
+	const h = browser({ savedChoice: null });
 	await h.init();
-	assert.equal(h.elements.select.value, 'generated');
+	assert.equal(h.elements.select.value, 'default');
 	assert.deepEqual(h.writes, []);
 });
 
@@ -260,7 +260,7 @@ test('default connectivity test reports handshake latency and cleans up without 
 	const testing = h.elements.probe.dispatch('click');
 	assert.equal(h.elements.probe.disabled, true);
 	assert.equal(h.elements.probe.getAttribute('aria-busy'), 'true');
-	assert.equal(h.sockets[0].url, 'wss://nebula.example/wisp/');
+	assert.equal(h.sockets[0].url, 'wss://wisp.freewisp.org/');
 	h.setNow(118.6);
 	await h.sockets[0].dispatch('open');
 	await testing;
