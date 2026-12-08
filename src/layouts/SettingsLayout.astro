@@ -49,22 +49,22 @@ const settingsLinks = [
       aria-label={t("settings.settings")}
       tabindex="0"
       data-settings-navigation
-      class="shrink-0 snap-x snap-proximity scroll-px-3 overflow-x-auto overflow-y-hidden overscroll-x-contain border-border-color bg-navbar-color p-3 backdrop-blur-md md:w-3/12 md:overflow-x-hidden md:overflow-y-auto md:border-r lg:w-2/12 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-text-hover-color"
+      class="shrink-0 snap-x snap-proximity scroll-px-3 overflow-x-auto overflow-y-hidden overscroll-x-contain border-b border-border-color bg-navbar-color/70 p-3 backdrop-blur-md md:w-[17rem] md:overflow-x-hidden md:overflow-y-auto md:border-b-0 md:border-r lg:w-[19rem] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-text-hover-color"
     >
-      <ul class="flex w-max min-w-full items-stretch gap-3 md:w-full md:min-w-0 md:flex-col md:gap-2">
+      <ul class="flex w-max min-w-full items-stretch gap-2 md:w-full md:min-w-0 md:flex-col md:gap-2">
         {settingsLinks.map(({ title: linkTitle, route, icon, isCurrent }) => (
           <li class="shrink-0 snap-start">
             <a
               href={route}
               aria-current={isCurrent ? "page" : undefined}
               class:list={[
-                "flex min-h-16 min-w-28 flex-col items-center justify-center gap-1 rounded-3xl border-b-2 bg-navbar-color p-2 transition-colors hover:text-text-hover-color motion-reduce:transition-none md:min-h-12 md:w-full md:min-w-0 md:flex-row md:justify-start md:gap-2 md:rounded-lg md:border-b-0 md:border-l-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-hover-color",
+                "group flex min-h-16 min-w-28 flex-col items-center justify-center gap-1 rounded-2xl border bg-navbar-color p-2 transition-colors hover:border-text-hover-color/60 hover:text-text-hover-color motion-reduce:transition-none md:min-h-12 md:w-full md:min-w-0 md:flex-row md:justify-start md:gap-3 md:rounded-xl md:border-l-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-hover-color",
                 isCurrent
-                  ? "border-text-hover-color text-text-hover-color"
-                  : "border-transparent text-text-color",
+                   ? "border-text-hover-color bg-input text-text-hover-color"
+                   : "border-transparent text-text-color",
               ]}
             >
-              <Icon name={icon} class="h-6 w-6 shrink-0" aria-hidden="true" />
+               <Icon name={icon} class="h-5 w-5 shrink-0 opacity-80 transition-opacity group-hover:opacity-100" aria-hidden="true" />
               <span class="min-w-0 whitespace-nowrap text-center font-bold md:whitespace-normal md:break-words md:text-left xl:text-xl">
                 {linkTitle}
               </span>
@@ -77,12 +77,15 @@ const settingsLinks = [
       id="settings-content"
       aria-labelledby="settings-title settings-page-title"
       tabindex="-1"
-      class="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-6 md:p-8 md:pb-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-text-hover-color"
+       class="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-8 lg:p-10 lg:pt-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-text-hover-color"
     >
-      <h1 id="settings-title" class="mb-5 text-4xl font-semibold md:text-5xl">
+      <div class="mb-8 border-b border-border-color pb-6">
+        <p class="mb-2 text-xs font-semibold uppercase tracking-[0.16em] text-navbar-text-color">Nebula preferences</p>
+        <h1 id="settings-title" class="text-3xl font-bold tracking-tight md:text-4xl">
         {t("settings.settings")}
-      </h1>
-      <h2 id="settings-page-title" class="text-2xl">{title}</h2>
+        </h1>
+        <h2 id="settings-page-title" class="mt-2 text-base text-text-color/65">{title}</h2>
+      </div>
       <slot />
     </main>
   </div>

@@ -5,8 +5,21 @@ export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: 
 ---
 
 <Layout title="Chango Games">
-    <p id="space-config-error" role="alert" hidden></p>
-    <iframe id="chango" class="w-full h-full" src="/loading"></iframe>
+    <main class="fixed inset-0 z-0 mt-16 flex h-[calc(100%-4rem)] w-full flex-col bg-primary font-roboto text-text-color">
+        <div class="flex items-center justify-between gap-4 border-b border-border-color bg-navbar-color/80 px-4 py-3 sm:px-6">
+            <div>
+                <p class="text-xs font-semibold uppercase tracking-[0.16em] text-navbar-text-color">Nebula arcade</p>
+                <h1 class="mt-1 text-lg font-semibold sm:text-xl">Chango Games</h1>
+            </div>
+            <span class="hidden rounded-full border border-border-color bg-input px-3 py-1 text-xs text-text-color/65 sm:inline-flex sm:items-center sm:gap-2"><span class="h-1.5 w-1.5 rounded-full bg-navbar-text-color" aria-hidden="true"></span>Ready to play</span>
+        </div>
+        <div class="relative min-h-0 flex-1 p-2 sm:p-4">
+            <p id="space-config-error" role="alert" hidden class="absolute inset-x-4 top-8 z-10 mx-auto max-w-xl rounded-2xl border border-input-border-color bg-navbar-color px-5 py-4 text-center text-sm leading-6 shadow-xl shadow-black/20"></p>
+            <div class="h-full overflow-hidden rounded-2xl border border-border-color bg-input shadow-2xl shadow-black/20">
+                <iframe id="chango" title="Chango Games" class="h-full w-full" src="/loading"></iframe>
+            </div>
+        </div>
+    </main>
 </Layout>
 <script>
     import { EventHandler } from "@utils/events";

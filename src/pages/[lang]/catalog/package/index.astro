@@ -7,9 +7,11 @@ export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: 
 <Layout title="Package">
   <div
     id="package-root"
-    class="flex flex-wrap min-[1032px]:mt-16 mt-8 w-full fixed inset-0 h-full md:h-[calc(100%-4rem)] z-0 bg-primary flex-col items-center content-center justify-center lg:pb-64 font-roboto max-md:p-4 text-text-color"
+    class="fixed inset-0 z-0 mt-16 flex h-[calc(100%-4rem)] w-full flex-col items-center overflow-y-auto bg-primary px-4 py-8 font-roboto text-text-color sm:px-6 sm:py-12"
   >
-    <h1 class="text-2xl font-bold">Loading package…</h1>
+    <div class="flex min-h-[18rem] w-full max-w-5xl items-center justify-center rounded-3xl border border-border-color bg-navbar-color/70 shadow-xl shadow-black/10">
+      <h1 class="text-2xl font-bold">Loading package…</h1>
+    </div>
   </div>
 </Layout>
 <script>
@@ -41,22 +43,29 @@ export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: 
   const renderDetail = (pkg: string, a: any) => {
     const root = document.getElementById("package-root")!;
     if (!a || a.error) {
-      root.innerHTML = `<h1 class="text-text-color text-3xl font-bold">Unexpected error. Is the name right?</h1>`;
+      root.innerHTML = `<div class="w-full max-w-2xl rounded-3xl border border-border-color bg-navbar-color px-6 py-12 text-center shadow-xl shadow-black/10"><div class="mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-full bg-input text-2xl text-navbar-text-color" aria-hidden="true">!</div><h1 class="text-3xl font-bold">Unexpected error. Is the name right?</h1><a href="../" class="mt-8 inline-flex rounded-xl border border-border-color bg-input px-5 py-3 font-semibold transition hover:bg-lighter focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color">Return to catalog</a></div>`;
       return;
     }
     const type =
       a.type === "plugin-page" || a.type === "plugin-sw" ? "plugin" : a.type;
     root.innerHTML = `
-      <div class="flex flex-col max-md:min-[1032px]:justify-center md:min-[1032px]:flex-row items-center text-text-color bg-navbar-color rounded-2xl">
-        ${media(pkg, a)}
-        <div class="flex flex-col ml-7 md:p-16 p-10">
-          <p class="text-xl">${esc(type)}</p>
-          <h1 class="text-4xl font-roboto font-semibold">${esc(a.title)}</h1>
-          <p class="text-xl">By: <strong>${esc(a.author)}</strong></p>
-          <p class="text-xl">${esc(a.description)}</p>
-          <button class="bg-primary text-text-color border border-transparent rounded-lg px-6 py-3 hover:bg-navbar-color transition-colors duration-300 mt-9" id="install">Install</button>
-          <button class="hidden bg-primary text-text-color border border-transparent rounded-lg px-6 py-3 hover:bg-navbar-color transition-colors duration-300 mt-9" id="uninstall">Uninstall</button>
-          <a href="../" class="w-full bg-background text-text-color border-none rounded-lg text-l max-md:mt-7 px-4 py-4 h-full flex-grow md:text-right text-center font-bold underline underline-offset-4 decoration-2 hover:decoration-border-color transition-colors duration-300">Go Back</a>
+      <div class="w-full max-w-5xl overflow-hidden rounded-3xl border border-border-color bg-navbar-color shadow-2xl shadow-black/20">
+        <div class="grid items-stretch lg:grid-cols-[minmax(0,1.15fr)_minmax(20rem,0.85fr)]">
+          <div class="min-h-[16rem] bg-input p-3 sm:p-5 [&>img]:h-full [&>img]:min-h-[16rem] [&>img]:w-full [&>img]:object-cover [&>video]:h-full [&>video]:w-full [&>div]:h-full [&>div]:min-h-[16rem]">${media(pkg, a)}</div>
+          <div class="flex flex-col p-6 sm:p-10">
+            <div class="mb-5 flex items-center justify-between gap-4">
+              <span class="rounded-full bg-navbar-text-color/15 px-3 py-1 text-xs font-semibold uppercase tracking-[0.14em] text-navbar-text-color">${esc(type)}</span>
+              <span class="text-xs text-text-color/55">v${esc(a.version || "1.0")}</span>
+            </div>
+            <h1 class="text-3xl font-bold leading-tight sm:text-4xl">${esc(a.title)}</h1>
+            <p class="mt-3 text-sm text-text-color/60">Created by <strong class="text-text-color">${esc(a.author)}</strong></p>
+            <p class="mt-6 leading-7 text-text-color/80">${esc(a.description)}</p>
+            <div class="mt-auto flex flex-col gap-3 pt-8 sm:flex-row">
+              <button class="min-h-12 flex-1 rounded-xl border border-navbar-text-color bg-navbar-text-color px-6 py-3 font-semibold text-primary transition hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color" id="install">Install</button>
+              <button class="hidden min-h-12 flex-1 rounded-xl border border-input-border-color bg-input px-6 py-3 font-semibold text-text-color transition hover:bg-lighter focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color" id="uninstall">Uninstall</button>
+            </div>
+            <a href="../" class="mt-5 inline-flex items-center justify-center rounded-xl border border-border-color px-4 py-3 text-sm font-semibold text-text-color/75 transition hover:bg-input hover:text-text-color focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color">← Back to catalog</a>
+          </div>
         </div>
       </div>`;
     // Proxy the package media (image/video/bg) through the transport so it
@@ -135,7 +144,7 @@ export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: 
     if (!root) return;
     const pkg = pkgParam();
     if (!pkg) {
-      root.innerHTML = `<h1 class="text-3xl font-bold">No package specified.</h1>`;
+      root.innerHTML = `<div class="w-full max-w-2xl rounded-3xl border border-border-color bg-navbar-color px-6 py-12 text-center shadow-xl shadow-black/10"><h1 class="text-3xl font-bold">No package specified.</h1><a href="../" class="mt-8 inline-flex rounded-xl border border-border-color bg-input px-5 py-3 font-semibold transition hover:bg-lighter focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color">Return to catalog</a></div>`;
       return;
     }
     try {
@@ -144,7 +153,7 @@ export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: 
       renderDetail(pkg, a);
       if (!a.error) await wire(pkg, a);
     } catch (e) {
-      root.innerHTML = `<h1 class="text-3xl font-bold">Failed to load package.</h1>`;
+      root.innerHTML = `<div class="w-full max-w-2xl rounded-3xl border border-border-color bg-navbar-color px-6 py-12 text-center shadow-xl shadow-black/10"><h1 class="text-3xl font-bold">Failed to load package.</h1><p class="mt-3 text-text-color/70">Please try again or choose another package.</p><a href="../" class="mt-8 inline-flex rounded-xl border border-border-color bg-input px-5 py-3 font-semibold transition hover:bg-lighter focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color">Return to catalog</a></div>`;
       console.error("[package] load failed", e);
     }
   };

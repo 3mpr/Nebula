@@ -15,7 +15,7 @@ const { lang } = Astro.props;
             <h1>AI Chat</h1>
             <p>Bring your own API key. Chat through your selected Wisp connection.</p>
         </div>
-        <button type="button" class="ai-button ai-secondary" data-action="new-chat">New chat</button>
+        <button type="button" class="ai-button ai-secondary" data-action="new-chat"><span aria-hidden="true">＋</span> New chat</button>
     </header>
 
     <div class="ai-layout">
@@ -96,33 +96,35 @@ const { lang } = Astro.props;
     .ai-chat {
         display: block;
         box-sizing: border-box;
-        height: calc(100dvh - 4rem);
-        overflow-y: auto;
-        padding: 32px;
-        color: var(--input-text-color);
-        font-family: var(--font-family), Roboto, sans-serif;
+         height: calc(100dvh - 4rem);
+         overflow-y: auto;
+         padding: clamp(20px, 4vw, 48px);
+         color: var(--input-text-color);
+         font-family: var(--font-family), Roboto, sans-serif;
+         background: radial-gradient(circle at 15% 0%, color-mix(in srgb, var(--navbar-text-color) 12%, transparent), transparent 30rem);
     }
     .ai-heading, .ai-layout { max-width: 1400px; margin-inline: auto; }
-    .ai-heading { display: flex; justify-content: space-between; align-items: center; gap: 24px; margin-bottom: 24px; }
+    .ai-heading { display: flex; justify-content: space-between; align-items: flex-end; gap: 24px; margin-bottom: 28px; }
     h1, h2, p { margin: 0; }
-    h1 { font-size: 32px; font-weight: 600; line-height: 1.2; margin: 4px 0 8px; }
+    h1 { font-size: clamp(28px, 3vw, 38px); font-weight: 650; letter-spacing: -0.025em; line-height: 1.2; margin: 4px 0 8px; }
     h2 { font-size: 20px; font-weight: 500; line-height: 1.4; }
     p { font-size: 14px; line-height: 1.6; }
     small { display: block; font-size: 12px; line-height: 1.6; opacity: 0.8; }
     .ai-eyebrow { color: var(--navbar-link-color); font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
-    .ai-layout { display: grid; grid-template-columns: minmax(256px, 320px) minmax(0, 1fr); gap: 24px; align-items: start; }
+    .ai-layout { display: grid; grid-template-columns: minmax(270px, 340px) minmax(0, 1fr); gap: 24px; align-items: start; }
     .ai-sidebar { display: grid; gap: 16px; }
-    .ai-card { background: var(--background-lighter); border: 1px solid var(--border-color); border-radius: 16px; padding: 24px; }
-    .ai-partner { border-color: var(--navbar-link-color); }
+    .ai-card { background: color-mix(in srgb, var(--background-lighter) 92%, var(--navbar-color)); border: 1px solid color-mix(in srgb, var(--border-color) 75%, var(--navbar-link-color)); border-radius: 20px; padding: 24px; box-shadow: 0 18px 45px rgb(0 0 0 / 12%); }
+    .ai-sidebar { position: sticky; top: 0; }
+    .ai-partner { border-color: color-mix(in srgb, var(--navbar-link-color) 45%, var(--border-color)); background: linear-gradient(145deg, color-mix(in srgb, var(--navbar-color) 90%, var(--navbar-text-color)), var(--background-lighter)); }
     .ai-partner h2 { font-size: 24px; margin: 8px 0 12px; }
     .ai-partner .ai-button { margin: 20px 0 12px; }
-    .ai-field { display: grid; gap: 8px; margin: 20px 0 8px; font-size: 13px; }
-    input, textarea { box-sizing: border-box; width: 100%; min-width: 0; border: 1px solid var(--input-border-color); border-radius: 8px; padding: 12px; background: var(--input-background-color); color: var(--input-text-color); font: inherit; font-size: 14px; }
+    .ai-field { display: grid; gap: 8px; margin: 18px 0 8px; font-size: 13px; font-weight: 500; }
+    input, textarea { box-sizing: border-box; width: 100%; min-width: 0; border: 1px solid color-mix(in srgb, var(--input-border-color) 70%, transparent); border-radius: 12px; padding: 12px 14px; background: var(--input-background-color); color: var(--input-text-color); font: inherit; font-size: 14px; transition: border-color 160ms ease, box-shadow 160ms ease; }
     input::placeholder, textarea::placeholder { color: inherit; opacity: 0.6; }
-    .ai-button { display: inline-flex; align-items: center; justify-content: center; gap: 12px; min-height: 44px; padding: 10px 16px; border: 1px solid var(--border-color); border-radius: 8px; font-size: 13px; font-weight: 500; line-height: 1.4; text-decoration: none; cursor: pointer; }
-    .ai-primary { background: var(--navbar-link-color); color: var(--background-primary); border-color: var(--navbar-link-color); }
+    .ai-button { display: inline-flex; align-items: center; justify-content: center; gap: 10px; min-height: 46px; padding: 10px 16px; border: 1px solid var(--border-color); border-radius: 12px; font-size: 13px; font-weight: 600; line-height: 1.4; text-decoration: none; cursor: pointer; transition: transform 160ms ease, filter 160ms ease, background 160ms ease; }
+    .ai-primary { background: var(--navbar-link-color); color: var(--background-primary); border-color: var(--navbar-link-color); box-shadow: 0 8px 20px rgb(0 0 0 / 12%); }
     .ai-secondary { background: var(--input-background-color); color: var(--input-text-color); }
-    .ai-button:hover { filter: brightness(1.12); }
+    .ai-button:hover { filter: brightness(1.12); transform: translateY(-1px); }
     .ai-button:disabled { opacity: 0.5; cursor: wait; }
     .ai-button:focus-visible, input:focus-visible, textarea:focus-visible, .ai-thread:focus-visible { outline: 2px solid var(--navbar-link-color); outline-offset: 3px; }
     .ai-full-width { width: 100%; margin-top: 4px; }
@@ -143,12 +145,13 @@ const { lang } = Astro.props;
     textarea { display: block; resize: vertical; min-height: 88px; max-height: 240px; }
     .ai-composer-footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 12px; }
     .ai-composer-actions { display: flex; gap: 8px; flex-shrink: 0; }
-    .ai-thread :global(.ai-message) { margin: 0 0 16px; padding: 16px; border: 1px solid var(--border-color); border-radius: 12px; background: var(--input-background-color); }
+    .ai-thread :global(.ai-message) { margin: 0 0 16px; padding: 16px; border: 1px solid var(--border-color); border-radius: 16px; background: var(--input-background-color); box-shadow: 0 8px 20px rgb(0 0 0 / 8%); }
     .ai-thread :global(.ai-message-label) { display: block; margin-bottom: 8px; font-size: 12px; font-weight: 600; color: var(--navbar-link-color); }
     .ai-thread :global(.ai-message-content) { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.7; }
     @media (max-width: 900px) {
         .ai-chat { padding: 24px 16px; }
         .ai-layout { grid-template-columns: 1fr; }
+        .ai-sidebar { position: static; }
         .ai-sidebar { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
         .ai-conversation { height: 680px; min-height: 520px; }
     }

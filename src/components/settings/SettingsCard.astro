@@ -41,26 +41,28 @@ interface Props {
 const { title, description, input, select, both, button } = Astro.props;
 ---
 
-<div class={`${both.enabled ? "h-72" : "h-64"} w-64 rounded-3xl bg-navbar-color flex flex-col items-center p-4`}>
-    <h1 class="text-3xl font-bold mb-2"> { title } </h1>
-    <p class="text-md w-full text-ellipsis text-center"> { description } </p>
-    <div class="w-full h-full flex-grow flex justify-center items-center flex-col gap-4">
+<div class={`${both.enabled ? "min-h-[19rem]" : "min-h-[17rem]"} group flex w-full max-w-sm flex-col rounded-2xl border border-border-color bg-navbar-color p-5 shadow-lg shadow-black/10 transition duration-200 hover:-translate-y-0.5 hover:border-navbar-text-color/50 hover:shadow-xl`}>
+    <div class="mb-5">
+      <h4 class="text-xl font-semibold tracking-tight">{ title }</h4>
+      <p class="mt-2 text-sm leading-6 text-text-color/65">{ description }</p>
+    </div>
+    <div class="flex h-full w-full flex-grow flex-col justify-end gap-4">
         <!-- We only want to render an input if it's enabled -->
         {(input.input && !both.enabled) &&
-            <input aria-label={title} class="text-md w-full h-10 p-2 bg-input border border-input-border-color rounded-md text-input-text" required={input.required} placeholder={input.placeholder} />
+            <input aria-label={title} class="h-11 w-full rounded-xl border border-input-border-color/70 bg-input p-3 text-sm text-input-text placeholder:text-input-text/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color" required={input.required} placeholder={input.placeholder} />
         }
         <!-- Same with dropdown selections -->
         {select.select &&
-            <select aria-label={title} id={select.name?.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()} class="text-md w-full h-10 p-2 bg-input border border-input-border-color rounded-md text-input-text" multiple={select.multiple} name={select.name}>
+            <select aria-label={title} id={select.name?.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()} class="h-11 w-full rounded-xl border border-input-border-color/70 bg-input p-3 text-sm text-input-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color" multiple={select.multiple} name={select.name}>
                 {select.options!.map((option) => (
                     <option id={option.value} disabled={option.disabled} value={option.value}>{option.name}</option>
                 ))}
             </select>      
         }
         {(both.enabled && both.showOnSelect?.value) && 
-                <input aria-label={title + " custom value"} id={'inputOnSelectValue' + both.showOnSelect?.value} class="hidden text-md w-full h-10 p-2 bg-input border border-input-border-color rounded-md text-input-text" required={input.required} placeholder={input.placeholder} />
+                <input aria-label={title + " custom value"} id={'inputOnSelectValue' + both.showOnSelect?.value} class="hidden h-11 w-full rounded-xl border border-input-border-color/70 bg-input p-3 text-sm text-input-text placeholder:text-input-text/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color" required={input.required} placeholder={input.placeholder} />
         }
-        <button id={button.id.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()} class="w-36 h-10 rounded-md border border-input-border-color text-input-text bg-input hover:border-input hover:bg-input-border-color hover:text-input hover:font-bold active:bg-input active:text-input-text transition-all duration-200"> 
+        <button type="button" id={button.id.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()} class="min-h-11 w-full rounded-xl border border-input-border-color/70 bg-input px-4 py-2.5 text-sm font-semibold text-input-text transition-all duration-200 hover:border-navbar-text-color hover:bg-lighter hover:text-text-color active:bg-input active:text-input-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color">
             {button.name}
         </button>
     </div>

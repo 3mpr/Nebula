@@ -3,11 +3,11 @@ const { image, title } = Astro.props;
 import { Image } from "astro:assets";
 ---
 
-<div class="rounded-3xl bg-navbar-color w-64 flex flex-col">
+<div class="flex w-full min-w-0 flex-col overflow-hidden rounded-2xl border border-border-color bg-navbar-color shadow-lg shadow-black/10">
   <div class="w-full">
-    <Image src={image} alt="Theme" class="aspect-[16/9] rounded-t-3xl" />
+    <Image src={image} alt={`${title} theme preview`} class="aspect-[16/9] w-full object-cover" />
   </div>
-  <div class="h-2/6 text-center content-center p-3 font-semibold">
+  <div class="p-4 text-sm font-semibold">
     {title}
   </div>
 </div>

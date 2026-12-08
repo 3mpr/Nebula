@@ -16,21 +16,21 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
     <SettingsSection
       title="Theme"
       subtitle="Choose a theme so your eyes don't hate us.">
-      <div class="flex flex-row flex-wrap gap-4 items-center font-roboto">
-        <div class="justify-center flex flex-row gap-6 flex-wrap md:justify-normal">
+      <div class="font-roboto">
+        <div class="grid grid-cols-[repeat(auto-fill,minmax(15rem,1fr))] gap-5">
             <InstalledThemes />
           {MARKETPLACE_ENABLED && 
-            <a href={`/${lang}/catalog/?page=1`} class="rounded-3xl bg-navbar-color w-64 flex flex-col">
-                <div class="w-full items-center justify-center flex aspect-[16/9]">
-                    <Icon name="ph:plus-bold" class="h-16 w-16" />
+            <a href={`/${lang}/catalog/?page=1`} class="group flex min-h-56 flex-col overflow-hidden rounded-2xl border border-dashed border-navbar-text-color/60 bg-navbar-color/70 transition duration-200 hover:-translate-y-0.5 hover:bg-navbar-color focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-text-color">
+                <div class="flex aspect-[16/9] w-full items-center justify-center bg-input text-navbar-text-color">
+                    <Icon name="ph:plus-bold" class="h-10 w-10 transition-transform group-hover:scale-110" />
                 </div>
-                <div class="h-2/6 text-center content-center p-3 font-semibold">
-                    Get more themes in the <strong>Nebula Catalog!</strong>
+                <div class="flex flex-1 flex-col justify-center p-4 text-center text-sm leading-6">
+                    <strong class="text-base">Explore more themes</strong>
+                    <span class="mt-1 text-text-color/65">Browse the Nebula Catalog →</span>
                 </div>
             </a>
           }
         </div>
-        <div class="text-3xl font-roboto font-bold text-text-color"></div>
       </div>
     </SettingsSection>
   </SettingsLayout>

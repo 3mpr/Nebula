@@ -7,15 +7,18 @@ const lang = getLangFromUrl(Astro.url);
 
 <Layout title="Catalog">
   <div
-    class="flex mt-16 w-full fixed inset-0 h-[calc(100%-4rem)] z-0 bg-primary flex-col items-center overflow-auto font-roboto"
+    class="catalog-page fixed inset-0 z-0 mt-16 flex h-[calc(100%-4rem)] w-full flex-col items-center overflow-y-auto bg-primary px-4 pb-12 font-roboto text-text-color sm:px-6"
   >
     <div
-      class="w-full flex flex-col gap-4 justify-center items-center text-text-color mt-9"
+      class="w-full max-w-6xl pt-10 text-center sm:pt-14"
     >
-      <h1 class="text-3xl md:text-5xl font-bold">Nebula Catalog</h1>
-      <p class="text-l md:text-xl max-md:text-center max-md:p-2">
-        The Nebula Catalog is a place for you to find user-created themes and
-        plugins.
+      <div class="mx-auto mb-4 inline-flex items-center gap-2 rounded-full border border-input-border-color/40 bg-navbar-color px-3 py-1 text-xs font-semibold uppercase tracking-[0.16em] text-navbar-text-color">
+        <span class="h-1.5 w-1.5 rounded-full bg-navbar-text-color" aria-hidden="true"></span>
+        Community marketplace
+      </div>
+      <h1 class="text-4xl font-bold tracking-tight sm:text-5xl">Nebula Catalog</h1>
+      <p class="mx-auto mt-4 max-w-2xl text-base leading-7 text-text-color/75 sm:text-lg">
+        Discover user-created themes and plugins to make your Nebula workspace feel like yours.
       </p>
     </div>
     <form
@@ -23,16 +26,16 @@ const lang = getLangFromUrl(Astro.url);
       role="search"
       aria-label="Filter catalog packages"
       aria-describedby="catalog-filter-help"
-      class="w-full max-w-5xl px-6 mt-8 text-text-color"
+      class="mt-9 w-full max-w-6xl text-text-color"
     >
       <fieldset
         id="catalog-filters"
         disabled
-        class="flex flex-col sm:flex-row gap-4 sm:items-end"
+        class="grid gap-4 rounded-2xl border border-border-color bg-navbar-color/80 p-4 shadow-xl shadow-black/10 sm:grid-cols-[minmax(0,1fr)_13rem_auto] sm:items-end sm:p-5"
       >
         <legend class="sr-only">Search and filter packages on this page</legend>
         <div class="flex-1">
-          <label for="catalog-query" class="block mb-2 font-semibold">
+          <label for="catalog-query" class="mb-2 block text-sm font-semibold">
             Search this page
           </label>
           <input
@@ -42,11 +45,11 @@ const lang = getLangFromUrl(Astro.url);
             placeholder="Title, author, description, or tag"
             aria-controls="catalog-cards"
             aria-describedby="catalog-filter-help"
-            class="w-full rounded-lg border border-input-border-color bg-input text-input-text px-4 py-3 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+            class="w-full rounded-xl border border-input-border-color/70 bg-input px-4 py-3 text-input-text placeholder:text-input-text/55 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
           />
         </div>
         <div>
-          <label for="catalog-type" class="block mb-2 font-semibold">
+          <label for="catalog-type" class="mb-2 block text-sm font-semibold">
             Package type
           </label>
           <select
@@ -54,7 +57,7 @@ const lang = getLangFromUrl(Astro.url);
             name="type"
             aria-controls="catalog-cards"
             aria-describedby="catalog-filter-help"
-            class="w-full rounded-lg border border-input-border-color bg-input text-input-text px-4 py-3 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+            class="w-full rounded-xl border border-input-border-color/70 bg-input px-4 py-3 text-input-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
           >
             <option value="all">All types</option>
             <option value="theme">Themes</option>
@@ -65,12 +68,11 @@ const lang = getLangFromUrl(Astro.url);
           id="catalog-clear"
           type="button"
           disabled
-          class="rounded-lg bg-navbar-color px-4 py-3 font-semibold disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+          class="min-h-[3rem] rounded-xl border border-border-color bg-input px-4 py-3 font-semibold transition-colors hover:bg-lighter disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
         >Clear filters</button>
       </fieldset>
-      <p id="catalog-filter-help" class="mt-3 text-sm">
-        Results update as you type. Filters apply only to the current page, not the
-        entire catalog, and stay applied when you change pages.
+      <p id="catalog-filter-help" class="mt-3 px-1 text-xs leading-5 text-text-color/60">
+        Results update as you type. Filters apply to this page and stay applied when you change pages.
       </p>
     </form>
     <p
@@ -78,35 +80,36 @@ const lang = getLangFromUrl(Astro.url);
       role="status"
       aria-live="polite"
       aria-atomic="true"
-      class="px-6 mt-4 text-sm text-text-color text-center"
+      class="mt-5 text-center text-sm text-text-color/70"
     >Loading catalog…</p>
     <button
       id="catalog-retry"
       type="button"
       hidden
-      class="mt-4 rounded-lg bg-navbar-color px-4 py-3 text-text-color focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+      class="mt-4 rounded-xl border border-border-color bg-navbar-color px-4 py-3 font-semibold text-text-color transition-colors hover:bg-lighter focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
     >Retry loading</button>
     <div
       id="catalog-cards"
       role="region"
       aria-label="Catalog packages"
       aria-busy="true"
-      class="w-full flex flex-row gap-6 flex-wrap justify-center px-6 py-8"
+      class="grid w-full max-w-6xl grid-cols-[repeat(auto-fill,minmax(250px,1fr))] gap-5 py-8"
       data-lang={lang}
     >
     </div>
-    <div id="catalog-empty" hidden class="px-6 pb-8 text-center text-text-color">
+    <div id="catalog-empty" hidden class="w-full max-w-xl rounded-2xl border border-dashed border-border-color bg-navbar-color/60 px-6 py-10 text-center text-text-color">
+      <div class="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-input text-2xl text-navbar-text-color" aria-hidden="true">⌕</div>
       <h2 id="catalog-empty-title" class="text-xl font-semibold">
         No matches on this page
       </h2>
-      <p id="catalog-empty-help" class="mt-2">
+      <p id="catalog-empty-help" class="mt-2 text-sm text-text-color/70">
         Try a different search, clear the filters, or browse another page.
       </p>
     </div>
     <nav
       id="catalog-pagination"
       aria-label="Catalog pages"
-      class="flex flex-row flex-wrap justify-center px-6 pb-8 gap-2 font-roboto"
+      class="flex flex-row flex-wrap justify-center gap-2 pb-4 font-roboto"
     >
     </nav>
     <noscript>
@@ -156,21 +159,26 @@ const lang = getLangFromUrl(Astro.url);
         const tags = (Array.isArray(a.tags) ? a.tags : [])
           .map(
             (t) =>
-              `<p class="bg-navbar-text-color text-navbar-color font-bold px-3 py-1 rounded-md text-center">${esc(t)}</p>`,
+              `<span class="rounded-full bg-navbar-text-color/15 px-2.5 py-1 text-xs font-semibold text-navbar-text-color">${esc(t)}</span>`,
           )
           .join("");
-        return `<a data-catalog-card href="/${esc(lang)}/catalog/package/?pkg=${esc(encodeURIComponent(pName))}" class="rounded-3xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-text-color">
-          <div class="bg-navbar-color w-64 rounded-3xl shadow-lg overflow-hidden transition-transform duration-300 hover:scale-105 text-text-color">
-            <img loading="lazy" decoding="async" data-catalog-src="${esc(`/packages/${pName}/${a.image}`)}" alt="${esc(a.title)}" class="w-full h-40 object-cover bg-navbar-text-color/10" />
-            <div class="p-6 text-sm break-words">
-              <h2 class="font-semibold text-2xl mb-2">${esc(a.title)}</h2>
-              <p class="mb-2">By ${esc(a.author)}</p>
-              <p class="mb-4">${esc(a.description)}</p>
-              <div class="flex flex-wrap gap-2 mb-4 w-full">${tags}</div>
-              <p><strong>Version: </strong>${esc(a.version)}</p>
-              <p><strong>Type: </strong>${esc(type)}</p>
+        return `<a data-catalog-card href="/${esc(lang)}/catalog/package/?pkg=${esc(encodeURIComponent(pName))}" class="group block min-w-0 rounded-2xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-text-color">
+          <article class="flex h-full min-h-[23rem] flex-col overflow-hidden rounded-2xl border border-border-color bg-navbar-color shadow-lg shadow-black/10 transition duration-200 group-hover:-translate-y-1 group-hover:border-navbar-text-color/60 group-hover:shadow-xl group-hover:shadow-black/20">
+            <div class="relative overflow-hidden bg-input">
+              <img loading="lazy" decoding="async" data-catalog-src="${esc(`/packages/${pName}/${a.image}`)}" alt="${esc(a.title)}" class="h-44 w-full object-cover transition duration-500 group-hover:scale-105 bg-navbar-text-color/10" />
+              <span class="absolute left-3 top-3 rounded-full border border-white/10 bg-primary/80 px-2.5 py-1 text-xs font-semibold capitalize text-text-color backdrop-blur-sm">${esc(type)}</span>
             </div>
-          </div>
+            <div class="flex flex-1 flex-col p-5 text-sm break-words">
+              <h2 class="line-clamp-2 text-xl font-semibold leading-tight">${esc(a.title)}</h2>
+              <p class="mt-2 text-xs font-medium uppercase tracking-wide text-text-color/55">By ${esc(a.author)}</p>
+              <p class="mt-3 line-clamp-3 leading-6 text-text-color/75">${esc(a.description)}</p>
+              <div class="mt-auto flex flex-wrap gap-2 pt-5">${tags}</div>
+              <div class="mt-4 flex items-center justify-between border-t border-border-color pt-3 text-xs text-text-color/60">
+                <span>v${esc(a.version)}</span>
+                <span class="font-semibold text-navbar-text-color transition group-hover:translate-x-0.5">View details <span aria-hidden="true">→</span></span>
+              </div>
+            </div>
+          </article>
         </a>`;
       })
       .join("");
@@ -189,7 +197,7 @@ const lang = getLangFromUrl(Astro.url);
       if (query) params.set("q", query);
       if (type !== "all") params.set("type", type);
       const accessibleLabel = label === String(n) ? `Page ${n}` : `${label} page (${n})`;
-      return `<a href="/${esc(lang)}/catalog/?${esc(params.toString())}" aria-label="${esc(accessibleLabel)}" ${active ? 'aria-current="page"' : ""} class="min-w-9 h-9 px-3 inline-flex items-center justify-center ${active ? "bg-lighter" : "bg-navbar-color"} text-text-color rounded-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color">${esc(label)}</a>`;
+      return `<a href="/${esc(lang)}/catalog/?${esc(params.toString())}" aria-label="${esc(accessibleLabel)}" ${active ? 'aria-current="page"' : ""} class="inline-flex min-w-10 items-center justify-center rounded-xl border px-3 py-2 text-sm font-semibold ${active ? "border-navbar-text-color bg-navbar-text-color text-primary" : "border-border-color bg-navbar-color text-text-color hover:bg-lighter"} focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color">${esc(label)}</a>`;
     };
     const parts: string[] = [];
     if (page > 1) parts.push(link(Math.min(page - 1, pages), "Previous"));
