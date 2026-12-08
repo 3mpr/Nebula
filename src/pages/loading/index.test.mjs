@@ -90,8 +90,8 @@ test("production /loading/ stays script-free with no bootstrap, font, or proxy r
         });
         const css = [...document.querySelectorAll("style")].map((style) => style.textContent)
             .concat(stylesheets).join("\n");
-        assert.match(css, /--background-primary\s*:\s*#191724/i);
-        assert.match(css, /--navbar-text-color\s*:\s*#7967dd/i);
+        assert.match(css, /--background-primary\s*:\s*#202124/i);
+        assert.match(css, /--navbar-text-color\s*:\s*#8ab4f8/i);
         assert.match(css, /pulse-brighter/);
         assert.doesNotMatch(css, /@import|@font-face|\burl\s*\(/i);
         assert.doesNotMatch(css, bootstrap);

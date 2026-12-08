@@ -1,3 +1,123 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+@layer base {
+  :root {
+    background-color: var(--background-primary, #202124);
+  }
+
+  html {
+    min-width: 320px;
+    min-height: 100%;
+    background-color: var(--background-primary, #202124);
+    color: var(--navbar-link-color, #e8eaed);
+    text-rendering: optimizeLegibility;
+    -webkit-text-size-adjust: 100%;
+    scrollbar-color: var(--navbar-text-color, #8ab4f8)
+      var(--navbar-color, #202124);
+    scrollbar-width: thin;
+  }
+
+  body {
+    min-width: 320px;
+    min-height: 100%;
+    margin: 0;
+    overflow-x: hidden;
+    background-color: var(--background-primary, #202124);
+    color: var(--navbar-link-color, #e8eaed);
+    font-family: var(--font-family, "Roboto"), Roboto, system-ui, sans-serif;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
+
+  button:not(:disabled),
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+
+  a {
+    color: inherit;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  ::selection {
+    background-color: var(--navbar-text-color, #8ab4f8);
+    color: var(--background-primary, #202124);
+  }
+
+  ::placeholder {
+    color: var(--input-placeholder-color, #9aa0a6);
+    opacity: 0.85;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--focus-ring-color, var(--navbar-link-hover-color, #aecbfa));
+    outline-offset: 3px;
+  }
+
+  /* Keep the default scrollbar legible on themes that do not provide extra tokens. */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--navbar-color, #202124);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    border: 2px solid var(--navbar-color, #202124);
+    border-radius: 999px;
+    background: var(--navbar-text-color, #8ab4f8);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--navbar-link-hover-color, #aecbfa);
+  }
+}
+
+@layer components {
+  #navbar {
+    box-shadow: 0 1px 0 var(--border-color, #3c4043),
+      0 6px 20px rgb(0 0 0 / 10%);
+  }
+
+  .roboto {
+    font-family: var(--font-family, "Roboto"), Roboto, sans-serif;
+    font-weight: 200;
+    font-style: normal;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}
