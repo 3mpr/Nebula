@@ -3,17 +3,29 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
 import { Icon } from "astro-icon/components";
 import { getLangFromUrl, useTranslations } from "../i18n/utils";
 import HeaderButton from "./HeaderButton.astro";
+import Logo from "./Logo.astro";
 const lang = getLangFromUrl(Astro.url);
 const t = useTranslations(lang);
 ---
 
-<div
+<header
   id="navbar"
-  class="flex h-16 flex-row items-center justify-end border-b-2 border-border-color bg-navbar-color px-4 z-30 relative"
+  class="relative z-30 flex h-16 w-full items-center border-b border-border-color bg-navbar-color px-4"
 >
-  <div class="w-1/8">
+  <div class="mx-auto flex h-full w-full max-w-7xl items-center justify-between gap-4">
+    <a
+      href={`/${lang}/`}
+      class="chrome-brand group flex min-w-0 items-center gap-2 rounded-xl px-2 py-1.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-hover-color"
+      aria-label="Nebula home"
+    >
+      <span class="chrome-brand-mark flex h-9 w-9 shrink-0 items-center justify-center rounded-xl p-1.5 text-navbar-text-color">
+        <Logo />
+      </span>
+      <span class="hidden truncate font-roboto text-base font-bold tracking-tight text-text-color sm:inline">Nebula</span>
+    </a>
+
     {/* Typical desktop menu */}
-    <div class="relative flex-row hidden lg:flex">
+    <nav class="relative hidden flex-row items-center gap-1 lg:flex" aria-label="Main navigation">
       <HeaderButton text={t("header.home")} route={`/${lang}/`}>
         <Icon
           name="ph:house-bold"
@@ -58,19 +70,27 @@ const t = useTranslations(lang);
           class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color md:h-6 md:w-6"
         />
       </HeaderButton>
-    </div>
+    </nav>
+
     {/* Mobile hamburger menu */}
-    <button type="button" class="flex lg:hidden cursor-pointer rounded focus-visible:outline focus-visible:outline-2 focus-visible:outline-text-color" id="mobileNavTrigger" aria-controls="mobilenavwrapper" aria-expanded="false" aria-label="Open navigation">
+    <button
+      type="button"
+      class="flex h-11 w-11 cursor-pointer items-center justify-center rounded-xl border border-transparent text-text-color transition-colors hover:bg-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-hover-color lg:hidden"
+      id="mobileNavTrigger"
+      aria-controls="mobilenavwrapper"
+      aria-expanded="false"
+      aria-label="Open navigation"
+    >
       <Icon
         name="ph:text-align-justify-bold"
-        class="h-9 w-9 text-text-color"
+        class="h-6 w-6 text-text-color"
         id="hamburger_menu"
       />
       <Icon
         name="ph:caret-right-bold"
-        class="h-9 w-9 text-text-color hidden"
+        class="hidden h-6 w-6 text-text-color"
         id="right_caret"
       />
     </button>
   </div>
-</div>
+</header>

@@ -7,7 +7,7 @@ const t = useTranslations(lang);
 import { MARKETPLACE_ENABLED } from "astro:env/client";
 ---
 
-<nav class="h-full mt-16 flex w-full flex-col justify-evenly bg-navbar-color m-auto" id="mobilenav" aria-label="Main navigation">
+<nav class="flex h-full w-full flex-col justify-start gap-2 overflow-y-auto border-l border-border-color bg-navbar-color p-4 pt-6 shadow-2xl sm:ml-auto sm:max-w-sm" id="mobilenav" aria-label="Main navigation">
   <HeaderButton text={t("header.home")} route={`/${lang}/`}>
     <Icon
       name="ph:house-bold"
@@ -52,14 +52,25 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
 </nav>
 <style is:global>
     #mobilenav {
-        -webkit-transition-duration: 600ms;
-        transition-duration: 600ms;
+        -webkit-transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1);
+        transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1);
         transform: translateX(100%);
+        will-change: transform;
     }
     #mobilenavwrapper {
-        -webkit-transition-duration: 600ms;
-        transition-duration: 600ms;
+        -webkit-transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1);
+        transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1);
         transform: translateX(100%);
+        will-change: transform;
+        background: color-mix(in srgb, var(--background-primary) 42%, transparent);
+        backdrop-filter: blur(6px);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        #mobilenav,
+        #mobilenavwrapper {
+            transition-duration: 1ms;
+        }
     }
 </style>
 <script>
