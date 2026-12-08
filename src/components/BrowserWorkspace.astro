@@ -61,53 +61,360 @@
 </script>
 
 <style is:global>
-  nebula-browser { display: flex; flex-direction: column; height: calc(100dvh - 4rem); width: 100%; color: var(--input-text-color); background: var(--background-primary); font: 400 14px/1.5 var(--font-family, system-ui), system-ui, sans-serif; }
+  nebula-browser {
+    --workspace-border: color-mix(in srgb, var(--border-color) 72%, transparent);
+    --workspace-panel: color-mix(in srgb, var(--navbar-color) 82%, var(--background-primary));
+    --workspace-panel-strong: color-mix(in srgb, var(--navbar-color) 92%, var(--background-primary));
+    --workspace-muted: color-mix(in srgb, var(--input-text-color) 68%, transparent);
+    --workspace-hover: color-mix(in srgb, var(--navbar-link-color) 10%, var(--navbar-color));
+    --workspace-accent: var(--navbar-link-color);
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: calc(100dvh - var(--navbar-height, 4rem));
+    min-height: 420px;
+    overflow: hidden;
+    isolation: isolate;
+    color: var(--input-text-color);
+    background: var(--background-primary);
+    font: 400 14px/1.5 var(--font-family, system-ui), system-ui, sans-serif;
+  }
+
+  nebula-browser *, nebula-browser *::before, nebula-browser *::after { box-sizing: border-box; }
   nebula-browser [hidden] { display: none !important; }
-  nebula-browser button, nebula-browser .workspace-import { min-height: 40px; padding: 8px 12px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--navbar-color); color: inherit; cursor: pointer; white-space: nowrap; }
-  nebula-browser button:hover, nebula-browser .workspace-import:hover { background: var(--background-lighter); }
-  nebula-browser button:disabled { opacity: .45; cursor: not-allowed; }
-  nebula-browser :focus-visible { outline: 2px solid var(--navbar-link-color); outline-offset: 3px; }
-  nebula-browser input { min-width: 0; padding: 8px 12px; border: 1px solid var(--input-border-color); border-radius: 8px; background: var(--input-background-color); color: var(--input-text-color); font: inherit; }
-  nebula-browser .workspace-tabs { display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--border-color); background: var(--navbar-color); }
-  nebula-browser [data-tabs] { display: flex; gap: 8px; overflow-x: auto; flex: 1; }
-  nebula-browser .workspace-tab { display: flex; align-items: center; flex: 0 0 auto; max-width: 240px; border: 1px solid var(--border-color); border-radius: 8px; }
-  nebula-browser .workspace-tab [role="tab"] { min-width: 96px; max-width: 192px; border: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
-  nebula-browser .workspace-tab [aria-selected="true"] { background: var(--background-lighter); box-shadow: inset 0 -2px var(--navbar-link-color); }
-  nebula-browser .workspace-tab [data-action="close-tab"] { padding: 8px; border: 0; }
-  nebula-browser .workspace-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--border-color); }
-  nebula-browser [data-address-form] { display: flex; gap: 8px; flex: 1; min-width: 200px; }
-  nebula-browser [data-address] { width: 100%; }
-  nebula-browser .workspace-status-row { display: flex; justify-content: space-between; gap: 16px; padding: 4px 16px; font-size: 12px; border-bottom: 1px solid var(--border-color); }
-  nebula-browser [data-status] { margin: 0; }
-  nebula-browser .workspace-content { display: flex; min-height: 0; flex: 1; position: relative; }
-  nebula-browser .workspace-stage { flex: 1; min-width: 0; min-height: 0; position: relative; }
-  nebula-browser iframe { border: 0; width: 100%; height: 100%; position: absolute; inset: 0; background: white; }
-  nebula-browser .workspace-empty { display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 24px; height: 100%; max-width: 800px; margin: auto; padding: 48px; }
-  nebula-browser .workspace-eyebrow { font-size: 12px; letter-spacing: .15em; color: var(--navbar-link-color); }
-  nebula-browser h1 { font-size: clamp(32px, 5vw, 56px); line-height: 1.1; margin: 0; font-weight: 600; max-width: 600px; }
-  nebula-browser .workspace-empty p { font-size: 16px; max-width: 540px; margin: 0; }
-  nebula-browser .workspace-help { font-size: 12px !important; opacity: .8; }
-  nebula-browser .workspace-restore { display: flex; align-items: center; gap: 16px; padding: 8px 16px; border-bottom: 1px solid var(--border-color); background: var(--background-lighter); }
-  nebula-browser .workspace-restore p { flex: 1; }
-  nebula-browser [data-library] { width: 340px; max-width: 100%; overflow: auto; padding: 16px; border-right: 1px solid var(--border-color); background: var(--background-primary); }
-  nebula-browser .workspace-library-heading { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
-  nebula-browser h2 { font-size: 20px; font-weight: 600; margin: 0; }
-  nebula-browser [data-filter] { width: 100%; margin: 8px 0 16px; }
-  nebula-browser .workspace-preference { display: flex; gap: 8px; align-items: center; }
-  nebula-browser .workspace-library-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; font-size: 12px; }
+  nebula-browser button, nebula-browser .workspace-import {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 36px;
+    padding: 7px 12px;
+    border: 1px solid var(--workspace-border);
+    border-radius: 9px;
+    background: var(--workspace-panel);
+    color: inherit;
+    cursor: pointer;
+    font: inherit;
+    font-size: 13px;
+    line-height: 1.2;
+    white-space: nowrap;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
+  }
+  nebula-browser button:hover, nebula-browser .workspace-import:hover { background: var(--workspace-hover); border-color: color-mix(in srgb, var(--workspace-accent) 42%, var(--workspace-border)); }
+  nebula-browser button:active { transform: translateY(1px); }
+  nebula-browser button:disabled { opacity: .42; cursor: not-allowed; transform: none; }
+  nebula-browser :focus-visible { outline: 2px solid var(--workspace-accent); outline-offset: 2px; }
+  nebula-browser input {
+    min-width: 0;
+    padding: 8px 12px;
+    border: 1px solid var(--input-border-color);
+    border-radius: 9px;
+    background: var(--input-background-color);
+    color: var(--input-text-color);
+    font: inherit;
+    transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+  }
+  nebula-browser input::placeholder { color: var(--workspace-muted); opacity: 1; }
+  nebula-browser input:focus { border-color: var(--workspace-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 16%, transparent); outline: 0; }
+
+  /* Tabs follow the raised, quiet tab strip used by desktop browsers. */
+  nebula-browser .workspace-tabs {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+    min-height: 48px;
+    padding: 8px 16px 0;
+    border-bottom: 1px solid var(--workspace-border);
+    background: var(--navbar-color);
+  }
+  nebula-browser [data-tabs] {
+    display: flex;
+    align-items: flex-end;
+    flex: 1;
+    min-width: 0;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--workspace-border) transparent;
+  }
+  nebula-browser [data-tabs]::-webkit-scrollbar { height: 4px; }
+  nebula-browser [data-tabs]::-webkit-scrollbar-track { background: transparent; }
+  nebula-browser [data-tabs]::-webkit-scrollbar-thumb { background: var(--workspace-border); border-radius: 999px; }
+  nebula-browser .workspace-tab {
+    display: flex;
+    align-items: center;
+    flex: 0 1 240px;
+    min-width: 112px;
+    max-width: 240px;
+    padding: 3px 3px 0;
+    border: 1px solid transparent;
+    border-bottom: 0;
+    border-radius: 10px 10px 0 0;
+    background: transparent;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+  nebula-browser .workspace-tab:hover { background: color-mix(in srgb, var(--navbar-link-color) 6%, var(--navbar-color)); }
+  nebula-browser .workspace-tab:has([aria-selected="true"]) {
+    border-color: var(--workspace-border);
+    background: var(--background-primary);
+    box-shadow: 0 -2px 12px color-mix(in srgb, var(--background-primary) 35%, transparent);
+  }
+  nebula-browser .workspace-tab [role="tab"] {
+    min-width: 0;
+    max-width: none;
+    flex: 1;
+    overflow: hidden;
+    padding: 7px 9px;
+    border: 0;
+    border-radius: 7px 7px 0 0;
+    background: transparent;
+    color: var(--workspace-muted);
+    font-size: 13px;
+    text-align: left;
+    text-overflow: ellipsis;
+    transition: color 140ms ease, background-color 140ms ease;
+  }
+  nebula-browser .workspace-tab [role="tab"]:hover { color: var(--input-text-color); background: var(--workspace-hover); }
+  nebula-browser .workspace-tab [aria-selected="true"] { color: var(--input-text-color); font-weight: 500; }
+  nebula-browser .workspace-tab [data-action="close-tab"] {
+    width: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--workspace-muted);
+    font-size: 18px;
+    font-weight: 300;
+  }
+  nebula-browser .workspace-tab [data-action="close-tab"]:hover { background: color-mix(in srgb, var(--input-text-color) 12%, transparent); color: var(--input-text-color); }
+  nebula-browser .workspace-tabs > [data-action="new-tab"] {
+    width: 34px;
+    min-width: 34px;
+    min-height: 34px;
+    margin-bottom: 4px;
+    padding: 0;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--workspace-muted);
+    font-size: 22px;
+    font-weight: 300;
+  }
+  nebula-browser .workspace-tabs > [data-action="new-tab"]:hover { color: var(--input-text-color); }
+
+  /* Navigation controls and the omnibox share one calm toolbar surface. */
+  nebula-browser .workspace-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--workspace-border);
+    background: var(--workspace-panel);
+    box-shadow: 0 3px 12px color-mix(in srgb, var(--background-primary) 20%, transparent);
+  }
+  nebula-browser .workspace-toolbar > button[data-action="back"],
+  nebula-browser .workspace-toolbar > button[data-action="forward"],
+  nebula-browser .workspace-toolbar > button[data-action="reload"] {
+    width: 34px;
+    min-width: 34px;
+    padding: 0;
+    border-color: transparent;
+    background: transparent;
+    color: var(--workspace-muted);
+    font-size: 20px;
+  }
+  nebula-browser .workspace-toolbar > button[data-action="back"]:hover,
+  nebula-browser .workspace-toolbar > button[data-action="forward"]:hover,
+  nebula-browser .workspace-toolbar > button[data-action="reload"]:hover { color: var(--input-text-color); }
+  nebula-browser [data-address-form] {
+    display: flex;
+    flex: 1;
+    min-width: 220px;
+    overflow: hidden;
+    border: 1px solid var(--workspace-border);
+    border-radius: 10px;
+    background: var(--input-background-color);
+    box-shadow: inset 0 1px 1px color-mix(in srgb, var(--background-primary) 24%, transparent);
+  }
+  nebula-browser [data-address-form]:focus-within { border-color: var(--workspace-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 13%, transparent); }
+  nebula-browser [data-address] {
+    width: 100%;
+    min-height: 36px;
+    padding: 8px 13px;
+    border: 0;
+    border-radius: 0;
+    outline: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  nebula-browser [data-address]:focus { box-shadow: none; }
+  nebula-browser [data-address-form] > button {
+    min-height: 34px;
+    margin: 1px;
+    padding-inline: 14px;
+    border: 0;
+    border-radius: 8px;
+    background: var(--workspace-accent);
+    color: var(--background-primary);
+    font-weight: 600;
+  }
+  nebula-browser [data-address-form] > button:hover { background: color-mix(in srgb, var(--workspace-accent) 82%, var(--input-text-color)); }
+  nebula-browser .workspace-toolbar > [data-action="bookmark"] {
+    width: 36px;
+    min-width: 36px;
+    padding: 0;
+    background: transparent;
+    color: var(--workspace-muted);
+    font-size: 21px;
+  }
+  nebula-browser .workspace-toolbar > [data-action="bookmark"][aria-pressed="true"] { color: var(--workspace-accent); }
+  nebula-browser .workspace-toolbar > [data-action="bookmarks"],
+  nebula-browser .workspace-toolbar > [data-action="history"] { background: transparent; color: var(--workspace-muted); }
+  nebula-browser .workspace-toolbar > [data-action="bookmarks"][aria-expanded="true"],
+  nebula-browser .workspace-toolbar > [data-action="history"][aria-expanded="true"] { border-color: color-mix(in srgb, var(--workspace-accent) 52%, var(--workspace-border)); color: var(--input-text-color); background: var(--workspace-hover); }
+
+  nebula-browser .workspace-status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    min-height: 29px;
+    padding: 5px 16px;
+    border-bottom: 1px solid var(--workspace-border);
+    background: color-mix(in srgb, var(--background-primary) 72%, var(--navbar-color));
+    color: var(--workspace-muted);
+    font-size: 11px;
+    letter-spacing: .01em;
+  }
+  nebula-browser [data-status] { min-width: 0; overflow: hidden; margin: 0; text-overflow: ellipsis; white-space: nowrap; }
+  nebula-browser [data-network] { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; color: var(--workspace-muted); }
+  nebula-browser [data-network]::before { width: 6px; height: 6px; border-radius: 50%; background: var(--navbar-link-color); box-shadow: 0 0 0 3px color-mix(in srgb, var(--navbar-link-color) 13%, transparent); content: ""; }
+
+  nebula-browser .workspace-restore {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--workspace-border);
+    background: color-mix(in srgb, var(--workspace-accent) 8%, var(--workspace-panel));
+  }
+  nebula-browser .workspace-restore::before { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: var(--workspace-accent); box-shadow: 0 0 0 5px color-mix(in srgb, var(--workspace-accent) 13%, transparent); content: ""; }
+  nebula-browser .workspace-restore p { flex: 1; margin: 0; color: var(--workspace-muted); }
+  nebula-browser .workspace-restore button:first-of-type { border-color: var(--workspace-accent); background: var(--workspace-accent); color: var(--background-primary); font-weight: 600; }
+  nebula-browser .workspace-restore button:first-of-type:hover { background: color-mix(in srgb, var(--workspace-accent) 82%, var(--input-text-color)); }
+
+  nebula-browser .workspace-content { display: flex; position: relative; flex: 1; min-height: 0; }
+  nebula-browser .workspace-stage {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    background: radial-gradient(circle at 50% 42%, color-mix(in srgb, var(--workspace-accent) 8%, transparent), transparent 34%), var(--background-primary);
+  }
+  nebula-browser iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: white; }
+  nebula-browser .workspace-empty {
+    display: flex;
+    position: relative;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 18px;
+    width: min(100%, 780px);
+    height: 100%;
+    margin: auto;
+    padding: 48px;
+    overflow: hidden;
+    text-align: center;
+  }
+  nebula-browser .workspace-empty::before {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: min(520px, 82vw);
+    height: min(260px, 42vw);
+    border: 1px solid color-mix(in srgb, var(--workspace-accent) 13%, transparent);
+    border-radius: 50%;
+    box-shadow: 0 0 80px color-mix(in srgb, var(--workspace-accent) 7%, transparent);
+    content: "";
+    transform: translate(-50%, -50%) rotate(-8deg);
+    pointer-events: none;
+  }
+  nebula-browser .workspace-empty::after {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--workspace-accent);
+    box-shadow: 0 0 0 9px color-mix(in srgb, var(--workspace-accent) 10%, transparent), 0 0 32px color-mix(in srgb, var(--workspace-accent) 38%, transparent);
+    content: "";
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+  }
+  nebula-browser .workspace-empty > * { position: relative; z-index: 1; }
+  nebula-browser .workspace-eyebrow { color: var(--workspace-accent); font-size: 11px; font-weight: 600; letter-spacing: .18em; }
+  nebula-browser h1 { max-width: 620px; margin: 0; color: var(--input-text-color); font-size: clamp(34px, 5vw, 58px); font-weight: 600; letter-spacing: -.035em; line-height: 1.04; }
+  nebula-browser .workspace-empty p { max-width: 520px; margin: 0; color: var(--workspace-muted); font-size: 16px; line-height: 1.65; }
+  nebula-browser .workspace-empty [data-action="focus-address"] { min-height: 42px; padding-inline: 18px; border-color: var(--workspace-accent); background: var(--workspace-accent); color: var(--background-primary); font-weight: 600; box-shadow: 0 7px 22px color-mix(in srgb, var(--workspace-accent) 17%, transparent); }
+  nebula-browser .workspace-empty [data-action="focus-address"]:hover { background: color-mix(in srgb, var(--workspace-accent) 82%, var(--input-text-color)); box-shadow: 0 9px 28px color-mix(in srgb, var(--workspace-accent) 25%, transparent); }
+  nebula-browser .workspace-help { color: var(--workspace-muted) !important; font-size: 12px !important; letter-spacing: .01em; }
+
+  nebula-browser [data-library] {
+    width: 330px;
+    max-width: 100%;
+    overflow: auto;
+    padding: 20px 16px;
+    border-right: 1px solid var(--workspace-border);
+    background: var(--workspace-panel-strong);
+    box-shadow: 8px 0 24px color-mix(in srgb, var(--background-primary) 15%, transparent);
+    scrollbar-width: thin;
+  }
+  nebula-browser .workspace-library-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+  nebula-browser h2 { margin: 0; color: var(--input-text-color); font-size: 18px; font-weight: 600; letter-spacing: -.015em; }
+  nebula-browser .workspace-library-heading button { width: 30px; min-width: 30px; min-height: 30px; padding: 0; border: 0; background: transparent; color: var(--workspace-muted); font-size: 20px; }
+  nebula-browser .workspace-library-heading button:hover { color: var(--input-text-color); }
+  nebula-browser [data-library] > label:not(.workspace-preference) { display: block; color: var(--workspace-muted); font-size: 12px; font-weight: 500; }
+  nebula-browser [data-filter] { width: 100%; min-height: 38px; margin: 7px 0 16px; }
+  nebula-browser .workspace-preference { display: flex; align-items: flex-start; gap: 9px; color: var(--input-text-color); font-size: 12px; line-height: 1.4; }
+  nebula-browser .workspace-preference input { width: 15px; min-width: 15px; height: 15px; margin: 1px 0 0; padding: 0; accent-color: var(--workspace-accent); }
+  nebula-browser .workspace-library .workspace-help,
+  nebula-browser [data-library] > .workspace-help { margin: 10px 0 0; color: var(--workspace-muted); font-size: 11px; line-height: 1.5; }
+  nebula-browser .workspace-library-actions { display: flex; flex-wrap: wrap; gap: 7px; margin: 18px 0; padding: 15px 0; border-top: 1px solid var(--workspace-border); border-bottom: 1px solid var(--workspace-border); }
+  nebula-browser .workspace-library-actions button, nebula-browser .workspace-import { min-height: 32px; padding: 6px 9px; font-size: 11px; }
   nebula-browser .workspace-import { position: relative; overflow: hidden; }
   nebula-browser [data-import] { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
-  nebula-browser [data-library-items] { list-style: none; padding: 0; }
-  nebula-browser [data-library-items] li { display: flex; gap: 8px; margin: 8px 0; align-items: center; }
-  nebula-browser [data-library-items] li button:first-child { display: flex; flex-direction: column; align-items: flex-start; overflow: hidden; flex: 1; min-width: 0; text-align: left; }
-  nebula-browser [data-library-items] li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; width: 100%; }
-  nebula-browser [data-library-items] li small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; width: 100%; opacity: .75; }
+  nebula-browser [data-library-items] { list-style: none; margin: 0; padding: 0; }
+  nebula-browser [data-library-items] li { display: flex; align-items: center; gap: 7px; min-width: 0; margin: 4px 0; }
+  nebula-browser [data-library-items] li button:first-child { display: flex; flex: 1; flex-direction: column; align-items: flex-start; min-width: 0; overflow: hidden; padding: 9px 10px; border-color: transparent; border-radius: 8px; background: transparent; text-align: left; }
+  nebula-browser [data-library-items] li button:first-child:hover { background: var(--workspace-hover); border-color: var(--workspace-border); }
+  nebula-browser [data-library-items] li button:last-child { width: 28px; min-width: 28px; min-height: 28px; padding: 0; border: 0; background: transparent; color: var(--workspace-muted); font-size: 17px; }
+  nebula-browser [data-library-items] li button:last-child:hover { color: var(--input-text-color); }
+  nebula-browser [data-library-items] li span { width: 100%; overflow: hidden; color: var(--input-text-color); font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+  nebula-browser [data-library-items] li small { width: 100%; overflow: hidden; color: var(--workspace-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+  nebula-browser [data-library-items] > li:not(:has(button)) { display: block; padding: 12px 10px; color: var(--workspace-muted); font-size: 12px; }
   .workspace-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+
+  @media (max-width: 800px) {
+    nebula-browser .workspace-toolbar { padding-inline: 12px; }
+    nebula-browser [data-library] { width: 300px; }
+  }
+
   @media (max-width: 640px) {
-    nebula-browser .workspace-toolbar, nebula-browser .workspace-tabs { padding: 8px; }
-    nebula-browser [data-address-form] { order: -1; flex-basis: 100%; }
-    nebula-browser .workspace-empty { padding: 24px; gap: 16px; }
-    nebula-browser [data-library] { position: absolute; inset: 0; z-index: 2; width: 100%; }
-    nebula-browser .workspace-restore { flex-wrap: wrap; gap: 8px; }
+    nebula-browser { min-height: 360px; }
+    nebula-browser .workspace-tabs { min-height: 44px; padding: 6px 8px 0; }
+    nebula-browser .workspace-tab { min-width: 104px; max-width: 205px; }
+    nebula-browser .workspace-toolbar { gap: 5px; padding: 8px; }
+    nebula-browser [data-address-form] { order: -1; flex-basis: 100%; min-width: 0; }
+    nebula-browser .workspace-status-row { gap: 8px; padding-inline: 8px; }
+    nebula-browser .workspace-restore { flex-wrap: wrap; gap: 9px 12px; padding: 10px 12px; }
+    nebula-browser .workspace-restore p { flex-basis: calc(100% - 22px); }
+    nebula-browser .workspace-restore button { margin-left: 20px; }
+    nebula-browser [data-library] { position: absolute; inset: 0; z-index: 2; width: 100%; border-right: 0; box-shadow: 0 12px 32px color-mix(in srgb, var(--background-primary) 30%, transparent); }
+    nebula-browser .workspace-empty { gap: 15px; padding: 32px 20px; }
+    nebula-browser h1 { font-size: clamp(32px, 10vw, 46px); }
+    nebula-browser .workspace-empty p { font-size: 14px; }
   }
 </style>
