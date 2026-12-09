@@ -276,7 +276,6 @@ export class ExtensionHost {
     private readonly appliedPromises = new WeakMap<Document, Promise<void>>();
     private readonly injectedRuleKeys = new WeakMap<Document, Set<string>>();
     private readonly warnedMissingByDoc = new WeakMap<Document, Set<string>>();
-    private localesModulePromise: Promise<any> | null = null;
     // Extensions whose content scripts were injected into each document;
     // used to validate message senders (see handleExtMessage).
     private readonly appliedExtsByDoc = new WeakMap<Document, Set<string>>();
@@ -858,20 +857,6 @@ export class ExtensionHost {
                 (localesModule as any).loadExtensionCatalogs ??
                 (localesModule as any).default?.loadExtensionCatalogs;
             let mod: any = localesModule as any;
-            if (typeof loadFn !== "function") {
-                if (!this.localesModulePromise) {
-                    this.localesModulePromise = (async () => {
-                        try {
-                            const spec: any = "./i18n";
-                            return await import(/* @vite-ignore */ spec);
-                        } catch {
-                            return null;
-                        }
-                    })();
-                }
-                mod = await this.localesModulePromise;
-                loadFn = mod?.loadExtensionCatalogs ?? mod?.default?.loadExtensionCatalogs;
-            }
             if (typeof loadFn !== "function") return undefined;
             const extId = extension.id;
             const storeReader: any = mod?.readTextFromStore ?? mod?.default?.readTextFromStore;
