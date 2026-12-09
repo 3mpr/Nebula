@@ -1,1 +1,0 @@
-import{t}from"./events.DQzF5sQx.js";import{t as e}from"./utils.CFOrLOnm.js";import{t as a}from"./client.Dk0XTaRL.js";new t({events:{"astro:page-load":async()=>{const t=e.select([{type:"id",val:"pageinationInput"}]),s=e.exists(await t.next());e.attachEvent(s,"keyup",t=>{if(t?.key)return a(`?page=${s.value}`)})}},logging:!1}).bind();
