@@ -8,6 +8,7 @@ import * as browserData from "./browserData.ts";
 import { partnerBrowserUrl } from "./aiPartner.ts";
 import { spaceGamesUrl } from "./space-origin.ts";
 import * as agentTools from "./agentTools.ts";
+import * as browserLink from "./browserLink.ts";
 
 const source = await readFile(new URL("./browserWorkspace.ts", import.meta.url), "utf8");
 const markup = (await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8")).split("<script>")[0];
@@ -51,6 +52,7 @@ async function fixture(initial = null, options = {}) {
         },
         "./proxyContext-ready": { waitForProxyController: async () => runtime },
         "./tabCapture": { captureTabImage: async () => "data:image/jpeg;base64,AAAA" },
+        "./browserLink": browserLink,
         "./agentTools": agentTools,
         "./space-origin": { spaceGamesUrl },
         "astro:env/client": { SPACE_ORIGIN: "" },
@@ -728,5 +730,57 @@ test("AI panel agent executor refuses sensitive fills and private or own-origin 
         assert.ok(ownOrigin.error, "agent navigation to the app origin must be refused");
         const privateHost = await executeAgentTool({ id: "sec-nav-private", name: "navigate", args: { url: "http://192.168.1.1/router" } }, "execute");
         assert.ok(privateHost.error, "agent navigation to a private address must be refused");
+    } finally { app.close(); }
+});
+
+test("partner link in the AI panel opens a workspace tab, not a real browser tab", async () => {
+    const app = await fixture();
+    try {
+        await app.go("sf://ai");
+        const panel = app.query(".workspace-ai-panel");
+        assert.ok(panel, "AI panel should be open");
+        // The fixture markup is unrendered Astro, so synthesize the partner
+        // anchor exactly as AIChat.astro emits it (href + data-partner-link,
+        // no target=_blank); the shipped markup is asserted separately below.
+        const aiSource = await readFile(new URL("../components/AIChat.astro", import.meta.url), "utf8");
+        assert.match(aiSource, /data-partner-link/);
+        assert.doesNotMatch(aiSource, /href=\{partnerBrowserUrl\(lang\)\}\s+target=/, "partner link must not target a real new tab");
+        const host = panel.firstElementChild;
+        const partner = app.window.document.createElement("a");
+        partner.dataset.partnerLink = "";
+        partner.href = `/en_US/browser/?url=${encodeURIComponent("https://gpt.crax.lol")}`;
+        partner.textContent = "Get a free API key";
+        host.append(partner);
+        const tabsBefore = app.root.querySelectorAll('[data-action="select-tab"]').length;
+        partner.click();
+        await settle();
+        await settle();
+        const tabsAfter = app.root.querySelectorAll('[data-action="select-tab"]').length;
+        assert.equal(tabsAfter, tabsBefore + 1, "clicking the partner link should open a new workspace tab");
+        assert.ok(
+            app.state.navigations.some((url) => String(url).includes("gpt.crax.lol")),
+            `partner destination should load through the proxy, navigations: ${JSON.stringify(app.state.navigations)}`,
+        );
+        assert.equal(app.window.location.href, "https://nebula.example/en_US/browser/", "the real tab must not navigate away");
+    } finally { app.close(); }
+});
+
+test("embedded-page open-tab messages open a workspace tab", async () => {
+    const app = await fixture();
+    try {
+        await app.go("sf://ai");
+        const tabsBefore = app.root.querySelectorAll('[data-action="select-tab"]').length;
+        app.window.dispatchEvent(new app.window.MessageEvent("message", {
+            data: { type: "superfission-open-tab", url: "https://example.com/bridge" },
+            origin: "https://nebula.example",
+        }));
+        await settle();
+        await settle();
+        const tabsAfter = app.root.querySelectorAll('[data-action="select-tab"]').length;
+        assert.equal(tabsAfter, tabsBefore + 1, "embedded link should open a new workspace tab");
+        assert.ok(
+            app.state.navigations.some((url) => String(url).includes("example.com/bridge")),
+            `bridged destination should load through the proxy, navigations: ${JSON.stringify(app.state.navigations)}`,
+        );
     } finally { app.close(); }
 });

@@ -13,6 +13,29 @@ export function sfDestUrl(lang: string, route: string): string {
 	return `/${locale}/browser/?url=${encodeURIComponent(`sf://${route}`)}`;
 }
 
+// Resolve an anchor's href to the destination Superfission should open in
+// its own browser workspace, or null when the link should behave normally.
+// External HTTP(S) links open through the proxy; same-origin
+// /<locale>/browser/?url=… deep links (partner/Discord CTAs) unwrap to
+// their ?url= destination (https://…, sf://…, or a root-relative path).
+export function browserLinkDestination(href: string, currentOrigin: string): string | null {
+	try {
+		const url = new URL(href, currentOrigin);
+		if (url.protocol === 'sf:') return url.href;
+		if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+		if (url.origin === currentOrigin) {
+			if (/^\/(en_US|jp)\/browser\/?$/.test(url.pathname)) {
+				const dest = url.searchParams.get('url')?.trim();
+				return dest || null;
+			}
+			return null;
+		}
+		return url.href;
+	} catch {
+		return null;
+	}
+}
+
 // First-party app sections also open in the workspace as root-relative
 // destinations resolved against the workspace document — never proxied.
 export function appBrowserUrl(lang: string, path: string): string {

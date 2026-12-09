@@ -115,6 +115,10 @@ const lang = getLangFromUrl(Astro.url);
     <ClientRouter fallback="animate" />
   </head>
   <body class="min-h-full bg-primary font-roboto text-text-color antialiased">
+    <script>
+      import { initSuperfissionBrowserLinks } from "../utils/browserLinks";
+      initSuperfissionBrowserLinks();
+    </script>
     {!noHeader && <Header />}
     <div class="fixed inset-0 z-10 h-full w-full">
       <slot />

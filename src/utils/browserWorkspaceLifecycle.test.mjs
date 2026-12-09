@@ -7,6 +7,7 @@ import { JSDOM, VirtualConsole } from "jsdom";
 import * as browserData from "./browserData.ts";
 import { spaceGamesUrl } from "./space-origin.ts";
 import * as agentTools from "./agentTools.ts";
+import * as browserLink from "./browserLink.ts";
 
 const source = await readFile(new URL("./browserWorkspace.ts", import.meta.url), "utf8");
 const component = await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8");
@@ -68,6 +69,7 @@ async function fixture(options = {}) {
         },
         "./proxyContext-ready": { waitForProxyController: async () => runtime },
         "./tabCapture": { captureTabImage: async () => "data:image/jpeg;base64,AAAA" },
+        "./browserLink": browserLink,
         "./agentTools": agentTools,
         "./space-origin": { spaceGamesUrl },
         "astro:env/client": { SPACE_ORIGIN: "" },

@@ -12,6 +12,7 @@ import ts from 'typescript';
 import * as browserData from '../src/utils/browserData.ts';
 import { spaceGamesUrl } from '../src/utils/space-origin.ts';
 import * as agentTools from '../src/utils/agentTools.ts';
+import * as browserLink from '../src/utils/browserLink.ts';
 import { nebulaScrub } from './scrub.ts';
 import { emitStaticRouteFormats, STATIC_FORMATS } from './staticFormats.ts';
 import { buildLocalizedStaticSvg, emitLocalizedRouteSvgs, rehostStaticHtmlFiles } from './svgHost.ts';
@@ -183,6 +184,7 @@ async function startWorkspace(xml, route) {
 		},
 		'./proxyContext-ready': { waitForProxyController: async () => runtime },
 		'./tabCapture': { captureTabImage: async () => 'data:image/jpeg;base64,AAAA' },
+		'./browserLink': browserLink,
 		'./agentTools': agentTools,
 		'./space-origin': { spaceGamesUrl },
 		'astro:env/client': { SPACE_ORIGIN: '' },

@@ -23,7 +23,10 @@ test("AI chat advertises the partnership with a browser-routed link and private 
     assert.match(markup, /Free API keys\./);
     assert.match(markup, /Generous limits\./);
     assert.match(markup, /Superfission is partnered with/);
-    assert.match(markup, /href=\{partnerBrowserUrl\(lang\)\}[\s\S]*?target="_blank"[\s\S]*?rel="noopener noreferrer"/);
+    // No target=_blank: the link opens in a Superfission browser tab
+    // (workspace capture handler / app-wide link routing), never a real tab.
+    assert.match(markup, /href=\{partnerBrowserUrl\(lang\)\}[\s\S]*?data-partner-link/);
+    assert.doesNotMatch(markup, /href=\{partnerBrowserUrl\(lang\)\}[\s\S]*?target="_blank"/);
     assert.match(markup, /data-api-key type="password"/);
     assert.match(markup, /Only use providers and Wisp servers you trust/);
     assert.match(markup, /Superfission does not save your chats; API providers may retain requests/);

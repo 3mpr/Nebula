@@ -8,6 +8,7 @@ import {
 } from "./browserData";
 import { spaceGamesUrl } from "./space-origin";
 import { captureTabImage } from "./tabCapture";
+import { browserLinkDestination } from "./browserLink";
 import { isDestructiveText, isSensitiveField, registerAgentExecutor } from "./agentTools";
 import { SPACE_ORIGIN } from "astro:env/client";
 
@@ -255,6 +256,22 @@ export function defineBrowserWorkspace(): void {
             this.newTab();
             this.renderSavedPages();
             this.addEventListener("click", (event) => this.handleClick(event), { signal });
+            // Superfission is the browser: links anywhere inside the
+            // workspace (AI panel partner CTA, extension popups, …) open a
+            // new workspace tab instead of escaping to a real browser tab.
+            // Capture phase + stopPropagation keep Astro's router and the
+            // anchor's own target=_blank from firing.
+            this.addEventListener("click", (event) => this.handleLinkClick(event), { signal, capture: true });
+            // Embedded first-party pages post external-link clicks here
+            // (see browserLinks.ts); open them as workspace tabs.
+            window.addEventListener("message", (event) => {
+                const data = event.data as { type?: unknown; url?: unknown } | null;
+                if (event.origin !== window.location.origin) return;
+                if (!data || data.type !== "superfission-open-tab" || typeof data.url !== "string") return;
+                const dest = data.url.trim();
+                if (!dest || dest.length > 8192) return;
+                this.openWorkspaceTab(dest.startsWith("/") ? new URL(dest, window.location.href).href : dest);
+            }, { signal });
             this.element("[data-address-form]").addEventListener("submit", (event) => {
                 event.preventDefault();
                 void this.navigate(this.element<HTMLInputElement>("[data-address]").value);
@@ -1701,6 +1718,22 @@ export function defineBrowserWorkspace(): void {
             link.click();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
             this.status("Bookmark export prepared. It includes saved page addresses; share it carefully.");
+        }
+
+        private openWorkspaceTab(destination: string): void {
+            const tab = this.newTab() ?? this.active();
+            if (tab) void this.navigate(destination, tab);
+        }
+
+        private handleLinkClick(event: MouseEvent): void {
+            const target = event.target as Element | null;
+            const anchor = target?.closest?.<HTMLAnchorElement>("a[href]");
+            if (!anchor || !this.contains(anchor) || anchor.hasAttribute("download")) return;
+            const dest = browserLinkDestination(anchor.href, window.location.origin);
+            if (!dest) return;
+            event.preventDefault();
+            event.stopPropagation();
+            this.openWorkspaceTab(dest);
         }
 
         private handleClick(event: MouseEvent): void {
