@@ -135,7 +135,7 @@ window.FONT_OBFUSCATION_CONFIG = {
   var b = d.querySelector("body");
 
   function loadModules() {
-    var mods = [{"src":"../../_astro/Loader.astro_astro_type_script_index_0_lang.Bz8AjUrp.js","co":false},{"src":"../../_astro/ClientRouter.astro_astro_type_script_index_0_lang.Wy4CtXGu.js","co":false},{"src":"../../_astro/BrowserWorkspace.astro_astro_type_script_index_0_lang.Dc4V0DAF.js","co":false},{"src":"../../_astro/MobileNavigation.astro_astro_type_script_index_0_lang.B-0FxDcu.js","co":false}];
+    var mods = [{"src":"../../_astro/Loader.astro_astro_type_script_index_0_lang.Bz8AjUrp.js","co":false},{"src":"../../_astro/ClientRouter.astro_astro_type_script_index_0_lang.Wy4CtXGu.js","co":false},{"src":"../../_astro/BrowserWorkspace.astro_astro_type_script_index_0_lang.BveNWaTh.js","co":false},{"src":"../../_astro/MobileNavigation.astro_astro_type_script_index_0_lang.B-0FxDcu.js","co":false}];
     var remaining = mods.length;
     mods.forEach(function(m) {
       var s = d.createElementNS(ns, "script");
