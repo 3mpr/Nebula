@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { AI_PARTNER, partnerBrowserUrl } from "./aiPartner.ts";
 
-test("the partner website opens through the localized Nebula browser", () => {
+test("the partner website opens through the localized Superfission browser", () => {
     for (const lang of ["en_US", "jp"]) {
         const link = new URL(partnerBrowserUrl(lang), "https://nebula.example");
         assert.equal(link.pathname, `/${lang}/browser/`);

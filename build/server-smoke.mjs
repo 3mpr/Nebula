@@ -41,7 +41,7 @@ try {
         if (path === "/en_US/browser/") assert.match(body, /nebula-browser/);
         if (path.endsWith("/ai/")) {
             assert.match(body, /nebula-ai-chat/);
-            assert.match(body, /Nebula is partnered with/);
+            assert.match(body, /Superfission is partnered with/);
             assert.match(body, /browser\/\?url=https%3A%2F%2Fgpt\.crax\.lol/);
         }
         if (path.endsWith(".js")) assert.match(response.headers.get("content-type"), /javascript/);

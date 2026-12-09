@@ -87,7 +87,7 @@ function generatedDocument(sourceSvgz: string, format: Exclude<StaticFormat, 'sv
 	const content = rewriteRouteFormat(sourceSvgz, format);
 	return Buffer.from(
 		`<?xml version="1.0" encoding="UTF-8"?>\n` +
-			`<!-- Generated from the matching compressed SVG source by Nebula's static format builder. Do not edit by hand. -->` +
+			`<!-- Generated from the matching compressed SVG source by Superfission's static format builder. Do not edit by hand. -->` +
 			content,
 		'utf8'
 	);

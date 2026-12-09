@@ -114,11 +114,11 @@ test('emits XML-well-formed SVG containing an XHTML iframe covering the viewport
 
 test('converts built app HTML into the SVG foreignObject instead of an iframe host', () => {
 	const svg = buildStaticSvg(
-		'<html><head><title>Nebula app</title></head><body><main>Nebula app content</main></body></html>'
+		'<html><head><title>Superfission app</title></head><body><main>Superfission app content</main></body></html>'
 	);
 	assert.match(
 		svg,
-		/<foreignObject[\s\S]*<body[^>]*>[\s\S]*Nebula app content[\s\S]*<\/foreignObject>/
+		/<foreignObject[\s\S]*<body[^>]*>[\s\S]*Superfission app content[\s\S]*<\/foreignObject>/
 	);
 	assert.doesNotMatch(svg, /id="app-frame"/);
 });
@@ -145,7 +145,7 @@ test('selects the localized app entry instead of the root language redirect for 
 		);
 		writeFileSync(
 			join(dir, 'en_US', 'index.html'),
-			'<html><body>Nebula home application</body></html>'
+			'<html><body>Superfission home application</body></html>'
 		);
 		assert.equal(
 			staticSvgSourcePath(dir),
@@ -153,7 +153,7 @@ test('selects the localized app entry instead of the root language redirect for 
 		);
 		assert.match(
 			buildStaticSvg(readFileSync(staticSvgSourcePath(dir), 'utf8')),
-			/Nebula home application/
+			/Superfission home application/
 		);
 		assert.doesNotMatch(
 			buildStaticSvg(readFileSync(staticSvgSourcePath(dir), 'utf8')),
@@ -601,7 +601,7 @@ test(
 		assert.match(svg, /id="nebula-input"/);
 		assert.match(svg, /src="\.\/loading\/(?:index\.html)?"/);
 		assert.match(svg, /href="\.\/en_US\/settings\/appearance\/index\.svg"/);
-		assert.doesNotMatch(svg, /Loading	s*Nebula/);
+		assert.doesNotMatch(svg, /Loading\s*Superfission/);
 		assert.doesNotMatch(svg, /(?:location\.replace|navigate\()/);
 		assert.doesNotMatch(svg, /id="app-frame"/);
 	}

@@ -104,7 +104,7 @@ function loadMedia(source: CatalogMedia): Promise<void> {
 
 // Marketplace fetching that works in BOTH deploy modes:
 //   - Server/SSR deploy: CATALOG_ORIGIN is empty → fetch same-origin `/api/*`.
-//   - Static deploy: CATALOG_ORIGIN points at a live Nebula origin → route the
+//   - Static deploy: CATALOG_ORIGIN points at a live Superfission origin → route the
 //     request through the libcurl proxy (`window.client`) so it isn't blocked
 //     by CORS.
 //

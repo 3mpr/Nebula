@@ -12,11 +12,11 @@
     import { CATALOG_ORIGIN, STATIC_MARKETPLACE } from "astro:env/client";
     import { BareCompatibleClient, type ProxyTransport } from "@mercuryworkshop/proxy-transports";
     const titleText = ` 
-     _   _      _           _         ____                  _               
-    | \\ | | ___| |__  _   _| | __ _  / ___|  ___ _ ____   _(_) ___ ___  ___ 
-    |  \\| |/ _ \\ '_ \\| | | | |/ _' | \\___ \\ / _ \\ '__\\ \\ / / |/ __/ _ \\/ __|
-    | |\\  |  __/ |_) | |_| | | (_| |  ___) |  __/ |   \\ V /| | (_|  __/\\__ \\
-    |_| \\_|\\___|_.__/ \\__,_|_|\\__,_| |____/ \\___|_|    \\_/ |_|\\___\\___||___/
+     ____     _   _    ____     _____    ____     _____    _____    ____     ____     _____     ___     _   _
+    / ___|   | | | |  | __ \\   | ____|  | __ \\   |  ____| |_  _|   / ___|   / ___|   |_  _|    / _ \\   | \\ | |
+    \\___ \\   | | | |  | |__) | |  _|    | |__) | | |__      | |    \\___ \\   \\___ \\     | |    | | | |  |  \\| |
+     ___) |  | |_| |  |  ___/  | |___   |  \\/|_  |  __|     | |     ___) |   ___) |    | |    | |_| |  | |\\  |
+    |____/    \\___/   |_|      |_____|  |_| \\_\\  |_|        |_|    |____/   |____/     |_|     \\___/   |_| \\_|
     `;
     const info = "Hello developer or curious individual & welcome to the console! \nThere isn't a whole lot here for you unless you have run into an error.";
     const sysInfo = `In which case please include the info below when opening the issue: \n\nOS: ${navigator.platform} \nBrowser: ${navigator.userAgent} \nService workers: ${"serviceWorker" in navigator ? "Yes" : "No"}`

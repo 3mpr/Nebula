@@ -198,7 +198,7 @@ test("side panels and the browser menu are keyboard dismissible without navigati
     } finally { app.close(); }
 });
 
-test("the AI partner link opens its destination in a proxied Nebula browser frame", async () => {
+test("the AI partner link opens its destination in a proxied Superfission browser frame", async () => {
     for (const lang of ["en_US", "jp"]) {
         const app = await fixture(null, { url: new URL(partnerBrowserUrl(lang), "https://nebula.example").href });
         try {
@@ -285,7 +285,7 @@ test("sf:// addresses open internal pages in plain tabs and games proxied", asyn
     } finally { app.close(); }
 });
 
-test("own Nebula sections are never proxied into a frame", async () => {
+test("own Superfission sections are never proxied into a frame", async () => {
     for (const path of ["/en_US/games/", "/en_US/browser/"]) {
         const app = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent(`https://nebula.example${path}`)}` });
         try {

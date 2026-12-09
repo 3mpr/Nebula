@@ -10,7 +10,7 @@
 
 <div align="center">
     <h2>Get Started</h2>
-    <a>To get started, press one of the buttons below to deploy Nebula</a>
+    <a>To get started, press one of the buttons below to deploy Superfission</a>
     <br />
     <br />
     <a href="#terminal">
@@ -31,7 +31,7 @@
 
 ## How to get links
 
-[![Nebula Services Discord](https://invidget.switchblade.xyz/webproxy?theme=darl)](https://discord.gg/webproxy)
+[![Superfission Discord](https://invidget.switchblade.xyz/webproxy?theme=darl)](https://discord.gg/webproxy)
 [![Titanium Network Discord](https://invidget.switchblade.xyz/unblock?theme=dark)](https://discord.gg/unblock)
 
 ---
@@ -46,7 +46,7 @@
 ## Features
 
 - **Tabbed browser workspace** at `/en_US/browser/` or `/jp/browser/`: up to 12 tabs with back, forward, reload, and a persistent address bar. Closed tabs release their controller frames.
-- **Bring-your-own-key AI chat** at `/en_US/ai/` or `/jp/ai/`: OpenAI-compatible model discovery and conversations over your selected Wisp connection. Nebula partner [crax-gpt](https://gpt.crax.lol) offers free API keys with generous limits; the chat's partner link opens the site through Nebula's browser. The provider controls availability, limits, and account requirements.
+- **Bring-your-own-key AI chat** at `/en_US/ai/` or `/jp/ai/`: OpenAI-compatible model discovery and conversations over your selected Wisp connection. Superfission partner [crax-gpt](https://gpt.crax.lol) offers free API keys with generous limits; the chat's partner link opens the site through Superfission's browser. The provider controls availability, limits, and account requirements.
 - **Local bookmarks** with filtering and validated JSON import/export (up to 200 bookmarks).
 - **Opt-in history and session saving**: history is limited to 500 entries; previous sessions are restored only after you choose to connect. Turning saving off removes stored history and session data, not bookmarks.
 - **Accessible omnibox** with debounced suggestions, keyboard selection, IME support, stale-response protection, and useful failure states.
@@ -61,17 +61,17 @@
 
 ### Privacy and trust boundaries
 
-History and session saving are off by default. Bookmarks and enabled history are stored on the current device using Nebula's settings storage; they are not synced to an account. Bookmark exports contain page addresses and should be shared carefully. These controls do **not** provide an isolated private-browsing profile, clear proxied website cookies, hide traffic from the relay operator, or guarantee anonymity.
+History and session saving are off by default. Bookmarks and enabled history are stored on the current device using Superfission's settings storage; they are not synced to an account. Bookmark exports contain page addresses and should be shared carefully. These controls do **not** provide an isolated private-browsing profile, clear proxied website cookies, hide traffic from the relay operator, or guarantee anonymity.
 
 AI chat keeps API keys and conversations in memory for the current page only, not in browser storage or navigation URLs. Model discovery and chat requests use the selected Wisp-backed transport with HTTPS to the configured API provider; there is no direct-fetch CORS fallback. Use only trusted providers and relay endpoints. Leaving or reloading the chat page clears its key and conversation. Stop ends local waiting and ignores late replies, but the current transport may still finish processing a request at the provider.
 
-To use the chat, open **AI Chat**, get a key from crax-gpt (an account with linked Discord is required for API keys), paste it into the password field, and choose **Load models** or enter a model ID manually. The default API base is `https://gpt.crax.lol/v1`; other OpenAI-compatible HTTPS bases are supported. Nebula's in-memory handling does not control the API provider's own logging or retention policies.
+To use the chat, open **AI Chat**, get a key from crax-gpt (an account with linked Discord is required for API keys), paste it into the password field, and choose **Load models** or enter a model ID manually. The default API base is `https://gpt.crax.lol/v1`; other OpenAI-compatible HTTPS bases are supported. Superfission's in-memory handling does not control the API provider's own logging or retention policies.
 
 Google Analytics is disabled by default. A deployment can explicitly enable it with `ANALYTICS_ENABLED=true` at build time; the loader still honors Do Not Track and Global Privacy Control. Application fonts are served locally rather than preloaded from Google.
 
 Marketplace writes require a configured PSK that is neither blank nor `CHANGEME`. Plugins execute code and must be trusted; package validation is not a plugin sandbox or security review. The proxy's existing same-origin rewriting and plugin execution architecture still needs a dedicated production security audit.
 
-The Scramjet engine/controller pair remains pinned to the existing compatible versions. The engine currently emits an upstream deprecation warning; migrating that pair to the latest stable release needs separate real-site/browser compatibility testing. These changes do not claim that every website works or that Nebula has been benchmarked ahead of other proxies.
+The Scramjet engine/controller pair remains pinned to the existing compatible versions. The engine currently emits an upstream deprecation warning; migrating that pair to the latest stable release needs separate real-site/browser compatibility testing. These changes do not claim that every website works or that Superfission has been benchmarked ahead of other proxies.
 
 ### Development checks
 
@@ -123,7 +123,7 @@ To set it up, push this workflow to GitHub and ensure **Actions** are enabled fo
 
 ### How to make a theme
 
-- Themes allow you to customize Nebula's *look*.
+- Themes allow you to customize Superfission's *look*.
 
 #### Prerequisites:
   - Make sure you have our [Discord server](https://discord.gg/webproxy) so you can submit your theme
@@ -166,7 +166,7 @@ To set it up, push this workflow to GitHub and ensure **Actions** are enabled fo
 >
 > A good example of using a custom font is the built-in `retro` theme [here](./database_assets/com.nebula.retro)
 
-2. Add your colors and test! (Either with a self-hosted version of Nebula OR via a live preview (no clue when this will happen)
+2. Add your colors and test! (Either with a self-hosted version of Superfission OR via a live preview (no clue when this will happen)
 
 3. Once you're satisfied with the colors, submit your theme to the [Discord Server](https://discord.gg/webproxy)!
 
@@ -405,7 +405,7 @@ docker compose -f ./docker-compose.build.yml build
 
 ## Config
 
-There are a couple of configuration options for Nebula. The defaults are fine most of the time, but there are instances where you may not want certain options enabled or certain things running.
+There are a couple of configuration options for Superfission. The defaults are fine most of the time, but there are instances where you may not want certain options enabled or certain things running.
 - An example config file is located [here](./config.example.toml). 
 - Config format is in TOML
 

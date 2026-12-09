@@ -13,7 +13,7 @@ import { scrubBuffer, scrubJavaScript, protectLiterals } from "./scrub-pure";
 //
 // Deliberately EXCLUDES `wisp` (the generatable transport uses the literal
 // external endpoint nightwisp.me/.../wisp/, which a byte-scrub would break) and
-// `nebula` (brand kept for now; handled by font obfuscation).
+// `nebula` (legacy brand string kept intact for now; handled by font obfuscation).
 export const NEBULA_SCRUB_WORDS = [
   "ultraviolet",
   "scramjet",
@@ -117,7 +117,7 @@ async function renameEntries(
   }
 }
 
-export interface NebulaScrubResult {
+export interface SuperfissionScrubResult {
   vocabulary: Record<string, string>;
   replacements: number;
   files: number;
@@ -127,7 +127,7 @@ export interface NebulaScrubResult {
 export async function nebulaScrub(
   distDir: string,
   seed = process.env.NEBULA_SCRUB_SEED || "nebula-static-v1",
-): Promise<NebulaScrubResult> {
+): Promise<SuperfissionScrubResult> {
   let files = await walk(distDir);
   if (files.length === 0) return { vocabulary: {}, replacements: 0, files: 0 };
 

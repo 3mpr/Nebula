@@ -22,7 +22,7 @@ async function sourceFiles(dir) {
 	return files;
 }
 
-test('no source import escapes the Nebula package root', async () => {
+test('no source import escapes the Superfission package root', async () => {
 	const offenders = [];
 	for (const dir of ['src', 'build', 'server']) {
 		for (const file of await sourceFiles(join(ROOT, dir))) {

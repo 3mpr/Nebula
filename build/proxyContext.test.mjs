@@ -5,7 +5,7 @@ import { engineFixture, svg } from '../../Space-v2/tests/fixtures/scramjet.mjs';
 import ts from 'typescript';
 import { runInNewContext } from 'node:vm';
 
-test('Nebula adapter uses explicitly copied real bundle and actual response pipeline', async () => {
+test('Superfission adapter uses explicitly copied real bundle and actual response pipeline', async () => {
   assert.ok(existsSync('src/utils/proxyContext-generated/proxy-context-host.js'), 'host build copies missing');
   const { installScramjetProxyContext, spaceGamesUrl } = await import('../src/utils/proxyContext-generated/proxy-context-host.js');
   assert.equal(spaceGamesUrl('https://space.example/'), 'https://space.example/?view=games');

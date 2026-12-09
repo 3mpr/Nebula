@@ -62,7 +62,7 @@ function marketplaceAPI(app: FastifyInstance) {
     app.get("/api/catalog-stats/", (request, reply) => {
         reply.send({
             version: "1.0.0",
-            spec: "Nebula Services",
+            spec: "Superfission",
             enabled: true
         });
     });

@@ -21,7 +21,7 @@ import {
 	rehostStaticHtmlFiles,
 	staticSvgSourcePath
 } from './build/svgHost';
-// Build-time artifact copy only. Client imports resolve solely inside Nebula.
+// Build-time artifact copy only. Client imports resolve solely inside Superfission.
 import { runCopyProxyContext } from './build/copyProxyContext.mjs';
 await runCopyProxyContext(fileURLToPath(new URL('./', import.meta.url)));
 const STATIC_BUILD = process.env.STATIC_BUILD === '1';
@@ -73,7 +73,7 @@ export default defineConfig({
 			}),
 			// Origin that serves the marketplace API (/api/*) and /packages/.
 			// Empty = same-origin (SSR/server deploy). On a static host set
-			// this to a live Nebula origin; the client then fetches the
+			// this to a live Superfission origin; the client then fetches the
 			// catalog through the libcurl proxy (window.client) to dodge CORS.
 			CATALOG_ORIGIN: envField.string({
 				context: 'client',

@@ -28,7 +28,7 @@ test("marketplace keys require explicit non-default credentials", () => {
 
 test("package metadata validates types, resource bounds, and asset references", () => {
     const valid = {
-        uuid: "com.nebula.test", title: "Test", image: "preview.png", author: "Nebula",
+        uuid: "com.nebula.test", title: "Test", image: "preview.png", author: "Superfission",
         version: "1.0.0", description: "Example theme", tags: ["Theme"], payload: "theme.css", type: "theme",
     };
     assert.equal(isValidPackageBody(valid), true);

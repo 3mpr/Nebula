@@ -229,8 +229,8 @@ export function createSvgHost(): string {
 <svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%">
   <foreignObject x="0" y="0" width="100%" height="100%">
     <div xmlns="http://www.w3.org/1999/xhtml" style="position:relative;width:100%;height:100%;margin:0;overflow:hidden;background:#101018;color:white;font:16px sans-serif;">
-      <iframe id="app-frame" xmlns="http://www.w3.org/1999/xhtml" title="Nebula" style="display:block;border:0;width:100%;height:100%;" />
-      <div id="status" xmlns="http://www.w3.org/1999/xhtml" role="status" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;">Loading Nebula…</div>
+      <iframe id="app-frame" xmlns="http://www.w3.org/1999/xhtml" title="Superfission" style="display:block;border:0;width:100%;height:100%;" />
+      <div id="status" xmlns="http://www.w3.org/1999/xhtml" role="status" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;">Loading Superfission…</div>
     </div>
   </foreignObject>
   <script><![CDATA[
@@ -242,9 +242,9 @@ export function createSvgHost(): string {
       var locale = saved === 'jp' || saved === 'en_US'
         ? saved
         : /^ja/i.test(navigator.language || '') ? 'jp' : 'en_US';
-      status.textContent = 'Loading Nebula…';
+      status.textContent = 'Loading Superfission…';
       function showError() {
-        status.textContent = 'Unable to load Nebula. Please reload this page.';
+        status.textContent = 'Unable to load Superfission. Please reload this page.';
         status.style.display = 'flex';
       }
       var loadingTimeout = setTimeout(showError, 15000);

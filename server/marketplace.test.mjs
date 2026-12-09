@@ -14,7 +14,7 @@ import * as validation from "./marketplaceValidation.ts";
 const require = createRequire(import.meta.url);
 const source = await readFile(new URL("./marketplace.ts", import.meta.url), "utf8");
 const metadata = {
-    uuid: "com.nebula.test", title: "Test theme", image: "preview.png", author: "Nebula",
+    uuid: "com.nebula.test", title: "Test theme", image: "preview.png", author: "Superfission",
     version: "1.0.0", description: "Test package", tags: ["Theme"], payload: "theme.css", type: "theme",
     background_image: "", background_video: "",
 };
