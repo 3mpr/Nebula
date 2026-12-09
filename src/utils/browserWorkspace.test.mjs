@@ -235,6 +235,19 @@ test("the AI chat destination opens in a plain first-party tab without proxying 
     } finally { app.close(); }
 });
 
+test("AI destinations keep the package prefix on CDN-hosted builds", async () => {
+    const app = await fixture(null, { url: "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/en_US/browser/index.xml?url=%2Fen_US%2Fai%2F" });
+    try {
+        assert.deepEqual(app.state.navigations, []);
+        assert.equal(app.state.frames.length, 0);
+        assert.equal(app.query("iframe").getAttribute("src"), "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/en_US/ai/");
+    } finally { app.close(); }
+    const crossLocale = await fixture(null, { url: "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/en_US/browser/index.xml?url=%2Fjp%2Fai%2F" });
+    try {
+        assert.equal(crossLocale.query("iframe").getAttribute("src"), "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/jp/ai/");
+    } finally { crossLocale.close(); }
+});
+
 test("own Nebula sections are never proxied into a frame", async () => {
     for (const path of ["/en_US/games/", "/en_US/catalog/?page=1", "/en_US/browser/", "/jp/settings/pr/"]) {
         const app = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent(`https://nebula.example${path}`)}` });

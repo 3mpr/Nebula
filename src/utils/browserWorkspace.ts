@@ -180,8 +180,10 @@ export function defineBrowserWorkspace(): void {
             const destination = new URLSearchParams(window.location.search).get("url");
             if (destination !== null) {
                 const relativeAi = /^\/(?:en_US|jp)\/ai\/?$/.test(destination);
+                // Resolve against this document (not the origin root) so
+                // package prefixes such as a jsDelivr /gh/…/dist/ base survive.
                 const url = webUrl(destination)
-                    ?? (relativeAi ? new URL(destination, window.location.href).href : null);
+                    ?? (relativeAi ? new URL(`../../${destination.replace(/^\//, "")}`, window.location.href).href : null);
                 if (url) void this.navigate(url);
                 else this.status("This browser link is invalid. Use an HTTP or HTTPS address without embedded credentials.");
             }
@@ -447,7 +449,7 @@ export function defineBrowserWorkspace(): void {
             try {
                 const parsed = new URL(url);
                 return parsed.origin === window.location.origin
-                    && /^\/(?:en_US|jp)\/ai\/?$/.test(parsed.pathname);
+                    && /(?:^|\/)(?:en_US|jp)\/ai\/?$/.test(parsed.pathname);
             } catch {
                 return false;
             }
