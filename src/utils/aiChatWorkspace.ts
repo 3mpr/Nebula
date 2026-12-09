@@ -1,9 +1,23 @@
-import { AIChatError, fetchAIModels, requestAIChat, type AIConnection, type AIMessage } from "./aiChat";
+import { AIChatError, fetchAIModels, requestAIChat, requestAIChatTurn, type AIConnection, type AIMessage } from "./aiChat";
+import { AGENT_SYSTEM_PROMPT, AGENT_TOOLS, getAgentExecutor, isDestructiveText, summarizeToolCall, truncateToolOutput } from "./agentTools";
 
 interface PendingOperation {
     controller: AbortController;
     connection: AIConnection;
     kind: "models" | "chat";
+}
+
+type AgentApprovalDecision = "once" | "tab" | "deny";
+
+interface AgentExecutorResult {
+    tabId?: string | number;
+    url?: string;
+    title?: string;
+    host?: string;
+    target?: string;
+    requiresApproval?: boolean;
+    output?: unknown;
+    error?: string;
 }
 
 const READY_MESSAGE = "Ready when you are. Add an API key and choose a model.";
@@ -17,6 +31,11 @@ export function defineAIChat(): void {
         private connection?: AIConnection;
         private messages: AIMessage[] = [];
         private pendingImages: string[] = [];
+        private approvedTabs = new Set<string>();
+        private pendingApproval?: (decision: AgentApprovalDecision) => void;
+        // The agent executor is looked up through the agentTools WeakMap
+        // registry (never a DOM property) so same-origin proxied page
+        // scripts cannot reach it.
 
         private element<T extends HTMLElement>(selector: string): T {
             return this.querySelector<T>(selector)!;
@@ -34,9 +53,16 @@ export function defineAIChat(): void {
             this.addEventListener("click", (event) => {
                 const target = (event.target as Element | null)?.closest<HTMLButtonElement>("button[data-action]");
                 if (!target || !this.contains(target) || target.disabled) return;
+                // Approval buttons require a genuine user gesture: a
+                // same-origin proxied page script calling .click() on the
+                // real buttons produces an untrusted event and is ignored.
+                if ((target.dataset.action === "agent-allow-once" || target.dataset.action === "agent-allow-tab" || target.dataset.action === "agent-deny") && event.isTrusted !== true) return;
                 if (target.dataset.action === "load-models") void this.loadModels();
                 else if (target.dataset.action === "new-chat") this.newChat();
                 else if (target.dataset.action === "stop") this.stop();
+                else if (target.dataset.action === "agent-allow-once") this.settleApproval("once");
+                else if (target.dataset.action === "agent-allow-tab") this.settleApproval("tab");
+                else if (target.dataset.action === "agent-deny") this.settleApproval("deny");
                 else if (target.dataset.action === "remove-image") {
                     const index = Number(target.dataset.index);
                     if (Number.isFinite(index)) {
@@ -96,6 +122,8 @@ export function defineAIChat(): void {
             this.connection = undefined;
             this.messages = [];
             this.pendingImages = [];
+            this.approvedTabs.clear();
+            this.hideApproval();
             const key = this.element<HTMLInputElement>("[data-api-key]");
             key.value = "";
             key.defaultValue = "";
@@ -126,6 +154,7 @@ export function defineAIChat(): void {
             if (!previous || next.baseUrl !== previous.baseUrl || next.apiKey !== previous.apiKey) {
                 // Never carry a conversation or another provider's model list to new credentials.
                 this.messages = [];
+                this.approvedTabs.clear();
                 this.element("[data-models]").replaceChildren();
                 this.renderMessages();
                 this.status("Connection changed. Conversation cleared. Load models or enter a model ID.");
@@ -186,6 +215,8 @@ export function defineAIChat(): void {
             // Invalidate before aborting: even transports that settle late cannot update this chat.
             this.operation = undefined;
             operation?.controller.abort();
+            // Unblock any agent loop waiting on an approval decision.
+            this.settleApproval("deny");
             this.busy(false);
             return operation;
         }
@@ -239,6 +270,7 @@ export function defineAIChat(): void {
                 return;
             }
 
+            const agentMode = this.querySelector<HTMLInputElement>("[data-agent-mode]")?.checked ?? false;
             const operation = this.begin("chat", connection);
             this.status("Waiting for a response through Wisp…");
             try {
@@ -249,15 +281,36 @@ export function defineAIChat(): void {
                     ]
                     : content;
                 const history: AIMessage[] = [...this.messages.map((message) => ({ ...message })), { role: "user", content: userContent }];
-                const response = await requestAIChat(connection, history, operation.controller.signal);
-                if (!this.current(operation)) return;
-                // Only commit complete pairs. Failed or stopped drafts stay retryable, without duplicate turns.
-                const firstNewMessage = this.messages.length;
-                this.messages.push({ role: "user", content: userContent }, { role: "assistant", content: response });
+                // Index into this.messages (which never contains the
+                // request-scoped system message) for rendering; firstNewMessage
+                // is the matching index into the history array.
+                const messageStart = this.messages.length;
+                let firstNewMessage = this.messages.length;
+                if (agentMode) {
+                    // Frame page/tool content as untrusted data for the model.
+                    // The system message is request-scoped: it is prepended
+                    // here and excluded from the committed transcript.
+                    history.unshift({ role: "system", content: AGENT_SYSTEM_PROMPT });
+                    firstNewMessage += 1;
+                }
+                if (!agentMode) {
+                    const response = await requestAIChat(connection, history, operation.controller.signal);
+                    if (!this.current(operation)) return;
+                    // Only commit complete pairs. Failed or stopped drafts stay retryable, without duplicate turns.
+                    this.messages.push({ role: "user", content: userContent }, { role: "assistant", content: response });
+                } else {
+                    // Agent mode commits only when a round finishes without tool
+                    // calls. The local history (user, tool calls, tool results,
+                    // final assistant) is committed all at once below; a failed
+                    // or stopped loop keeps the draft and pending images.
+                    const completed = await this.runAgentLoop(operation, connection, history);
+                    if (!completed || !this.current(operation)) return;
+                    this.messages.push(...history.slice(firstNewMessage));
+                }
                 this.pendingImages = [];
                 this.renderAttachments();
                 if (input.value === draft) input.value = "";
-                this.renderMessages(firstNewMessage);
+                this.renderMessages(messageStart);
                 this.status("Response received. Ready for your next message.");
             } catch (error) {
                 if (this.current(operation)) {
@@ -266,6 +319,137 @@ export function defineAIChat(): void {
             } finally {
                 this.finish(operation);
             }
+        }
+
+        private agentEnabled(): boolean {
+            return this.querySelector<HTMLInputElement>("[data-agent-mode]")?.checked ?? false;
+        }
+
+        private async runAgentLoop(operation: PendingOperation, connection: AIConnection, history: AIMessage[]): Promise<boolean> {
+            for (let round = 0; round < 10; round++) {
+                if (!this.current(operation)) return false;
+                if (!this.agentEnabled()) {
+                    // Toggling agent mode off mid-loop stops the loop and
+                    // forgets any "allow this tab" grants.
+                    this.approvedTabs.clear();
+                    this.hideApproval();
+                    return false;
+                }
+                this.status(round === 0 ? "Waiting for a response through Wisp…" : `Working… (round ${round + 1})`);
+                const turn = await requestAIChatTurn(connection, history, AGENT_TOOLS, operation.controller.signal);
+                if (!this.current(operation)) return false;
+                const toolCalls = turn.toolCalls ?? [];
+                const assistant: AIMessage = {
+                    role: "assistant",
+                    content: turn.content ?? "",
+                    ...(toolCalls.length > 0
+                        ? {
+                            tool_calls: toolCalls.map((call) => ({
+                                id: call.id,
+                                type: "function" as const,
+                                function: {
+                                    name: call.name,
+                                    arguments: typeof call.args === "string" ? call.args : JSON.stringify(call.args ?? {}),
+                                },
+                            })),
+                        }
+                        : {}),
+                };
+                history.push(assistant);
+                if (toolCalls.length === 0) return true;
+
+                for (const call of toolCalls) {
+                    if (!this.current(operation)) return false;
+                    if (!this.agentEnabled()) {
+                        this.approvedTabs.clear();
+                        this.hideApproval();
+                        return false;
+                    }
+                    this.status(`Running ${call.name}…`);
+                    const executor = getAgentExecutor(this);
+                    if (!executor) {
+                        history.push({
+                            role: "tool",
+                            tool_call_id: call.id,
+                            content: JSON.stringify({ error: "Agent execution unavailable: open AI chat inside the Superfission browser and open a web page tab." }),
+                        });
+                        continue;
+                    }
+                    let described: AgentExecutorResult;
+                    try {
+                        described = (await executor(call, "describe")) ?? {};
+                    } catch {
+                        // Do not reflect arbitrary executor exceptions.
+                        described = { error: "Could not describe this action." };
+                    }
+                    if (!this.current(operation)) return false;
+                    if (described.error) {
+                        history.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify({ error: described.error }) });
+                        continue;
+                    }
+                    let origin = "";
+                    try { origin = described.url ? new URL(described.url).origin : ""; } catch { origin = ""; }
+                    const key = `${described.tabId}|${origin || described.url || ""}`;
+                    // Destructive clicks, sensitive targets, and navigations
+                    // always need a fresh approval; "allow this tab" never
+                    // covers them.
+                    const forced = described.requiresApproval === true
+                        || call.name === "navigate"
+                        || isDestructiveText(described.target ?? "");
+                    if (forced || !this.approvedTabs.has(key)) {
+                        const host = described.host || origin || described.url || described.title || "this tab";
+                        const where = described.target ? `${host} — ${described.target}` : host;
+                        const decision = await this.requestApproval(`${summarizeToolCall(call)} on ${where}`);
+                        if (!this.current(operation)) return false;
+                        if (decision === "deny") {
+                            history.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify({ error: "User denied this action" }) });
+                            continue;
+                        }
+                        if (decision === "tab" && !forced) this.approvedTabs.add(key);
+                    }
+                    let result: AgentExecutorResult;
+                    try {
+                        result = (await executor(call, "execute")) ?? {};
+                    } catch {
+                        result = { error: "Agent tool failed." };
+                    }
+                    if (!this.current(operation)) return false;
+                    history.push({
+                        role: "tool",
+                        tool_call_id: call.id,
+                        content: truncateToolOutput(result.error ? { error: result.error } : result.output),
+                    });
+                }
+            }
+            if (!this.current(operation)) return false;
+            throw new AIChatError("The agent reached the maximum of 10 rounds without a final response.");
+        }
+
+        private requestApproval(text: string): Promise<AgentApprovalDecision> {
+            return new Promise((resolve) => {
+                const banner = this.querySelector<HTMLElement>("[data-agent-approval]");
+                if (!banner) {
+                    // Without an approval UI there is no safe way to proceed.
+                    resolve("deny");
+                    return;
+                }
+                this.pendingApproval = resolve;
+                const textElement = this.querySelector<HTMLElement>("[data-agent-approval-text]");
+                if (textElement) textElement.textContent = text;
+                banner.hidden = false;
+            });
+        }
+
+        private settleApproval(decision: AgentApprovalDecision): void {
+            const resolve = this.pendingApproval;
+            this.pendingApproval = undefined;
+            this.hideApproval();
+            resolve?.(decision);
+        }
+
+        private hideApproval(): void {
+            const banner = this.querySelector<HTMLElement>("[data-agent-approval]");
+            if (banner) banner.hidden = true;
         }
 
         private stop(): void {
@@ -279,6 +463,8 @@ export function defineAIChat(): void {
             this.cancelOperation();
             this.messages = [];
             this.pendingImages = [];
+            this.approvedTabs.clear();
+            this.hideApproval();
             const input = this.element<HTMLTextAreaElement>("[data-message]");
             input.value = "";
             input.setCustomValidity("");
@@ -305,7 +491,7 @@ export function defineAIChat(): void {
         }
 
         private renderAttachments(): void {
-            const box = this.querySelector("[data-attachments]");
+            const box = this.querySelector<HTMLElement>("[data-attachments]");
             const thumbs = this.querySelector("[data-attachment-thumbs]");
             if (!box || !thumbs) return;
             box.hidden = this.pendingImages.length === 0;
@@ -340,12 +526,23 @@ export function defineAIChat(): void {
                 item.dataset.role = message.role;
                 const label = document.createElement("span");
                 label.className = "ai-message-label";
-                label.textContent = message.role === "user" ? "You" : "Assistant";
+                label.textContent = message.role === "user" ? "You" : message.role === "tool" ? "Tool result" : message.role === "system" ? "System" : "Assistant";
                 const content = document.createElement("p");
                 content.className = "ai-message-content";
-                content.textContent = typeof message.content === "string"
-                    ? message.content
-                    : message.content.filter((part) => part.type === "text").map((part) => part.text).join(" ") || "[Shared tab image]";
+                if (typeof message.content === "string") {
+                    const toolCalls = message.tool_calls ?? [];
+                    if (message.role === "assistant" && !message.content.trim() && toolCalls.length > 0) {
+                        const names = toolCalls.map((toolCall) => {
+                            const shaped = toolCall as unknown as { function?: { name?: string }; name?: string };
+                            return shaped.function?.name ?? shaped.name ?? "tool";
+                        });
+                        content.textContent = `Called ${names.join(", ")}`;
+                    } else {
+                        content.textContent = message.content;
+                    }
+                } else {
+                    content.textContent = message.content.filter((part) => part.type === "text").map((part) => part.text).join(" ") || "[Shared tab image]";
+                }
                 item.append(label, content);
                 additions.append(item);
             }

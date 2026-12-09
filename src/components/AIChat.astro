@@ -62,7 +62,9 @@ const { lang } = Astro.props;
         <section class="ai-card ai-conversation" aria-label="Conversation">
             <div class="ai-conversation-heading">
                 <h2>Your conversation</h2>
+                <label class="ai-agent-toggle" title="When on, the AI may request actions in this tab. Actions need your approval before they run."><input type="checkbox" data-agent-mode aria-describedby="ai-agent-mode-hint" title="Actions need your approval before the AI can act in this tab." /> Let AI control this tab</label>
                 <span class="ai-badge">Via Wisp</span>
+                <small id="ai-agent-mode-hint" class="ai-agent-hint">Actions need your approval before the AI can act in this tab.</small>
             </div>
             <div class="ai-thread" data-thread role="log" aria-label="Chat messages" aria-live="polite" aria-relevant="additions text" aria-busy="false" tabindex="0"></div>
             <div class="ai-empty" data-empty>
@@ -71,6 +73,7 @@ const { lang } = Astro.props;
                 <p>Get a key from our partner, paste it into your connection settings, and load the available models to get started.</p>
             </div>
             <p class="ai-status" data-status role="status" aria-live="polite" aria-atomic="true">Ready when you are. Add an API key and choose a model.</p>
+            <div class="ai-agent-approval" data-agent-approval hidden role="alertdialog" aria-labelledby="ai-agent-approval-title"><p id="ai-agent-approval-title">AI wants to act in this tab</p><p data-agent-approval-text></p><div class="ai-agent-approval-actions"><button type="button" class="ai-button ai-primary" data-action="agent-allow-once">Allow once</button><button type="button" class="ai-button ai-secondary" data-action="agent-allow-tab">Allow this tab</button><button type="button" class="ai-button ai-secondary" data-action="agent-deny">Deny</button></div></div>
             <form class="ai-composer" data-composer>
                 <label for="ai-message" class="ai-message-label">Message</label>
                 <div class="ai-attachments" data-attachments hidden>
@@ -134,8 +137,15 @@ const { lang } = Astro.props;
     .ai-full-width { width: 100%; margin-top: 4px; }
     .ai-privacy { font-size: 12px; opacity: 0.8; margin-top: 16px; }
     .ai-conversation { display: flex; flex-direction: column; min-height: 640px; height: max(640px, calc(100dvh - 228px)); }
-    .ai-conversation-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-bottom: 16px; border-bottom: 1px solid var(--border-color); }
+    .ai-conversation-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; padding-bottom: 16px; border-bottom: 1px solid var(--border-color); }
     .ai-badge { font-size: 11px; border: 1px solid var(--border-color); border-radius: 24px; padding: 4px 8px; white-space: nowrap; }
+    .ai-agent-toggle { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; cursor: pointer; }
+    .ai-agent-toggle input { width: auto; min-width: auto; padding: 0; margin: 0; accent-color: var(--navbar-link-color); cursor: pointer; }
+    .ai-agent-hint { flex-basis: 100%; }
+    .ai-agent-approval { display: grid; gap: 12px; margin-bottom: 16px; padding: 16px; border: 1px solid color-mix(in srgb, var(--navbar-link-color) 55%, var(--border-color)); border-radius: 16px; background: color-mix(in srgb, var(--background-lighter) 88%, var(--navbar-link-color)); box-shadow: 0 8px 20px rgb(0 0 0 / 8%); }
+    .ai-agent-approval[hidden] { display: none; }
+    .ai-agent-approval > p:first-child { font-size: 14px; font-weight: 600; line-height: 1.6; }
+    .ai-agent-approval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
     .ai-thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-top: 16px; }
     .ai-thread:empty { display: none; }
     .ai-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 16px; padding: 32px; }

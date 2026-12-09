@@ -8,6 +8,7 @@ import {
 } from "./browserData";
 import { spaceGamesUrl } from "./space-origin";
 import { captureTabImage } from "./tabCapture";
+import { isDestructiveText, isSensitiveField, registerAgentExecutor } from "./agentTools";
 import { SPACE_ORIGIN } from "astro:env/client";
 
 interface BrowserTab {
@@ -21,6 +22,19 @@ interface BrowserTab {
     loading?: boolean;
     failed?: boolean;
     sfRoute?: string;
+    agentRefs?: Map<number, Element>;
+    agentFingerprints?: Map<number, string>;
+}
+
+type AgentExecutorResult = { tabId?: string | number; url?: string; title?: string; host?: string; target?: string; requiresApproval?: boolean; output?: unknown; error?: string };
+type AgentExecutor = (call: { id: string; name: string; args: Record<string, unknown> }, phase: 'describe' | 'execute') => Promise<AgentExecutorResult>;
+
+// Binding recorded at describe time so the approval the user saw is the
+// action that executes: same tab, same origin, same element fingerprint.
+interface AgentDescribeBinding {
+    tabKey: string;
+    origin: string;
+    fingerprint?: string;
 }
 
 // Extension host is loaded lazily (see startExtensionHost) so importing this
@@ -125,6 +139,28 @@ const REQUIRED_ELEMENTS = [
     "[data-site-icon]",
 ];
 
+// Agent navigation refuses private/loopback/link-local and .local hosts so
+// a page-injected instruction cannot steer the tab at the user's router,
+// NAS, or other LAN services.
+function isPrivateAgentHost(hostname: string): boolean {
+    const host = hostname.trim().toLowerCase();
+    if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return true;
+    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (ipv4) {
+        const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+        return a === 10 || a === 127 || a === 0
+            || (a === 172 && b >= 16 && b <= 31)
+            || (a === 192 && b === 168)
+            || (a === 169 && b === 254)
+            || a >= 224;
+    }
+    if (host.includes(":")) {
+        const v6 = host.toLowerCase();
+        return v6 === "::1" || v6 === "::" || v6.startsWith("fe80:") || v6.startsWith("fc") || v6.startsWith("fd");
+    }
+    return false;
+}
+
 export function defineBrowserWorkspace(): void {
     if (customElements.get("nebula-browser")) return;
 
@@ -144,6 +180,7 @@ export function defineBrowserWorkspace(): void {
         private extensionPopupExtId = "";
         private extensionPopupGeneration = 0;
         private extensionPopupAbort?: AbortController;
+        private agentDescribes = new Map<string, AgentDescribeBinding>();
 
         private element<T extends HTMLElement>(selector: string): T {
             return this.querySelector<T>(selector)!;
@@ -550,6 +587,8 @@ export function defineBrowserWorkspace(): void {
                     target.frame = controller.createFrame(iframe);
                     iframe.addEventListener("load", () => {
                         if (!this.current(signal) || !this.tabs.includes(target)) return;
+                        target.agentRefs?.clear();
+                        this.agentDescribes.clear();
                         target.loading = false;
                         target.failed = false;
                         this.syncFrame(target);
@@ -682,6 +721,10 @@ export function defineBrowserWorkspace(): void {
                         target.panel = panel;
                         this.element("[data-stage]").append(panel);
                     }
+                    const agentHost = target.panel.firstElementChild;
+                    // WeakMap registry, never a DOM property: same-origin
+                    // proxied page scripts must not reach the executor.
+                    if (agentHost) registerAgentExecutor(agentHost, (call, phase) => this.executeAgentTool(call, phase));
                     target.url = url;
                     target.title = title;
                     target.sfRoute = undefined;
@@ -745,7 +788,11 @@ export function defineBrowserWorkspace(): void {
                 const title = tab.iframe.contentDocument?.title?.trim().slice(0, 200) || new URL(url).hostname;
                 if (url === tab.url && title === tab.title) return;
                 const changedUrl = url !== tab.url;
-                if (changedUrl) tab.sfRoute = undefined;
+                if (changedUrl) {
+                    tab.sfRoute = undefined;
+                    tab.agentRefs?.clear();
+                    this.agentDescribes.clear();
+                }
                 tab.url = url;
                 tab.title = title;
                 tab.iframe.title = `${title} — proxied web page`;
@@ -761,6 +808,368 @@ export function defineBrowserWorkspace(): void {
                 } else this.persist();
             } catch {
                 // Cross-origin/error pages are not readable; keep the last verified address.
+            }
+        }
+
+        // Agent tools only ever act on proxied (frame-backed) tabs. Internal
+        // Superfission tabs also have iframes; reading/filling them through
+        // the agent would expose first-party pages to the model. Model- or
+        // page-supplied tab ids are ignored: the target tab is the one bound
+        // at describe time (or the most recent proxied tab when no describe
+        // binding exists).
+        private agentTab(): BrowserTab | undefined {
+            const active = this.active();
+            if (active?.frame && active.iframe) return active;
+            for (let index = this.tabs.length - 1; index >= 0; index--) {
+                const tab = this.tabs[index];
+                if (tab.frame && tab.iframe) return tab;
+            }
+            return undefined;
+        }
+
+        private agentHost(url: string): string {
+            try { return new URL(url).hostname; } catch { return ""; }
+        }
+
+        private agentOrigin(url: string): string {
+            try { return new URL(url).origin; } catch { return ""; }
+        }
+
+        private agentFieldInfo(el: Element): { tag: string; type?: string; sensitive: boolean } {
+            const elAny = el as unknown as Record<string, unknown>;
+            const tag = el.tagName.toLowerCase();
+            const type = tag === "input" && typeof elAny.type === "string" && elAny.type ? elAny.type : undefined;
+            let autocomplete: string | undefined;
+            let name: string | undefined;
+            try { autocomplete = el.getAttribute("autocomplete") ?? undefined; } catch {}
+            if (typeof elAny.name === "string") name = elAny.name;
+            const sensitive = isSensitiveField({ type, autocomplete, name, id: (el as HTMLElement).id });
+            return { tag, type, sensitive };
+        }
+
+        private agentElementText(el: Element): string {
+            const { sensitive } = this.agentFieldInfo(el);
+            if (sensitive) return "[sensitive field]";
+            const elAny = el as unknown as Record<string, unknown>;
+            // Never serialize input values: they may hold credentials or
+            // other secrets, and labels/placeholders identify the field.
+            const raw = elAny.innerText || el.getAttribute("aria-label") || elAny.placeholder || el.textContent || "";
+            return String(raw ?? "").trim().slice(0, 80);
+        }
+
+        private agentFingerprint(el: Element): string {
+            const info = this.agentFieldInfo(el);
+            return `${info.tag}|${info.type ?? ""}|${this.agentElementText(el)}`;
+        }
+
+        private agentTargetLabel(el: Element): string {
+            const info = this.agentFieldInfo(el);
+            const text = this.agentElementText(el);
+            const bits = [info.tag];
+            if (info.type) bits.push(info.type);
+            if (text) bits.push(`"${text}"`);
+            return bits.join(" ");
+        }
+
+        private resolveAgentRef(tab: BrowserTab | undefined, args: Record<string, unknown>): { ref: number; el: Element } | { error: string } {
+            const refs = tab?.agentRefs;
+            if (!refs?.size) return { error: "Unknown ref: no refs available. Call read_tab first." };
+            const raw = args.ref;
+            const ref = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
+            const el = Number.isInteger(ref) ? refs.get(ref) : undefined;
+            if (!el) return { error: "Unknown ref. Call read_tab again and use a current ref." };
+            if (!el.isConnected) return { error: "That element is no longer on the page. Call read_tab again." };
+            const expected = tab?.agentFingerprints?.get(ref);
+            if (expected && expected !== this.agentFingerprint(el)) {
+                return { error: "That element changed since it was read. Call read_tab again." };
+            }
+            return { ref, el };
+        }
+
+        private checkAgentBinding(callId: string, tab: BrowserTab): { error: string } | undefined {
+            const binding = this.agentDescribes.get(callId);
+            if (!binding) return undefined;
+            if (binding.tabKey !== tab.id) return { error: "The tab changed since this action was approved. Nothing was done." };
+            if (binding.origin && this.agentOrigin(tab.url) !== binding.origin) {
+                return { error: "The page changed since this action was approved. Nothing was done." };
+            }
+            return undefined;
+        }
+
+        private dispatchAgentEvent(el: Element, type: string): void {
+            try {
+                const view = el.ownerDocument?.defaultView as (Window & { Event?: typeof Event }) | null | undefined;
+                const EventCtor = view?.Event ?? Event;
+                el.dispatchEvent(new EventCtor(type, { bubbles: true }));
+                return;
+            } catch {
+                // Fall through to this realm's Event constructor.
+            }
+            try {
+                el.dispatchEvent(new Event(type, { bubbles: true }));
+            } catch {
+                // Event dispatch is best-effort for cross-realm elements.
+            }
+        }
+
+        private async executeAgentTool(
+            call: { id: string; name: string; args: Record<string, unknown> },
+            phase: 'describe' | 'execute'
+        ): Promise<AgentExecutorResult> {
+            try {
+                const args = (call?.args ?? {}) as Record<string, unknown>;
+                if (phase === 'describe') {
+                    const tab = this.agentTab();
+                    if (!tab) return { error: 'Open a web page tab first' };
+                    const host = this.agentHost(tab.url);
+                    const callName = call?.name ?? "";
+                    let target: string | undefined;
+                    let requiresApproval = callName === "navigate";
+                    if (callName === "click" || callName === "fill") {
+                        const resolved = this.resolveAgentRef(tab, args);
+                        if ("error" in resolved) return { error: resolved.error };
+                        target = this.agentTargetLabel(resolved.el);
+                        const info = this.agentFieldInfo(resolved.el);
+                        if (info.sensitive || isDestructiveText(target)) requiresApproval = true;
+                        this.agentDescribes.set(String(call?.id ?? ""), {
+                            tabKey: tab.id,
+                            origin: this.agentOrigin(tab.url),
+                            fingerprint: this.agentFingerprint(resolved.el),
+                        });
+                    } else {
+                        this.agentDescribes.set(String(call?.id ?? ""), {
+                            tabKey: tab.id,
+                            origin: callName === "navigate" ? "" : this.agentOrigin(tab.url),
+                        });
+                        if (callName === "navigate") {
+                            const dest = webUrl(args.url);
+                            if (dest) target = this.agentHost(dest);
+                        }
+                    }
+                    return { tabId: tab.id, url: tab.url, title: tab.title, host, target, requiresApproval };
+                }
+                const name = call?.name ?? "";
+                if (name === "read_tab") {
+                    const tab = this.agentTab();
+                    if (!tab) return { error: 'Open a web page tab first' };
+                    const bindingError = this.checkAgentBinding(String(call.id ?? ""), tab);
+                    if (bindingError) return bindingError;
+                    let doc: Document | null = null;
+                    try {
+                        doc = tab.iframe?.contentDocument ?? null;
+                    } catch {
+                        return { error: "The active tab could not be read (unreadable page)." };
+                    }
+                    if (!doc) return { error: "The active tab could not be read (unreadable page)." };
+                    let candidates: Element[] = [];
+                    try {
+                        candidates = Array.from(doc.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[contenteditable]'));
+                    } catch {
+                        return { error: "The active tab could not be read (unreadable page)." };
+                    }
+                    const rectCounts = candidates.map((el) => {
+                        try {
+                            return el.getClientRects?.().length ?? 0;
+                        } catch {
+                            return 0;
+                        }
+                    });
+                    const hasAnyRects = rectCounts.some((count) => count > 0);
+                    const visible = candidates.filter((el, index) => {
+                        if (hasAnyRects) return rectCounts[index] > 0;
+                        if ((el as HTMLElement).hidden) return false;
+                        try {
+                            const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+                            if (style && (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse")) return false;
+                        } catch {}
+                        return true;
+                    });
+                    const refs = new Map<number, Element>();
+                    const fingerprints = new Map<number, string>();
+                    const elements: Array<{ ref: number; tag: string; text: string; type?: string; href?: string }> = [];
+                    for (const [index, el] of visible.slice(0, 80).entries()) {
+                        const ref = index + 1;
+                        refs.set(ref, el);
+                        fingerprints.set(ref, this.agentFingerprint(el));
+                        try {
+                            el.setAttribute("data-sf-agent-ref", String(ref));
+                        } catch {}
+                        const elAny = el as unknown as Record<string, unknown>;
+                        const tag = el.tagName.toLowerCase();
+                        const entry: { ref: number; tag: string; text: string; type?: string; href?: string } = {
+                            ref,
+                            tag,
+                            text: this.agentElementText(el),
+                        };
+                        if (tag === "input" && typeof elAny.type === "string" && elAny.type) entry.type = elAny.type;
+                        if (tag === "a") {
+                            const href = typeof elAny.href === "string" && elAny.href ? elAny.href : el.getAttribute("href") ?? "";
+                            if (href) entry.href = href;
+                        }
+                        elements.push(entry);
+                    }
+                    tab.agentRefs = refs;
+                    tab.agentFingerprints = fingerprints;
+                    const body = doc.body as (HTMLElement & { innerText?: string }) | null;
+                    const rawBodyText = typeof body?.innerText === "string" ? body.innerText : body?.textContent ?? "";
+                    const title = doc.title?.trim() ? doc.title.trim() : tab.title;
+                    const url = tab.url || doc.URL || doc.location?.href || "";
+                    return {
+                        tabId: tab.id,
+                        url,
+                        title,
+                        output: { url, title, text: String(rawBodyText ?? "").trim().slice(0, 12000), elements },
+                    };
+                }
+                if (name === "click") {
+                    const tab = this.agentTab();
+                    if (!tab) return { error: 'Open a web page tab first' };
+                    const bindingError = this.checkAgentBinding(String(call.id ?? ""), tab);
+                    if (bindingError) return bindingError;
+                    const resolved = this.resolveAgentRef(tab, args);
+                    if ("error" in resolved) return { error: resolved.error };
+                    const clickFn = (resolved.el as unknown as Record<string, unknown>).click as (() => void) | undefined;
+                    if (typeof clickFn !== "function") return { error: "That element is not clickable." };
+                    (resolved.el as HTMLElement).focus?.();
+                    clickFn.call(resolved.el);
+                    await new Promise((resolve) => { setTimeout(resolve, 500); });
+                    if (this.tabs.includes(tab)) {
+                        try { this.syncFrame(tab); } catch {}
+                    }
+                    this.agentDescribes.delete(String(call.id ?? ""));
+                    return {
+                        tabId: tab.id,
+                        url: tab.url,
+                        title: tab.title,
+                        output: { clicked: resolved.ref, url: tab.url, title: tab.title },
+                    };
+                }
+                if (name === "fill") {
+                    const tab = this.agentTab();
+                    if (!tab) return { error: 'Open a web page tab first' };
+                    const bindingError = this.checkAgentBinding(String(call.id ?? ""), tab);
+                    if (bindingError) return bindingError;
+                    const resolved = this.resolveAgentRef(tab, args);
+                    if ("error" in resolved) return { error: resolved.error };
+                    const el = resolved.el;
+                    // Credential / card / OTP fields are refused outright,
+                    // regardless of approval state.
+                    if (this.agentFieldInfo(el).sensitive) {
+                        return { error: "Refusing to fill a sensitive field (password, card, or one-time-code)." };
+                    }
+                    const elAny = el as unknown as Record<string, unknown> & HTMLElement;
+                    const tag = el.tagName.toLowerCase();
+                    const contentEditableAttr = el.getAttribute("contenteditable");
+                    const isContentEditable = elAny.isContentEditable === true
+                        || (contentEditableAttr !== null && contentEditableAttr !== "false");
+                    const isInput = tag === "input";
+                    const isTextarea = tag === "textarea";
+                    if (!isInput && !isTextarea && !isContentEditable) {
+                        return { error: "That element is not fillable. Expected an input, textarea, or contenteditable element." };
+                    }
+                    if (typeof args.value !== "string") {
+                        return { error: "fill requires a string value." };
+                    }
+                    const value = args.value.slice(0, 5000);
+                    try { elAny.focus?.(); } catch {}
+                    if (isInput || isTextarea) {
+                        const view = el.ownerDocument?.defaultView;
+                        const proto = (isTextarea ? view?.HTMLTextAreaElement?.prototype : view?.HTMLInputElement?.prototype)
+                            ?? (isTextarea ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype);
+                        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+                        if (setter) setter.call(el, value);
+                        else elAny.value = value;
+                        this.dispatchAgentEvent(el, "input");
+                        this.dispatchAgentEvent(el, "change");
+                    } else {
+                        const doc = el.ownerDocument as (Document & { execCommand?: (command: string, showUI?: boolean, value?: string) => boolean }) | null;
+                        try {
+                            const selection = doc?.defaultView?.getSelection?.();
+                            if (doc && selection && typeof doc.createRange === "function"
+                                && typeof selection.removeAllRanges === "function" && typeof selection.addRange === "function") {
+                                const range = doc.createRange();
+                                range.selectNodeContents(el);
+                                selection.removeAllRanges();
+                                selection.addRange(range);
+                            }
+                        } catch {}
+                        let inserted = false;
+                        try {
+                            inserted = Boolean(doc && typeof doc.execCommand === "function" && doc.execCommand("insertText", false, value));
+                        } catch {
+                            inserted = false;
+                        }
+                        if (!inserted) (el as HTMLElement).textContent = value;
+                        this.dispatchAgentEvent(el, "input");
+                    }
+                    this.agentDescribes.delete(String(call.id ?? ""));
+                    return {
+                        tabId: tab.id,
+                        url: tab.url,
+                        title: tab.title,
+                        output: { filled: resolved.ref },
+                    };
+                }
+                if (name === "scroll") {
+                    const tab = this.agentTab();
+                    if (!tab) return { error: 'Open a web page tab first' };
+                    const bindingError = this.checkAgentBinding(String(call.id ?? ""), tab);
+                    if (bindingError) return bindingError;
+                    let win: Window | null = null;
+                    try {
+                        win = tab.iframe!.contentWindow;
+                    } catch {
+                        return { error: "The active tab could not be scrolled (unreadable page)." };
+                    }
+                    if (!win) return { error: "The active tab could not be scrolled (unreadable page)." };
+                    const amountRaw = args.amount;
+                    const amount = typeof amountRaw === "number" ? amountRaw
+                        : typeof amountRaw === "string" && amountRaw.trim() !== "" ? Number(amountRaw) : 0;
+                    const rawDelta = amount || win.innerHeight || 0;
+                    const delta = Number.isFinite(rawDelta) ? Math.max(-20000, Math.min(20000, rawDelta)) : 0;
+                    try {
+                        if (typeof win.scrollBy === "function") win.scrollBy(0, delta);
+                        else if (typeof win.scrollTo === "function") win.scrollTo(0, (win.scrollY || 0) + delta);
+                    } catch {
+                        try { win.scrollTo?.(0, (win.scrollY || 0) + delta); } catch {}
+                    }
+                    this.agentDescribes.delete(String(call.id ?? ""));
+                    return {
+                        tabId: tab.id,
+                        url: tab.url,
+                        title: tab.title,
+                        output: { scrollY: win.scrollY },
+                    };
+                }
+                if (name === "navigate") {
+                    const tab = this.agentTab();
+                    if (!tab) return { error: 'Open a web page tab first' };
+                    const bindingError = this.checkAgentBinding(String(call.id ?? ""), tab);
+                    if (bindingError) return bindingError;
+                    const url = webUrl(args.url);
+                    if (!url) return { error: "Invalid URL. Use an HTTP or HTTPS address." };
+                    // Agent navigation must stay out of the app itself.
+                    let parsed: URL | null = null;
+                    try { parsed = new URL(url); } catch { parsed = null; }
+                    if (!parsed || parsed.origin === window.location.origin) {
+                        return { error: "Refusing to navigate to an internal Superfission address." };
+                    }
+                    if (isPrivateAgentHost(parsed.hostname)) {
+                        return { error: "Refusing to navigate to a private or local address." };
+                    }
+                    this.agentDescribes.delete(String(call.id ?? ""));
+                    void this.navigate(url, tab);
+                    return {
+                        tabId: tab.id,
+                        url,
+                        title: tab.title,
+                        output: { navigating: url },
+                    };
+                }
+                return { error: `Unknown tool. Supported tools: read_tab, click, fill, scroll, navigate.` };
+            } catch {
+                // Never echo raw exception text (may contain URLs/values).
+                return { error: "Agent tool failed." };
             }
         }
 

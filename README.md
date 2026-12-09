@@ -67,6 +67,22 @@ AI chat keeps API keys and conversations in memory for the current page only, no
 
 To use the chat, open **AI Chat**, get a key from crax-gpt (an account with linked Discord is required for API keys), paste it into the password field, and choose **Load models** or enter a model ID manually. The default API base is `https://gpt.crax.lol/v1`; other OpenAI-compatible HTTPS bases are supported. Superfission's in-memory handling does not control the API provider's own logging or retention policies.
 
+#### Agent mode
+
+Agent mode extends AI chat so the model can act on the current web tab, not only answer questions. To enable it, turn on the **Let AI control this tab** toggle in AI Chat after configuring a provider and model, then send a message asking it to use the page.
+
+When enabled, the model can read the text of the current tab and propose actions such as clicking, filling fields, scrolling, and navigating. Actions run only after you approve them: **Allow once** approves a single action, **Allow this tab** approves further actions in the active tab, and **Deny** rejects that action. Actions run only in the active Superfission web tab; the agent does not operate other tabs or windows directly. Use the **Stop** button to end a running agent turn.
+
+> [!WARNING]
+> Page text the agent reads is sent to the configured AI provider as part of the request. Do not enable agent mode on pages containing content you do not want shared with that provider; use only trusted providers and relay endpoints.
+
+Agent mode works with OpenAI-compatible providers that support tool calling; crax-gpt is the default provider.
+
+Limitations:
+
+- Agent mode does not send screenshots. To discuss images or layout, use **Share tab to AI** instead.
+- MAIN-world scripting and fully autonomous browsing are not included; every action still requires approval as described above.
+
 Google Analytics is disabled by default. A deployment can explicitly enable it with `ANALYTICS_ENABLED=true` at build time; the loader still honors Do Not Track and Global Privacy Control. Application fonts are served locally rather than preloaded from Google.
 
 Marketplace writes require a configured PSK that is neither blank nor `CHANGEME`. Plugins execute code and must be trusted; package validation is not a plugin sandbox or security review. The proxy's existing same-origin rewriting and plugin execution architecture still needs a dedicated production security audit.

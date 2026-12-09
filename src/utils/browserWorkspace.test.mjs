@@ -7,6 +7,7 @@ import { JSDOM } from "jsdom";
 import * as browserData from "./browserData.ts";
 import { partnerBrowserUrl } from "./aiPartner.ts";
 import { spaceGamesUrl } from "./space-origin.ts";
+import * as agentTools from "./agentTools.ts";
 
 const source = await readFile(new URL("./browserWorkspace.ts", import.meta.url), "utf8");
 const markup = (await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8")).split("<script>")[0];
@@ -50,6 +51,7 @@ async function fixture(initial = null, options = {}) {
         },
         "./proxyContext-ready": { waitForProxyController: async () => runtime },
         "./tabCapture": { captureTabImage: async () => "data:image/jpeg;base64,AAAA" },
+        "./agentTools": agentTools,
         "./space-origin": { spaceGamesUrl },
         "astro:env/client": { SPACE_ORIGIN: "" },
         "./browserData": {
@@ -569,5 +571,162 @@ test("closing the workspace during runtime startup cannot create a late frame", 
         await settle();
         assert.deepEqual(app.state.navigations, []);
         assert.equal(app.state.frames.length, 0);
+    } finally { app.close(); }
+});
+
+function agentExecutorFor(app) {
+    const panel = app.query(".workspace-ai-panel");
+    assert.ok(panel, "AI panel should be open");
+    for (const candidate of [panel, ...panel.querySelectorAll("*")]) {
+        // The executor must never be reachable as a DOM property: a
+        // same-origin proxied page script could read and invoke it.
+        assert.equal(candidate.__sfAgentExecutor, undefined, "executor must not be a DOM property");
+        const executor = agentTools.getAgentExecutor(candidate);
+        if (typeof executor === "function") return executor;
+    }
+    assert.fail("AI panel should register an agent executor in the WeakMap registry");
+}
+
+function agentEntryRef(entry) {
+    return entry?.ref ?? entry?.id ?? entry?.refId ?? entry?.elementRef;
+}
+
+test("AI panel agent executor reads, clicks, and fills the proxied tab", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://example.com/");
+        await app.go("sf://ai");
+        assert.ok(app.query(".workspace-ai-panel"));
+        const executeAgentTool = agentExecutorFor(app);
+        // The landed executor acts on the active tab, so re-select the proxied
+        // tab (the executor stays attached to the hidden AI panel host).
+        app.root.querySelectorAll('[data-action="select-tab"]')[0].click();
+        await settle();
+        assert.equal(app.query("[data-address]").value, "https://example.com/");
+
+        const described = await executeAgentTool({ id: "agent-describe", name: "read_tab", args: {} }, "describe");
+        assert.ok(!described.error, `describe should not error: ${described.error}`);
+        assert.match(described.url ?? "", /example\.com/);
+        assert.ok(described.title, "describe should return the tab title");
+
+        const frameElement = app.state.frames[0]?.element ?? app.query("iframe");
+        const doc = frameElement?.contentDocument;
+        assert.ok(doc?.body, "proxied iframe should expose a writable document");
+        doc.body.innerHTML = `<button type="button">Agent Click</button><input placeholder="Agent input">`;
+        const button = doc.body.querySelector("button");
+        const input = doc.body.querySelector("input");
+        assert.ok(button && input, "fixture iframe content should contain a button and an input");
+        const clicks = [];
+        const inputEvents = [];
+        button.addEventListener("click", () => clicks.push("click"));
+        input.addEventListener("input", () => inputEvents.push(input.value));
+        // Let the fixture iframe's pending load event flush before read_tab
+        // populates refs; the load handler clears any previously stored refs.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        const read = await executeAgentTool({ id: "agent-read", name: "read_tab", args: {} }, "execute");
+        assert.ok(!read.error, `read_tab should not error: ${read.error}`);
+        const elements = read.output?.elements;
+        assert.ok(Array.isArray(elements) && elements.length > 0, "read_tab should return output.elements");
+        const buttonEntry = elements.find((entry) => {
+            const text = typeof entry === "string" ? entry : JSON.stringify(entry);
+            return entry?.tag === "button" || entry?.tagName === "BUTTON" || text.includes("Agent Click");
+        });
+        const inputEntry = elements.find((entry) => {
+            const text = typeof entry === "string" ? entry : JSON.stringify(entry);
+            return entry?.tag === "input" || entry?.tagName === "INPUT" || text.includes("Agent input");
+        });
+        assert.ok(buttonEntry, "read_tab elements should contain the button");
+        assert.ok(inputEntry, "read_tab elements should contain the input");
+        const buttonRef = agentEntryRef(buttonEntry);
+        const inputRef = agentEntryRef(inputEntry);
+        assert.ok(buttonRef !== undefined && buttonRef !== null && buttonRef !== "", "button element should have a ref");
+        assert.ok(inputRef !== undefined && inputRef !== null && inputRef !== "", "input element should have a ref");
+        assert.notEqual(inputRef, buttonRef);
+        const tabArgs = read.tabId !== undefined && read.tabId !== null ? { tabId: read.tabId } : {};
+
+        const clicked = await executeAgentTool(
+            { id: "agent-click", name: "click", args: { ...tabArgs, ref: buttonRef } },
+            "execute",
+        );
+        assert.ok(!clicked.error, `click should not error: ${clicked.error}`);
+        assert.equal(clicked.output?.clicked, buttonRef);
+        assert.deepEqual(clicks, ["click"]);
+
+        const filled = await executeAgentTool(
+            { id: "agent-fill", name: "fill", args: { ...tabArgs, ref: inputRef, value: "agent filled", text: "agent filled" } },
+            "execute",
+        );
+        assert.ok(!filled.error, `fill should not error: ${filled.error}`);
+        assert.equal(input.value, "agent filled");
+        assert.ok(inputEvents.includes("agent filled"), "fill should fire an input event");
+
+        const unknownRef = typeof buttonRef === "number" ? buttonRef + 10000 : `${buttonRef}-missing`;
+        const unknown = await executeAgentTool(
+            { id: "agent-unknown-ref", name: "click", args: { ...tabArgs, ref: unknownRef } },
+            "execute",
+        );
+        assert.ok(unknown.error, "clicking an unknown ref should return an error result");
+
+        const navigationsBefore = [...app.state.navigations];
+        const rejected = await executeAgentTool(
+            { id: "agent-navigate-js", name: "navigate", args: { ...tabArgs, url: "javascript:alert(1)" } },
+            "execute",
+        );
+        assert.ok(rejected.error, "navigate to a javascript: URL should return an error result");
+        assert.deepEqual(app.state.navigations, navigationsBefore);
+    } finally { app.close(); }
+});
+
+test("AI panel agent executor describe errors without a proxied tab", async () => {
+    const app = await fixture();
+    try {
+        await app.go("sf://ai");
+        const executeAgentTool = agentExecutorFor(app);
+        const described = await executeAgentTool({ id: "agent-describe-empty", name: "read_tab", args: {} }, "describe");
+        assert.ok(described.error, "describe without an iframe tab should return an error result");
+    } finally { app.close(); }
+});
+
+test("AI panel agent executor refuses sensitive fills and private or own-origin navigation", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://example.com/");
+        await app.go("sf://ai");
+        const executeAgentTool = agentExecutorFor(app);
+        app.root.querySelectorAll('[data-action="select-tab"]')[0].click();
+        await settle();
+
+        const frameElement = app.state.frames[0]?.element ?? app.query("iframe");
+        const doc = frameElement?.contentDocument;
+        assert.ok(doc?.body, "proxied iframe should expose a writable document");
+        doc.body.innerHTML = `<input type="password" placeholder="Password" value="hunter2secret"><button type="button">Delete account</button>`;
+        const password = doc.body.querySelector("input");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        const read = await executeAgentTool({ id: "sec-read", name: "read_tab", args: {} }, "execute");
+        assert.ok(!read.error, `read_tab should not error: ${read.error}`);
+        const serialized = JSON.stringify(read.output);
+        assert.ok(!serialized.includes("hunter2secret"), "snapshot must never leak input values");
+        const passwordEntry = read.output.elements.find((entry) => entry.type === "password");
+        assert.ok(passwordEntry, "password field should still be listed (redacted)");
+        assert.equal(passwordEntry.text, "[sensitive field]");
+
+        const describedFill = await executeAgentTool({ id: "sec-describe-fill", name: "fill", args: { ref: passwordEntry.ref, value: "pwned" } }, "describe");
+        assert.equal(describedFill.requiresApproval, true, "sensitive fill must always require approval");
+        const filled = await executeAgentTool({ id: "sec-fill", name: "fill", args: { ref: passwordEntry.ref, value: "pwned" } }, "execute");
+        assert.ok(filled.error, "filling a password field must be refused");
+        assert.equal(password.value, "hunter2secret");
+
+        const deleteEntry = read.output.elements.find((entry) => entry.tag === "button");
+        const describedClick = await executeAgentTool({ id: "sec-describe-click", name: "click", args: { ref: deleteEntry.ref } }, "describe");
+        assert.equal(describedClick.requiresApproval, true, "destructive click must require approval");
+        assert.match(describedClick.target ?? "", /Delete account/);
+        assert.equal(describedClick.host, "example.com");
+
+        const ownOrigin = await executeAgentTool({ id: "sec-nav-own", name: "navigate", args: { url: "https://nebula.example/en_US/settings/" } }, "execute");
+        assert.ok(ownOrigin.error, "agent navigation to the app origin must be refused");
+        const privateHost = await executeAgentTool({ id: "sec-nav-private", name: "navigate", args: { url: "http://192.168.1.1/router" } }, "execute");
+        assert.ok(privateHost.error, "agent navigation to a private address must be refused");
     } finally { app.close(); }
 });

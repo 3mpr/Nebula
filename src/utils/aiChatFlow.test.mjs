@@ -52,6 +52,7 @@ test("AI chat UI discovers models and sends a conversation through the real Wisp
     }
     try {
         await load("./proxyContext-ready");
+        await load("./agentTools");
         await load("./aiChat");
         const workspace = await load("./aiChatWorkspace");
         workspace.defineAIChat();

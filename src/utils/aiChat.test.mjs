@@ -4,7 +4,8 @@ import {
 	AIChatError,
 	createAIChatClient,
 	fetchAIModels,
-	requestAIChat
+	requestAIChat,
+	requestAIChatTurn
 } from './aiChat.ts';
 
 const connection = {
@@ -40,6 +41,27 @@ function modelResponse() {
 function chatResponse(content = 'Hello back') {
 	return json({ choices: [{ message: { role: 'assistant', content } }] });
 }
+
+function chatTurnResponse(content, toolCalls) {
+	return json({
+		choices: [{ message: { role: 'assistant', content, tool_calls: toolCalls } }]
+	});
+}
+
+const sampleTools = [
+	{
+		type: 'function',
+		function: {
+			name: 'lookup',
+			description: 'Look up the weather',
+			parameters: {
+				type: 'object',
+				properties: { q: { type: 'string' } },
+				required: ['q']
+			}
+		}
+	}
+];
 
 function fakeWindow(client, ready = true) {
 	return Object.assign(new EventTarget(), {
@@ -212,7 +234,19 @@ test('chat sends only a trimmed model, role/content messages, and stream:false',
 		{ ...connection, model: '  test-model  ', extra: privateText },
 		[
 			{ role: 'user', content: '  Hello  ', name: privateText, apiKey: privateText },
-			{ role: 'assistant', content: 'Previous answer', tool_calls: [privateText] }
+			{
+				role: 'assistant',
+				content: 'Previous answer',
+				extra: privateText,
+				tool_calls: [
+					{
+						id: 'call_previous',
+						type: 'function',
+						extra: privateText,
+						function: { name: 'lookup', arguments: '{"q":"x"}', extra: privateText }
+					}
+				]
+			}
 		]
 	);
 	assert.equal(result, '  **Hello**\n');
@@ -227,10 +261,21 @@ test('chat sends only a trimmed model, role/content messages, and stream:false',
 		model: 'test-model',
 		messages: [
 			{ role: 'user', content: '  Hello  ' },
-			{ role: 'assistant', content: 'Previous answer' }
+			{
+				role: 'assistant',
+				content: 'Previous answer',
+				tool_calls: [
+					{
+						id: 'call_previous',
+						type: 'function',
+						function: { name: 'lookup', arguments: '{"q":"x"}' }
+					}
+				]
+			}
 		],
 		stream: false
 	});
+	assert.equal(calls[0].init.body.includes(privateText), false);
 });
 
 test('chat sends validated image parts and rejects malformed image data', async () => {
@@ -274,7 +319,7 @@ test('invalid models and message shapes/limits never reach the proxy', async () 
 	}
 	for (const invalid of [
 		undefined, null, {}, [], [null], [{}], new Array(1),
-		[{ role: 'system', content: 'system' }],
+		[{ role: 'system', content: '' }],
 		[{ role: 'tool', content: 'tool' }],
 		[{ role: 'user', content: 1 }],
 		[{ role: 'assistant', content: '' }],
@@ -635,4 +680,425 @@ test('invalid injected deadlines fail safely instead of creating indefinite wait
 		assert.throws(() => createAIChatClient({ readyTimeoutMs: value }), AIChatError);
 		assert.throws(() => createAIChatClient({ requestTimeoutMs: value }), AIChatError);
 	}
+});
+
+test('turn payload includes tools and tool_choice only when tools are provided', async () => {
+	const toolCall = {
+		id: 'call_1',
+		type: 'function',
+		function: { name: 'lookup', arguments: '{"q":"weather"}' }
+	};
+	const { api, calls } = fixture(async () => chatTurnResponse(null, [toolCall]));
+	const turn = await api.requestAIChatTurn(connection, messages, sampleTools);
+	assert.deepEqual(turn, {
+		content: null,
+		toolCalls: [{ id: 'call_1', name: 'lookup', args: { q: 'weather' } }]
+	});
+	const withTools = JSON.parse(calls[0].init.body);
+	assert.deepEqual(withTools.tools, sampleTools);
+	assert.equal(withTools.tool_choice, 'auto');
+	assert.equal(withTools.model, 'test-model');
+	assert.deepEqual(withTools.messages, messages);
+	assert.equal(withTools.stream, false);
+
+	// The legacy string API maps a tool-call-only turn to ''.
+	assert.equal(await api.requestAIChat(connection, messages), '');
+
+	const plain = fixture(async () => chatResponse('Plain answer'));
+	assert.deepEqual(await plain.api.requestAIChatTurn(connection, messages), {
+		content: 'Plain answer',
+		toolCalls: []
+	});
+	const withoutTools = JSON.parse(plain.calls[0].init.body);
+	assert.equal('tools' in withoutTools, false);
+	assert.equal('tool_choice' in withoutTools, false);
+
+	const emptyTools = fixture(async () => chatResponse('Plain answer'));
+	await emptyTools.api.requestAIChatTurn(connection, messages, []);
+	const emptyBody = JSON.parse(emptyTools.calls[0].init.body);
+	assert.equal('tools' in emptyBody, false);
+	assert.equal('tool_choice' in emptyBody, false);
+
+	const nullTools = fixture(async () => chatResponse('Plain answer'));
+	await nullTools.api.requestAIChatTurn(connection, messages, null);
+	const nullBody = JSON.parse(nullTools.calls[0].init.body);
+	assert.equal('tools' in nullBody, false);
+	assert.equal('tool_choice' in nullBody, false);
+});
+
+test('default requestAIChatTurn export parses tool calls through the Wisp client', async () => {
+	const oldWindow = globalThis.window;
+	const { win, calls } = fixture(async () =>
+		chatTurnResponse('Checking…', [
+			{
+				id: 'call_9',
+				type: 'function',
+				function: { name: 'lookup', arguments: '{"q":"news"}' }
+			}
+		])
+	);
+	globalThis.window = win;
+	try {
+		assert.equal(typeof requestAIChatTurn, 'function');
+		const turn = await requestAIChatTurn(connection, messages, sampleTools);
+		assert.deepEqual(turn, {
+			content: 'Checking…',
+			toolCalls: [{ id: 'call_9', name: 'lookup', args: { q: 'news' } }]
+		});
+		assert.deepEqual(JSON.parse(calls[0].init.body).tools, sampleTools);
+	} finally {
+		if (oldWindow === undefined) delete globalThis.window;
+		else globalThis.window = oldWindow;
+	}
+});
+
+test('turn parsing keeps valid calls, skips malformed entries, and falls back args to {}', async () => {
+	const response = chatTurnResponse('Working on it', [
+		null,
+		'not-a-call',
+		{},
+		{ id: 'no-fn', type: 'function' },
+		{ id: 'no-name', type: 'function', function: { arguments: '{}' } },
+		{ id: 'numeric-name', type: 'function', function: { name: 42, arguments: '{}' } },
+		{ id: 'empty-name', type: 'function', function: { name: '  ', arguments: '{}' } },
+		{
+			type: 'function',
+			function: { name: 'lookup', arguments: '{"q":"weather"}' }
+		},
+		{
+			id: 'call_bad_json',
+			type: 'function',
+			function: { name: 'lookup', arguments: 'not json' }
+		},
+		{
+			id: 'call_truncated',
+			type: 'function',
+			function: { name: 'lookup', arguments: '{"q":' }
+		},
+		{
+			id: 'call_array_args',
+			type: 'function',
+			function: { name: 'lookup', arguments: '[1,2]' }
+		},
+		{
+			id: 'call_empty_args',
+			type: 'function',
+			function: { name: 'lookup', arguments: '' }
+		},
+		{
+			id: 'call_numeric_args',
+			type: 'function',
+			function: { name: 'lookup', arguments: 123 }
+		},
+		{
+			id: 'call_object_args',
+			type: 'function',
+			function: { name: 'lookup', arguments: { q: 'already-parsed' } }
+		}
+	]);
+	const { api } = fixture(async () => response);
+	const turn = await api.requestAIChatTurn(connection, messages, sampleTools);
+	assert.equal(turn.content, 'Working on it');
+	assert.equal(turn.toolCalls.length, 7);
+	// The entry without an id gets a generated fallback.
+	assert.equal(typeof turn.toolCalls[0].id, 'string');
+	assert.match(turn.toolCalls[0].id, /call_generated_/);
+	assert.equal(turn.toolCalls[0].name, 'lookup');
+	assert.deepEqual(turn.toolCalls[0].args, { q: 'weather' });
+	assert.deepEqual(turn.toolCalls[1], {
+		id: 'call_bad_json',
+		name: 'lookup',
+		args: {}
+	});
+	assert.deepEqual(turn.toolCalls[2], {
+		id: 'call_truncated',
+		name: 'lookup',
+		args: {}
+	});
+	assert.deepEqual(turn.toolCalls[3], {
+		id: 'call_array_args',
+		name: 'lookup',
+		args: {}
+	});
+	assert.deepEqual(turn.toolCalls[4], {
+		id: 'call_empty_args',
+		name: 'lookup',
+		args: {}
+	});
+	assert.deepEqual(turn.toolCalls[5], {
+		id: 'call_numeric_args',
+		name: 'lookup',
+		args: {}
+	});
+	assert.deepEqual(turn.toolCalls[6], {
+		id: 'call_object_args',
+		name: 'lookup',
+		args: { q: 'already-parsed' }
+	});
+});
+
+test('turn parsing returns null content for tool-call-only turns and rejects empty turns', async () => {
+	const onlyCalls = fixture(async () =>
+		chatTurnResponse('', [
+			{
+				id: 'call_1',
+				type: 'function',
+				function: { name: 'lookup', arguments: '{"q":"x"}' }
+			}
+		])
+	);
+	assert.deepEqual(await onlyCalls.api.requestAIChatTurn(connection, messages, sampleTools), {
+		content: null,
+		toolCalls: [{ id: 'call_1', name: 'lookup', args: { q: 'x' } }]
+	});
+
+	for (const value of [
+		{ choices: [{ message: { role: 'assistant', content: null } }] },
+		{ choices: [{ message: { role: 'assistant', content: '' } }] },
+		{
+			choices: [
+				{
+					message: {
+						role: 'assistant',
+						content: null,
+						tool_calls: [{ id: 'x', type: 'function', function: { arguments: '{}' } }]
+					}
+				}
+			]
+		},
+		null,
+		{},
+		{ choices: [] },
+		{ choices: [{ message: null }] }
+	]) {
+		const { api } = fixture(async () => json(value));
+		await assert.rejects(
+			api.requestAIChatTurn(connection, messages, sampleTools),
+			safeError(/no usable assistant text/)
+		);
+	}
+});
+
+test('assistant tool_calls and tool results validate and serialize stripped', async () => {
+	const { api, calls } = fixture(async () => chatResponse('All done'));
+	const result = await api.requestAIChatTurn(connection, [
+		{ role: 'user', content: 'What is the weather?', extra: privateText },
+		{
+			role: 'assistant',
+			content: null,
+			extra: privateText,
+			tool_calls: [
+				{
+					id: 'call_1',
+					type: 'function',
+					extra: privateText,
+					function: { name: 'lookup', arguments: '{"q":"weather"}', extra: privateText }
+				}
+			]
+		},
+		{
+			role: 'tool',
+			tool_call_id: 'call_1',
+			content: '{"temp":72}',
+			extra: privateText,
+			tool_calls: [privateText]
+		},
+		{
+			role: 'assistant',
+			content: '',
+			tool_calls: [
+				{
+					id: 'call_2',
+					type: 'function',
+					function: { name: 'lookup', arguments: '{"q":"tomorrow"}' }
+				}
+			]
+		},
+		{ role: 'tool', tool_call_id: 'call_2', content: '' },
+		{
+			role: 'assistant',
+			tool_calls: [
+				{
+					id: 'call_3',
+					type: 'function',
+					function: { name: 'lookup', arguments: '{"q":"weekend"}' }
+				}
+			]
+		},
+		{
+			role: 'assistant',
+			content: 'Let me check',
+			tool_calls: [
+				{
+					id: 'call_4',
+					type: 'function',
+					function: { name: 'lookup', arguments: '{"q":"hourly"}' }
+				}
+			]
+		}
+	]);
+	assert.deepEqual(result, { content: 'All done', toolCalls: [] });
+	assert.equal(calls.length, 1);
+	assert.deepEqual(JSON.parse(calls[0].init.body).messages, [
+		{ role: 'user', content: 'What is the weather?' },
+		{
+			role: 'assistant',
+			content: '',
+			tool_calls: [
+				{
+					id: 'call_1',
+					type: 'function',
+					function: { name: 'lookup', arguments: '{"q":"weather"}' }
+				}
+			]
+		},
+		{ role: 'tool', content: '{"temp":72}', tool_call_id: 'call_1' },
+		{
+			role: 'assistant',
+			content: '',
+			tool_calls: [
+				{
+					id: 'call_2',
+					type: 'function',
+					function: { name: 'lookup', arguments: '{"q":"tomorrow"}' }
+				}
+			]
+		},
+		{ role: 'tool', content: '', tool_call_id: 'call_2' },
+		{
+			role: 'assistant',
+			content: '',
+			tool_calls: [
+				{
+					id: 'call_3',
+					type: 'function',
+					function: { name: 'lookup', arguments: '{"q":"weekend"}' }
+				}
+			]
+		},
+		{
+			role: 'assistant',
+			content: 'Let me check',
+			tool_calls: [
+				{
+					id: 'call_4',
+					type: 'function',
+					function: { name: 'lookup', arguments: '{"q":"hourly"}' }
+				}
+			]
+		}
+	]);
+	assert.equal(calls[0].init.body.includes(privateText), false);
+});
+
+test('invalid tool messages and assistant tool_calls are rejected before any request', async () => {
+	const { api, calls } = fixture(async () => chatResponse('never sent'));
+	const validCall = {
+		id: 'call_1',
+		type: 'function',
+		function: { name: 'lookup', arguments: '{"q":"x"}' }
+	};
+	for (const invalid of [
+		[{ role: 'tool', content: 'result' }],
+		[{ role: 'tool', tool_call_id: 123, content: 'result' }],
+		[{ role: 'tool', tool_call_id: '', content: 'result' }],
+		[{ role: 'tool', tool_call_id: '   ', content: 'result' }],
+		[{ role: 'tool', tool_call_id: null, content: 'result' }],
+		[{ role: 'tool', tool_call_id: 'call_1' }],
+		[{ role: 'tool', tool_call_id: 'call_1', content: null }],
+		[{ role: 'tool', tool_call_id: 'call_1', content: 123 }],
+		[{ role: 'tool', tool_call_id: 'call_1', content: [{ type: 'text', text: 'x' }] }],
+		[{ role: 'tool', tool_call_id: 'call_1', content: 'x'.repeat(100_001) }],
+		[{ role: 'assistant', content: 'hi', tool_calls: 'nope' }],
+		[{ role: 'assistant', content: 'hi', tool_calls: [privateText] }],
+		[{ role: 'assistant', content: 'hi', tool_calls: [null] }],
+		[{ role: 'assistant', content: '', tool_calls: [] }],
+		[{ role: 'assistant', content: null, tool_calls: [validCall] }, { role: 'user', content: '' }],
+		[
+			{
+				role: 'assistant',
+				content: 'hi',
+				tool_calls: [
+					{ type: 'function', function: { name: 'lookup', arguments: '{}' } }
+				]
+			}
+		],
+		[
+			{
+				role: 'assistant',
+				content: 'hi',
+				tool_calls: [
+					{ id: '', type: 'function', function: { name: 'lookup', arguments: '{}' } }
+				]
+			}
+		],
+		[
+			{
+				role: 'assistant',
+				content: 'hi',
+				tool_calls: [{ id: 'call_1', type: 'function', function: { arguments: '{}' } }]
+			}
+		],
+		[
+			{
+				role: 'assistant',
+				content: 'hi',
+				tool_calls: [
+					{ id: 'call_1', type: 'function', function: { name: '', arguments: '{}' } }
+				]
+			}
+		],
+		[
+			{
+				role: 'assistant',
+				content: 'hi',
+				tool_calls: [
+					{ id: 'call_1', type: 'function', function: { name: 42, arguments: '{}' } }
+				]
+			}
+		],
+		[
+			{
+				role: 'assistant',
+				content: 'hi',
+				tool_calls: [
+					{
+						id: 'call_1',
+						type: 'function',
+						function: { name: 'lookup', arguments: { q: 'x' } }
+					}
+				]
+			}
+		],
+		[
+			{
+				role: 'assistant',
+				content: 'hi',
+				tool_calls: [
+					{
+						id: 'call_1',
+						type: 'function',
+						function: { name: 'lookup', arguments: 'x'.repeat(20_001) }
+					}
+				]
+			}
+		],
+		[
+			{
+				role: 'assistant',
+				content: 'hi',
+				tool_calls: [
+					{ id: 'call_1', type: 'function', function: { name: 'lookup' } }
+				]
+			}
+		],
+		[{ role: 'assistant', content: null }],
+		[{ role: 'assistant' }]
+	]) {
+		await assert.rejects(
+			api.requestAIChatTurn(connection, invalid, sampleTools),
+			safeError(/user or assistant messages/)
+		);
+	}
+	assert.equal(calls.length, 0);
 });

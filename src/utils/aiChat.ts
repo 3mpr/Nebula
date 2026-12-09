@@ -11,9 +11,42 @@ export type AIMessagePart =
 	| { type: 'text'; text: string }
 	| { type: 'image_url'; image_url: { url: string } };
 
+export type AIMessageToolCall = {
+	id: string;
+	type: 'function';
+	function: { name: string; arguments: string };
+};
+
 export type AIMessage = {
-	role: 'user' | 'assistant';
+	role: 'user' | 'assistant' | 'tool' | 'system';
 	content: string | AIMessagePart[];
+	tool_call_id?: string;
+	tool_calls?: AIMessageToolCall[];
+};
+
+export type AIToolCall = {
+	id: string;
+	name: string;
+	args: Record<string, unknown>;
+};
+
+export type AIChatTurn = {
+	content: string | null;
+	toolCalls: AIToolCall[];
+};
+
+export type AIChatTurnResult = AIChatTurn;
+
+export type AIToolDefinition = {
+	type: 'function';
+	function: {
+		name: string;
+		description?: string;
+		parameters?: Record<string, unknown>;
+		strict?: boolean;
+		[key: string]: unknown;
+	};
+	[key: string]: unknown;
 };
 
 const MAX_IMAGE_DATA_URL_LENGTH = 6_000_000;
@@ -40,6 +73,8 @@ const MAX_MODEL_LENGTH = 256;
 const MAX_MESSAGES = 100;
 const MAX_MESSAGE_LENGTH = 100_000;
 const MAX_CONVERSATION_LENGTH = 500_000;
+const MAX_TOOL_CALL_ARGUMENTS_LENGTH = 20_000;
+const MAX_TOOL_CALLS_PER_TURN = 8;
 const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/;
 
 const ERRORS = {
@@ -48,7 +83,7 @@ const ERRORS = {
 	apiKey: 'Enter a non-empty API key without spaces or control characters.',
 	model: 'Enter a model name of at most 256 characters without control characters.',
 	messages:
-		'Use 1–100 non-empty user or assistant messages, with at most 100,000 characters per message and 500,000 characters total.',
+		'Use 1–100 non-empty user or assistant messages, or valid tool messages, with at most 100,000 characters per message and 500,000 characters total.',
 	proxyUnavailable:
 		'The Wisp proxy client is unavailable. Check your proxy settings and reload.',
 	proxyReady:
@@ -157,6 +192,35 @@ function modelName(value: unknown): string | undefined {
 	return value.trim() || undefined;
 }
 
+function sanitizeMessageToolCalls(value: unknown): AIMessageToolCall[] | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (!Array.isArray(value)) throw new AIChatError(ERRORS.messages);
+	if (value.length === 0) return undefined;
+	return value.map(entry => {
+		if (!isRecord(entry)) throw new AIChatError(ERRORS.messages);
+		if (typeof entry.id !== 'string' || !entry.id.trim()) {
+			throw new AIChatError(ERRORS.messages);
+		}
+		const fn = entry.function;
+		if (!isRecord(fn)) throw new AIChatError(ERRORS.messages);
+		if (typeof fn.name !== 'string' || !fn.name.trim()) {
+			throw new AIChatError(ERRORS.messages);
+		}
+		if (
+			typeof fn.arguments !== 'string' ||
+			fn.arguments.length > MAX_TOOL_CALL_ARGUMENTS_LENGTH
+		) {
+			throw new AIChatError(ERRORS.messages);
+		}
+		const sanitized: AIMessageToolCall = {
+			id: entry.id,
+			type: 'function',
+			function: { name: fn.name, arguments: fn.arguments }
+		};
+		return sanitized;
+	});
+}
+
 function validateMessages(messages: AIMessage[]): AIMessage[] {
 	if (
 		!Array.isArray(messages) ||
@@ -168,43 +232,96 @@ function validateMessages(messages: AIMessage[]): AIMessage[] {
 	let totalLength = 0;
 	const validated: AIMessage[] = [];
 	for (const message of messages) {
-		if (!isRecord(message) || (message.role !== 'user' && message.role !== 'assistant')) {
+		if (
+			!isRecord(message) ||
+			(message.role !== 'user' && message.role !== 'assistant' && message.role !== 'tool' && message.role !== 'system')
+		) {
 			throw new AIChatError(ERRORS.messages);
 		}
+		const raw = message as Record<string, unknown>;
+		if (message.role === 'system') {
+			// Only first-party code may add system messages (agent framing);
+			// they are rebuilt stripped like every other role.
+			if (typeof raw.content !== 'string' || !raw.content.trim() || raw.content.length > MAX_MESSAGE_LENGTH) {
+				throw new AIChatError(ERRORS.messages);
+			}
+			totalLength += raw.content.length;
+			if (totalLength > MAX_CONVERSATION_LENGTH) {
+				throw new AIChatError(ERRORS.messages);
+			}
+			validated.push({ role: 'system', content: raw.content });
+			continue;
+		}
+		if (message.role === 'tool') {
+			if (typeof raw.tool_call_id !== 'string' || !raw.tool_call_id.trim()) {
+				throw new AIChatError(ERRORS.messages);
+			}
+			// Tool results are strings, and an empty result string is valid.
+			if (typeof raw.content !== 'string' || raw.content.length > MAX_MESSAGE_LENGTH) {
+				throw new AIChatError(ERRORS.messages);
+			}
+			totalLength += raw.content.length;
+			if (totalLength > MAX_CONVERSATION_LENGTH) {
+				throw new AIChatError(ERRORS.messages);
+			}
+			// Never forward arbitrary properties supplied on a message object.
+			validated.push({
+				role: 'tool',
+				content: raw.content,
+				tool_call_id: raw.tool_call_id
+			});
+			continue;
+		}
+		// tool_calls is recognised (and validated) only on assistant messages;
+		// on other roles it is stripped like every other unknown property.
+		const toolCalls =
+			message.role === 'assistant' ? sanitizeMessageToolCalls(raw.tool_calls) : undefined;
+		const hasToolCalls = toolCalls !== undefined && toolCalls.length > 0;
 		let content: AIMessage['content'];
 		let textLength = 0;
-		if (typeof message.content === 'string') {
-			if (!message.content.trim() || message.content.length > MAX_MESSAGE_LENGTH) {
+		if (typeof raw.content === 'string') {
+			if (raw.content.length > MAX_MESSAGE_LENGTH) {
 				throw new AIChatError(ERRORS.messages);
 			}
-			content = message.content;
-			textLength = message.content.length;
-		} else if (Array.isArray(message.content)) {
-			const parts: AIMessagePart[] = [];
-			let images = 0;
-			for (const part of message.content) {
-				if (!isRecord(part)) throw new AIChatError(ERRORS.messages);
-				if (part.type === 'text' && typeof part.text === 'string') {
-					if (part.text.length > MAX_MESSAGE_LENGTH) throw new AIChatError(ERRORS.messages);
-					parts.push({ type: 'text', text: part.text });
-					textLength += part.text.length;
-				} else if (
-					part.type === 'image_url' &&
-					isRecord(part.image_url) &&
-					typeof part.image_url.url === 'string' &&
-					part.image_url.url.length <= MAX_IMAGE_DATA_URL_LENGTH &&
-					IMAGE_DATA_URL.test(part.image_url.url)
-				) {
-					parts.push({ type: 'image_url', image_url: { url: part.image_url.url } });
-					images += 1;
-				} else {
+			if (!raw.content.trim()) {
+				if (!hasToolCalls) throw new AIChatError(ERRORS.messages);
+				content = '';
+			} else {
+				content = raw.content;
+				textLength = raw.content.length;
+			}
+		} else if (Array.isArray(raw.content)) {
+			if (hasToolCalls && raw.content.length === 0) {
+				content = '';
+			} else {
+				const parts: AIMessagePart[] = [];
+				let images = 0;
+				for (const part of raw.content) {
+					if (!isRecord(part)) throw new AIChatError(ERRORS.messages);
+					if (part.type === 'text' && typeof part.text === 'string') {
+						if (part.text.length > MAX_MESSAGE_LENGTH) throw new AIChatError(ERRORS.messages);
+						parts.push({ type: 'text', text: part.text });
+						textLength += part.text.length;
+					} else if (
+						part.type === 'image_url' &&
+						isRecord(part.image_url) &&
+						typeof part.image_url.url === 'string' &&
+						part.image_url.url.length <= MAX_IMAGE_DATA_URL_LENGTH &&
+						IMAGE_DATA_URL.test(part.image_url.url)
+					) {
+						parts.push({ type: 'image_url', image_url: { url: part.image_url.url } });
+						images += 1;
+					} else {
+						throw new AIChatError(ERRORS.messages);
+					}
+				}
+				if (parts.length === 0 || images > MAX_IMAGES_PER_MESSAGE || (textLength === 0 && images === 0)) {
 					throw new AIChatError(ERRORS.messages);
 				}
+				content = parts;
 			}
-			if (parts.length === 0 || images > MAX_IMAGES_PER_MESSAGE || (textLength === 0 && images === 0)) {
-				throw new AIChatError(ERRORS.messages);
-			}
-			content = parts;
+		} else if (hasToolCalls && (raw.content === null || raw.content === undefined)) {
+			content = '';
 		} else {
 			throw new AIChatError(ERRORS.messages);
 		}
@@ -214,7 +331,11 @@ function validateMessages(messages: AIMessage[]): AIMessage[] {
 		}
 		// Never forward arbitrary properties such as tools, a second key, or
 		// provider-specific instructions supplied on a message object.
-		validated.push({ role: message.role, content });
+		if (hasToolCalls) {
+			validated.push({ role: message.role, content, tool_calls: toolCalls });
+		} else {
+			validated.push({ role: message.role, content });
+		}
 	}
 	return validated;
 }
@@ -410,21 +531,23 @@ function parseModels(value: unknown): string[] {
 	return [...names];
 }
 
-function parseChat(value: unknown): string {
-	if (
-		!isRecord(value) ||
-		!Array.isArray(value.choices) ||
-		!isRecord(value.choices[0]) ||
-		!isRecord(value.choices[0].message)
-	) {
+function chatMessage(value: unknown): Record<string, unknown> {
+	if (!isRecord(value) || !Array.isArray(value.choices)) {
 		throw new AIChatError(ERRORS.invalidChat);
 	}
-	const content = value.choices[0].message.content;
-	let text: string;
+	const first: unknown = value.choices[0];
+	if (!isRecord(first) || !isRecord(first.message)) {
+		throw new AIChatError(ERRORS.invalidChat);
+	}
+	return first.message;
+}
+
+function parseChatContent(content: unknown): string {
 	if (typeof content === 'string') {
-		text = content;
-	} else if (Array.isArray(content) && content.length <= 1000) {
-		text = content
+		return content;
+	}
+	if (Array.isArray(content) && content.length <= 1000) {
+		return content
 			.map(part => {
 				if (
 					!isRecord(part) ||
@@ -436,11 +559,65 @@ function parseChat(value: unknown): string {
 				return part.text;
 			})
 			.join('');
-	} else {
+	}
+	throw new AIChatError(ERRORS.invalidChat);
+}
+
+function parseResponseToolCalls(value: unknown): AIToolCall[] {
+	if (!Array.isArray(value)) return [];
+	const calls: AIToolCall[] = [];
+	value.forEach((entry, index) => {
+		if (!isRecord(entry)) return;
+		const fn = entry.function;
+		if (!isRecord(fn)) return;
+		if (typeof fn.name !== 'string' || !fn.name.trim()) return;
+		const id =
+			typeof entry.id === 'string' && entry.id.trim()
+				? entry.id
+				: `call_generated_${index}`;
+		let args: Record<string, unknown> = {};
+		if (typeof fn.arguments === 'string') {
+			try {
+				const parsed: unknown = JSON.parse(fn.arguments);
+				if (isRecord(parsed)) args = parsed;
+			} catch {
+				args = {};
+			}
+		} else if (isRecord(fn.arguments)) {
+			args = fn.arguments;
+		}
+		calls.push({ id, name: fn.name, args });
+	});
+	// Bound approval prompts per turn: a provider/page must not force
+	// dozens of sequential approval dialogs in one response.
+	return calls.slice(0, MAX_TOOL_CALLS_PER_TURN);
+}
+
+function parseChatTurn(value: unknown): AIChatTurn {
+	const message = chatMessage(value);
+	const toolCalls = parseResponseToolCalls(message.tool_calls);
+	let text = '';
+	let malformedContent = false;
+	try {
+		text = parseChatContent(message.content);
+	} catch {
+		// A tool-call turn may carry no usable text content at all.
+		malformedContent = true;
+	}
+	const content = !malformedContent && text.trim() ? text : null;
+	if (!content && toolCalls.length === 0) {
 		throw new AIChatError(ERRORS.invalidChat);
 	}
-	if (!text.trim()) throw new AIChatError(ERRORS.invalidChat);
-	return text;
+	return { content, toolCalls };
+}
+
+function isAbortSignalLike(value: unknown): value is AbortSignal {
+	return (
+		typeof value === 'object' &&
+		value !== null &&
+		'aborted' in value &&
+		typeof (value as { addEventListener?: unknown }).addEventListener === 'function'
+	);
 }
 
 function timeoutOption(value: number | undefined, fallback: number): number {
@@ -544,6 +721,29 @@ export function createAIChatClient(options: AIChatClientOptions = {}) {
 		}
 	}
 
+	async function requestChatTurn(
+		connection: AIConnection,
+		messages: AIMessage[],
+		tools: readonly unknown[] | null | undefined,
+		signal: AbortSignal | undefined
+	): Promise<AIChatTurn> {
+		checkAbort(signal);
+		const validated = validateConnection(connection);
+		const model = modelName(connection.model);
+		if (!model) throw new AIChatError(ERRORS.model);
+		const payload: Record<string, unknown> = {
+			model,
+			messages: validateMessages(messages),
+			stream: false
+		};
+		if (Array.isArray(tools) && tools.length > 0) {
+			payload.tools = tools;
+			payload.tool_choice = 'auto';
+		}
+		const body = JSON.stringify(payload);
+		return requestJson(validated, 'chat/completions', body, signal, parseChatTurn);
+	}
+
 	return {
 		async fetchAIModels(
 			connection: Pick<AIConnection, 'baseUrl' | 'apiKey'>,
@@ -561,18 +761,49 @@ export function createAIChatClient(options: AIChatClientOptions = {}) {
 		async requestAIChat(
 			connection: AIConnection,
 			messages: AIMessage[],
-			signal?: AbortSignal
+			signal?: AbortSignal,
+			tools?: readonly unknown[] | null
 		): Promise<string> {
-			checkAbort(signal);
-			const validated = validateConnection(connection);
-			const model = modelName(connection.model);
-			if (!model) throw new AIChatError(ERRORS.model);
-			const body = JSON.stringify({
-				model,
-				messages: validateMessages(messages),
-				stream: false
-			});
-			return requestJson(validated, 'chat/completions', body, signal, parseChat);
+			// Tolerate tools passed in the signal position by untyped callers.
+			let effectiveSignal: unknown = signal;
+			let effectiveTools: unknown = tools;
+			if (Array.isArray(effectiveSignal)) {
+				const maybeTools = effectiveSignal;
+				if (isAbortSignalLike(effectiveTools)) {
+					effectiveSignal = effectiveTools;
+					effectiveTools = maybeTools;
+				} else if (effectiveTools === undefined) {
+					effectiveTools = maybeTools;
+					effectiveSignal = undefined;
+				}
+			}
+			const turn = await requestChatTurn(
+				connection,
+				messages,
+				effectiveTools as readonly unknown[] | null | undefined,
+				effectiveSignal as AbortSignal | undefined
+			);
+			return turn.content ?? '';
+		},
+		async requestAIChatTurn(
+			connection: AIConnection,
+			messages: AIMessage[],
+			tools?: readonly unknown[] | AbortSignal | null,
+			signal?: AbortSignal
+		): Promise<AIChatTurn> {
+			// Tolerate a signal passed in the tools position by untyped callers.
+			let effectiveTools: unknown = tools;
+			let effectiveSignal: unknown = signal;
+			if (isAbortSignalLike(effectiveTools)) {
+				if (effectiveSignal === undefined) effectiveSignal = effectiveTools;
+				effectiveTools = undefined;
+			}
+			return requestChatTurn(
+				connection,
+				messages,
+				effectiveTools as readonly unknown[] | null | undefined,
+				effectiveSignal as AbortSignal | undefined
+			);
 		}
 	};
 }
@@ -589,7 +820,17 @@ export async function fetchAIModels(
 export async function requestAIChat(
 	connection: AIConnection,
 	messages: AIMessage[],
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	tools?: readonly unknown[] | null
 ): Promise<string> {
-	return defaultClient.requestAIChat(connection, messages, signal);
+	return defaultClient.requestAIChat(connection, messages, signal, tools);
+}
+
+export async function requestAIChatTurn(
+	connection: AIConnection,
+	messages: AIMessage[],
+	tools?: readonly unknown[] | AbortSignal | null,
+	signal?: AbortSignal
+): Promise<AIChatTurn> {
+	return defaultClient.requestAIChatTurn(connection, messages, tools, signal);
 }
