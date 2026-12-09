@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Generated from the matching compressed SVG source by Nebula's static format builder. Do not edit by hand. --><svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" style="position: fixed; top: 0; left: 0;">
+<!-- Generated from the matching compressed SVG source by Superfission's static format builder. Do not edit by hand. --><svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" style="position: fixed; top: 0; left: 0;">
   <style><![CDATA[]]></style>
   <foreignObject x="0" y="0" width="100%" height="100%">
     <body xmlns="http://www.w3.org/1999/xhtml" class="min-h-full bg-primary font-roboto text-text-color antialiased">
@@ -151,7 +151,7 @@ try {
   var b = d.querySelector("body");
 
   function loadModules() {
-    var mods = [{"src":"../../_astro/Loader.astro_astro_type_script_index_0_lang.D9q4oYzU.js","co":false},{"src":"../../_astro/ClientRouter.astro_astro_type_script_index_0_lang.Wy4CtXGu.js","co":false},{"src":"../../_astro/AIChat.astro_astro_type_script_index_0_lang.hOPlUDWm.js","co":false},{"src":"../../_astro/MobileNavigation.astro_astro_type_script_index_0_lang.B-0FxDcu.js","co":false}];
+    var mods = [{"src":"../../_astro/Loader.astro_astro_type_script_index_0_lang.BnKHliw-.js","co":false},{"src":"../../_astro/ClientRouter.astro_astro_type_script_index_0_lang.Wy4CtXGu.js","co":false},{"src":"../../_astro/AIChat.astro_astro_type_script_index_0_lang.hOPlUDWm.js","co":false},{"src":"../../_astro/MobileNavigation.astro_astro_type_script_index_0_lang.B-0FxDcu.js","co":false}];
     var remaining = mods.length;
     mods.forEach(function(m) {
       var s = d.createElementNS(ns, "script");
