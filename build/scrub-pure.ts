@@ -113,9 +113,16 @@ export function protectLiterals(text: string): {
   let guarded = text;
   for (const literal of NEBULA_PROTECTED_LITERALS) {
     if (!guarded.includes(literal)) continue;
+    // Protect display labels, not substrings of identifiers or asset paths.
+    // Otherwise values.Epoxy123.js can be renamed on disk while its guarded
+    // import stays unchanged. A following extension is part of the path too.
+    const pattern = new RegExp(
+      `(?<![\\w./\\\\%-])${escapeRegex(literal)}(?![\\w/\\\\%-]|\\.[\\w])`,
+      'g',
+    );
     const marker = `__PROTECTED_LITERAL_${items.length}__`;
     items.push({ marker, value: literal });
-    guarded = guarded.split(literal).join(marker);
+    guarded = guarded.replace(pattern, marker);
   }
   return {
     guarded,

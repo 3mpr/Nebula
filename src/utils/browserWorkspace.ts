@@ -17,6 +17,12 @@ interface BrowserTab {
 }
 
 const STORAGE_KEY = "browserWorkspace";
+const REQUIRED_ELEMENTS = [
+    "[data-tabs]", "[data-address-form]", "[data-address]", '[data-action="bookmark"]',
+    '[data-action="bookmarks"]', '[data-action="history"]', "[data-status]", "[data-network]",
+    "[data-restore]", "[data-library]", "[data-library-title]", "[data-filter]",
+    "[data-save-visits]", "[data-import]", "[data-library-items]", "[data-stage]", "[data-empty]",
+];
 
 export function defineBrowserWorkspace(): void {
     if (customElements.get("nebula-browser")) return;
@@ -27,7 +33,7 @@ export function defineBrowserWorkspace(): void {
         private data: BrowserData = readBrowserData(null);
         private restorable: SavedPage[] = [];
         private library: "bookmarks" | "history" = "bookmarks";
-        private events = new AbortController();
+        private events?: AbortController;
         private interval?: ReturnType<typeof setInterval>;
         private pendingPersist?: string;
         private persisting = false;
@@ -37,25 +43,57 @@ export function defineBrowserWorkspace(): void {
         }
 
         connectedCallback(): void {
+            if (!this.isConnected || this.events) return;
             this.events = new AbortController();
-            void this.start();
+            void this.start(this.events.signal);
         }
 
         disconnectedCallback(): void {
-            this.events.abort();
+            this.events?.abort();
+            this.events = undefined;
             clearInterval(this.interval);
+            this.interval = undefined;
             for (const tab of this.tabs) this.dispose(tab);
             this.tabs = [];
+            this.activeId = "";
         }
 
-        private async start(): Promise<void> {
-            const signal = this.events.signal;
+        private current(signal: AbortSignal): boolean {
+            return this.isConnected && this.events?.signal === signal && !signal.aborted;
+        }
+
+        private waitForElements(signal: AbortSignal): Promise<boolean> {
+            const complete = () => REQUIRED_ELEMENTS.every((selector) => this.querySelector(selector));
+            if (!this.current(signal)) return Promise.resolve(false);
+            if (complete()) return Promise.resolve(true);
+            // A defined custom element can connect before the parser (or a
+            // client-side navigation) has inserted its light-DOM children.
+            return new Promise((resolve) => {
+                const finish = (ready: boolean) => {
+                    observer.disconnect();
+                    signal.removeEventListener("abort", abort);
+                    resolve(ready);
+                };
+                const observer = new MutationObserver(() => {
+                    if (complete()) finish(true);
+                });
+                const abort = () => finish(false);
+                observer.observe(this, { childList: true, subtree: true });
+                signal.addEventListener("abort", abort, { once: true });
+            });
+        }
+
+        private async start(signal: AbortSignal): Promise<void> {
+            let data = readBrowserData(null);
+            let storageUnavailable = false;
             try {
-                this.data = readBrowserData(await defaultStore.getVal(STORAGE_KEY));
+                data = readBrowserData(await defaultStore.getVal(STORAGE_KEY));
             } catch {
-                this.status("Device storage is unavailable. This workspace can still browse without saving.");
+                storageUnavailable = true;
             }
-            if (signal.aborted) return;
+            if (!await this.waitForElements(signal) || !this.current(signal)) return;
+            this.data = data;
+            if (storageUnavailable) this.status("Device storage is unavailable. This workspace can still browse without saving.");
             this.restorable = [...this.data.session];
             this.element("[data-restore]").hidden = this.restorable.length === 0;
             this.element<HTMLInputElement>("[data-save-visits]").checked = this.data.saveVisits;
@@ -103,7 +141,8 @@ export function defineBrowserWorkspace(): void {
         }
 
         private status(message: string): void {
-            this.element("[data-status]").textContent = message;
+            const status = this.querySelector<HTMLElement>("[data-status]");
+            if (status) status.textContent = message;
         }
 
         private network(): void {
@@ -190,17 +229,20 @@ export function defineBrowserWorkspace(): void {
         }
 
         private async navigate(input: string, target = this.active()): Promise<void> {
-            if (!target) return;
+            const signal = this.events?.signal;
+            if (!target || !signal || !this.current(signal) || !this.tabs.includes(target)) return;
             const attempt = ++target.attempt;
+            const current = () => this.current(signal) && target.attempt === attempt && this.tabs.includes(target);
             try {
                 // Explicit web URLs do not depend on the search-engine preference.
                 const direct = webUrl(input.trim());
                 const engine = direct ? null : await defaultStore.getVal(SettingsVals.proxy.searchEngine).catch(() => null);
+                if (!current()) return;
                 const template = engine && Object.prototype.hasOwnProperty.call(SearchEngines, engine) ? SearchEngines[engine] : SearchEngines.ddg;
                 const url = direct ?? resolveAddress(input, template);
                 this.status("Connecting…");
                 const controller = await this.runtime();
-                if (!this.isConnected || target.attempt !== attempt || !this.tabs.includes(target)) return;
+                if (!current()) return;
                 if (!target.iframe) {
                     const iframe = document.createElement("iframe");
                     iframe.title = "Proxied web page";
@@ -209,9 +251,10 @@ export function defineBrowserWorkspace(): void {
                     target.iframe = iframe;
                     target.frame = controller.createFrame(iframe);
                     iframe.addEventListener("load", () => {
+                        if (!this.current(signal) || !this.tabs.includes(target)) return;
                         this.syncFrame(target);
                         if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
-                    }, { signal: this.events.signal });
+                    }, { signal });
                     this.element("[data-stage]").append(iframe);
                 }
                 target.url = url;
@@ -220,7 +263,7 @@ export function defineBrowserWorkspace(): void {
                 this.record(target);
                 this.select(this.activeId);
             } catch (error) {
-                if (this.isConnected && target.attempt === attempt) this.status(error instanceof Error ? error.message : "Could not open this page. Try again.");
+                if (current()) this.status(error instanceof Error ? error.message : "Could not open this page. Try again.");
             }
         }
 
@@ -371,11 +414,14 @@ export function defineBrowserWorkspace(): void {
         }
 
         private async importBookmarks(input: HTMLInputElement): Promise<void> {
+            const signal = this.events?.signal;
+            if (!signal || !this.current(signal)) return;
             try {
                 const file = input.files?.[0];
                 if (!file) return;
                 if (file.size > 1_000_000) throw new Error("Choose a bookmark JSON file smaller than 1 MB.");
                 const value = JSON.parse(await file.text());
+                if (!this.current(signal)) return;
                 if (!value || value.version !== 1 || !Array.isArray(value.bookmarks)) throw new Error("This is not a supported Nebula bookmark export.");
                 const imported = savedPages(value.bookmarks, MAX_BOOKMARKS);
                 if (!imported.length) throw new Error("No valid HTTP(S) bookmarks were found in this file.");
@@ -385,7 +431,7 @@ export function defineBrowserWorkspace(): void {
                 this.renderLibrary();
                 this.status(`Bookmarks imported. ${this.data.bookmarks.length} saved in total (limit ${MAX_BOOKMARKS}).`);
             } catch (error) {
-                this.status(error instanceof Error ? error.message : "Bookmarks could not be imported.");
+                if (this.current(signal)) this.status(error instanceof Error ? error.message : "Bookmarks could not be imported.");
             } finally {
                 input.value = "";
             }

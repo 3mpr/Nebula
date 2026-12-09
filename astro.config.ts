@@ -183,6 +183,19 @@ export default defineConfig({
 		}
 	],
 	vite: {
+		// Static HTML/SVG routes can be rehosted below an arbitrary package path.
+		// Keep dynamic-import preloads relative to their JS chunk, like native
+		// imports, rather than requesting /_astro/* at the host's origin root.
+		// Leave route/HTML bases to the rehosting hooks and server builds alone.
+		experimental: STATIC_BUILD
+			? {
+					renderBuiltUrl(_filename, { hostType, type, ssr }) {
+						if (!ssr && hostType === 'js' && type === 'asset') {
+							return { relative: true };
+						}
+					}
+				}
+			: undefined,
 		css: {
 			postcss: { plugins: [tailwind(), autoprefixer()] }
 		},

@@ -123,6 +123,18 @@ test('converts built app HTML into the SVG foreignObject instead of an iframe ho
 	assert.doesNotMatch(svg, /id="app-frame"/);
 });
 
+test('inline CSS remains XML-safe without changing media queries or string contents', () => {
+	const css = '@media (width<=640px){.home::before{content:"A&B ]]>";}}';
+	const svg = buildStaticSvg(`<html><head><style>${css}</style></head><body><main>Home</main></body></html>`);
+	parseSvg(svg);
+	const dom = new JSDOM(svg, { contentType: 'image/svg+xml' });
+	try {
+		assert.equal(dom.window.document.querySelector('style').textContent, css);
+	} finally {
+		dom.window.close();
+	}
+});
+
 test('selects the localized app entry instead of the root language redirect for static SVG', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'nebula-svg-entry-'));
 	try {
@@ -261,7 +273,7 @@ test('root SVG redirects runtime Astro navigation to explicit SVG files within i
 	try {
 		const controller = (dom.window.controller = { createFrame() {} });
 		const client = (dom.window.client = { fetch() {} });
-		dom.window.eval(svg.match(/<!\[CDATA\[([\s\S]*?)\]\]>/)[1]);
+		dom.window.eval(dom.window.document.querySelector('svg > script').textContent);
 		assert.equal(dom.window.controller, controller);
 		assert.equal(dom.window.client, client);
 		const anchor = dom.window.document.querySelector('a');
@@ -326,7 +338,7 @@ test(
 			runScripts: 'outside-only'
 		});
 		try {
-			dom.window.eval(svg.match(/<!\[CDATA\[([\s\S]*?)\]\]>/)[1]);
+			dom.window.eval(dom.window.document.querySelector('svg > script').textContent);
 			assert.equal(
 				dom.window.__ddxBase,
 				'https://cdn.jsdelivr.net/gh/TwiLabs/n4x8p1kd@bfaf153/'
