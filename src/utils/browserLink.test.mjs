@@ -46,6 +46,9 @@ test('sf:// destinations encode into workspace links for internal pages', () => 
 test('pages embedded in workspace tabs hide the top bar', () => {
 	const layout = readFileSync(new URL('../layouts/Layout.astro', import.meta.url), 'utf8');
 	assert.match(layout, /location\.hash\.includes\('nebula-embed'\)/);
+	assert.match(layout, /sessionStorage\.getItem\('superfission-embed'\)/);
+	assert.match(layout, /astro:after-swap/);
+	assert.match(layout, /superfission-embed/);
 	assert.match(layout, /\.nebula-embedded #navbar/);
 	assert.match(layout, /\.nebula-embedded #mobilenavwrapper/);
 });

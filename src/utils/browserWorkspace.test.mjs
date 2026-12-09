@@ -272,6 +272,9 @@ test("sf:// addresses open internal pages in plain tabs and games proxied", asyn
         assert.equal(app.state.frames.length, 0);
         assert.equal(app.query("iframe").getAttribute("src"), "https://nebula.example/en_US/catalog/?page=1#nebula-embed");
         assert.equal(app.query("[data-address]").value, "sf://catalog");
+        await app.go("sf://settings");
+        assert.equal(app.query("[data-address]").value, "sf://settings");
+        assert.ok([...app.root.querySelectorAll("iframe")].some((f) => /settings\/appearance\/#nebula-embed$/.test(f.getAttribute("src") ?? "")));
         await app.go("sf://evil/");
         assert.match(app.query("[data-status]").textContent, /Unknown Superfission address/);
         assert.equal(app.state.frames.length, 0);

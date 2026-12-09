@@ -76,7 +76,9 @@ const t = useTranslations(lang);
         const button = Elements.exists<HTMLButtonElement>(await vals.next()); 
         const val = Elements.exists<HTMLSelectElement>(await vals.next());
         val.value = await defaultStore.getVal(SettingsVals.tab.ab) || 'a:b';
-        Elements.attachEvent(button, "click", () => {
+        Elements.attachEvent(button, "click", async () => {
+            await defaultStore.setVal(SettingsVals.tab.ab, val.value);
+            try { localStorage.setItem('superfission-blank-seen', '1'); } catch {}
             if (val.value === "a:b") return Settings.tab.ab("https://www.google.com");
             Settings.tab.blob("https://www.google.com");
         });

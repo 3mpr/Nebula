@@ -7,6 +7,8 @@ const tab = {
     ab: (redirect: string) => {
         const win = window.open();
         if (!win) return;
+        // The blank cloak window must never carry the app name.
+        win.document.title = "";
         window.location.replace(redirect);
         const iframe = win.document.createElement("iframe") as HTMLIFrameElement;
         win.document.body.setAttribute('style', 'margin: 0; height: 100vh; width: 100%;');
@@ -22,6 +24,7 @@ const tab = {
         <!DOCTYPE html>
         <html>
             <head>
+                <title></title>
                 <style type="text/css">
                     body, html {
                         margin: 0;
@@ -44,9 +47,11 @@ const tab = {
     },
     cloak: async (cloak: string) => {
         const fElem = document.getElementById("favicon")! as HTMLLinkElement;
+        if (cloak !== "reset") await defaultStore.setVal(SettingsVals.tab.cloak, cloak);
         const c = (title: string, href: string) => {
             document.title = title;
             fElem.href = href;
+            try { localStorage.setItem("superfission-cloak-seen", "1"); } catch {}
         }
         switch (cloak) {
             case "google": {
@@ -98,6 +103,21 @@ async function* initDefaults() {
     yield proxy.wisp(preferredWispServer(await defaultStore.getVal(SettingsVals.proxy.wispServer)));
     const transport = await defaultStore.getVal(SettingsVals.proxy.transport.key);
     yield proxy.transport(transport ? transport as "libcurl" | "epoxy" : "libcurl");
+    // Cloaks apply on the first visit only; afterwards pages load uncloaked.
+    try {
+        const cloak = await defaultStore.getVal(SettingsVals.tab.cloak);
+        if (cloak && cloak !== "default" && !localStorage.getItem("superfission-cloak-seen")) {
+            yield tab.cloak(cloak);
+        }
+        const abMode = await defaultStore.getVal(SettingsVals.tab.ab);
+        if (abMode && !localStorage.getItem("superfission-blank-seen")) {
+            localStorage.setItem("superfission-blank-seen", "1");
+            if (abMode === "blob") tab.blob("https://www.google.com");
+            else tab.ab("https://www.google.com");
+        }
+    } catch {
+        // Storage unavailable: skip first-visit cloaking.
+    }
 }
 
 const Settings = {

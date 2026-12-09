@@ -19,14 +19,14 @@ test("the partner uses its documented OpenAI-compatible API base", () => {
 
 test("AI chat advertises the partnership with a browser-routed link and private key input", async () => {
     const markup = await readFile(new URL("../components/AIChat.astro", import.meta.url), "utf8");
-    assert.match(markup, /Nebula partner/);
+    assert.match(markup, /Superfission partner/);
     assert.match(markup, /Free API keys\./);
     assert.match(markup, /Generous limits\./);
-    assert.match(markup, /Nebula is partnered with/);
+    assert.match(markup, /Superfission is partnered with/);
     assert.match(markup, /href=\{partnerBrowserUrl\(lang\)\}[\s\S]*?target="_blank"[\s\S]*?rel="noopener noreferrer"/);
     assert.match(markup, /data-api-key type="password"/);
     assert.match(markup, /Only use providers and Wisp servers you trust/);
-    assert.match(markup, /Nebula does not save your chats; API providers may retain requests/);
+    assert.match(markup, /Superfission does not save your chats; API providers may retain requests/);
 });
 
 test("AI chat is reachable from desktop and mobile navigation through the browser", async () => {

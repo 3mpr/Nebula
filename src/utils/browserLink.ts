@@ -1,4 +1,4 @@
-// External destinations open through the Nebula browser workspace, which
+// External destinations open through the Superfission browser workspace, which
 // only accepts absolute HTTP(S) URLs (see webUrl in browserData.ts).
 export function browserDestUrl(lang: string, href: string): string {
 	const locale = lang === 'jp' ? 'jp' : 'en_US';

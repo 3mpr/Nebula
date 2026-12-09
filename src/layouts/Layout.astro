@@ -38,7 +38,23 @@ const lang = getLangFromUrl(Astro.url);
     </script>
     {/* Pages embedded in a Superfission browser tab drop their top bar. */}
     <script is:inline>
-      try { if (location.hash.includes('nebula-embed')) document.documentElement.classList.add('nebula-embedded'); } catch {}
+      try {
+        const markEmbedded = () => {
+          let stored = false;
+          try { stored = !!sessionStorage.getItem('superfission-embed'); } catch {}
+          if (location.hash.includes('nebula-embed') || (window.self !== window.top && stored)) {
+            document.documentElement.classList.add('nebula-embedded');
+          }
+        };
+        markEmbedded();
+        document.addEventListener('astro:after-swap', markEmbedded);
+        window.addEventListener('message', (event) => {
+          if (event.origin === location.origin && event.data?.type === 'superfission-embed') {
+            try { sessionStorage.setItem('superfission-embed', '1'); } catch {}
+            markEmbedded();
+          }
+        });
+      } catch {}
     </script>
     <Analytics />
     <link

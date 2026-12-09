@@ -29,6 +29,7 @@ const SF_ROUTES: Record<string, string> = {
     connection: "settings/pr", proxy: "settings/pr", tab: "settings/tab",
     misc: "settings/misc", credits: "settings/credits", browser: "browser",
 };
+const SF_CANONICAL_ROUTES = new Set(Object.values(SF_ROUTES));
 const SF_TITLES: Record<string, string> = {
     "": "Superfission home", ai: "AI chat", games: "Games", catalog: "Catalog",
     "settings/appearance": "Appearance", "settings/pr": "Connection settings",
@@ -519,7 +520,7 @@ export function defineBrowserWorkspace(): void {
                 if (localeIndex < 0) return null;
                 const rest = segments.slice(localeIndex + 1).join("/")
                     .replace(/\/index\.[a-z0-9]+$/i, "");
-                return Object.prototype.hasOwnProperty.call(SF_ROUTES, rest) ? rest : null;
+                return SF_CANONICAL_ROUTES.has(rest) ? rest : null;
             } catch {
                 return null;
             }
@@ -590,6 +591,7 @@ export function defineBrowserWorkspace(): void {
                     target.loading = false;
                     target.failed = false;
                     this.syncFrame(target);
+                    try { iframe.contentWindow?.postMessage({ type: "superfission-embed" }, window.location.origin); } catch {}
                     if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
                 }, { signal });
                 this.element("[data-stage]").append(iframe);
@@ -599,6 +601,7 @@ export function defineBrowserWorkspace(): void {
             target.sfRoute = undefined;
             target.loading = true;
             target.failed = false;
+            try { sessionStorage.setItem("superfission-embed", "1"); } catch {}
             target.iframe.src = this.firstPartySrc(url);
             this.record(target);
             this.select(target.id);
@@ -790,7 +793,7 @@ export function defineBrowserWorkspace(): void {
                 if (file.size > 1_000_000) throw new Error("Choose a bookmark JSON file smaller than 1 MB.");
                 const value = JSON.parse(await file.text());
                 if (!this.current(signal)) return;
-                if (!value || value.version !== 1 || !Array.isArray(value.bookmarks)) throw new Error("This is not a supported Nebula bookmark export.");
+                if (!value || value.version !== 1 || !Array.isArray(value.bookmarks)) throw new Error("This is not a supported Superfission bookmark export.");
                 const imported = savedPages(value.bookmarks, MAX_BOOKMARKS);
                 if (!imported.length) throw new Error("No valid HTTP(S) bookmarks were found in this file.");
                 this.data.bookmarks = savedPages([...this.data.bookmarks, ...imported], MAX_BOOKMARKS);
