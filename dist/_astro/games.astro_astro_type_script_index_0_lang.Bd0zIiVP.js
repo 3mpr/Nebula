@@ -1,0 +1,1 @@
+import{t as e}from"./events.DQzF5sQx.js";new e({events:{"astro:page-load":()=>{const e=document.getElementById("games-browser-link");e&&window.location.replace(e.href)}},logging:!1}).bind();
