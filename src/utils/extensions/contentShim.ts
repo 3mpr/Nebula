@@ -13,6 +13,14 @@
  * - Host-to-content messages: { kind: "runtime-message", id?, payload },
  *   where payload is the message (or { message, sender }). sendResponse
  *   posts a "reply" correlated by the host id when one is present.
+ * - Ports: runtime.connect() posts kind "port-connect" with payload
+ *   { name, portId }; the host assigns the peer port and replies with kind
+ *   "port-connected", payload { portId, peerPortId }. Port traffic uses
+ *   kinds "port-message" ({ portId, peerPortId, localPortId, message }) and
+ *   "port-disconnect" ({ portId, peerPortId, localPortId }); messages queued
+ *   before the peer is assigned flush on "port-connected". A host-delivered
+ *   "port-connect" ({ portId, name, sender }) creates an inbound port and
+ *   fires runtime.onConnect listeners.
  */
 export const EXT_MESSAGE_NS = "superfission-ext";
 
@@ -35,6 +43,10 @@ export function contentScriptShimSource(extId: string): string {
   var pending = new Map();
   var pendingIncoming = new Map();
   var listeners = [];
+  var portsById = new Map();
+  var portsByPeerId = new Map();
+  var connectListeners = [];
+  var sentPortIds = new Set();
   var seq = 0;
   function nextId() {
     seq += 1;
@@ -203,6 +215,438 @@ export function contentScriptShimSource(extId: string): string {
       }
     };
   }
+  function listenerRegistry(list) {
+    return {
+      addListener: function (listener) {
+        if (typeof listener === 'function' && list.indexOf(listener) === -1) list.push(listener);
+      },
+      removeListener: function (listener) {
+        var index = list.indexOf(listener);
+        if (index >= 0) list.splice(index, 1);
+      },
+      hasListener: function (listener) {
+        return list.indexOf(listener) >= 0;
+      }
+    };
+  }
+  var runtimeOnConnect = listenerRegistry(connectListeners);
+  function normalizePortSender(value, fallbackId) {
+    var fallback = fallbackId || EXT_ID;
+    if (typeof value === 'string' && value) return { id: value };
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      var out = {};
+      Object.keys(value).forEach(function (key) {
+        out[key] = value[key];
+      });
+      if (!out.id) out.id = out.extId || out.extensionId || fallback;
+      return out;
+    }
+    return { id: fallback };
+  }
+  function trackSentPortId(id) {
+    if (id === undefined || id === null) return;
+    sentPortIds.add(id);
+    if (sentPortIds.size > 512) {
+      var oldest = sentPortIds.values().next();
+      if (oldest && !oldest.done) sentPortIds.delete(oldest.value);
+    }
+  }
+  function postPortEnvelope(kind, payload, preferredId) {
+    var id = preferredId || nextId();
+    trackSentPortId(id);
+    try {
+      postToHost({ ns: NS, extId: EXT_ID, kind: kind, id: id, payload: payload });
+    } catch (e) {}
+    return id;
+  }
+  function portWirePayload(record, message, includeMessage) {
+    var peerId = record.peerPortId || record.localPortId;
+    var payload = { portId: peerId, peerPortId: peerId, localPortId: record.localPortId };
+    if (includeMessage) payload.message = message;
+    return payload;
+  }
+  function registerPort(record) {
+    if (record.localPortId) portsById.set(record.localPortId, record);
+    if (record.peerPortId) portsByPeerId.set(String(record.peerPortId), record);
+  }
+  function unregisterPort(record) {
+    if (portsById.get(record.localPortId) === record) portsById.delete(record.localPortId);
+    if (
+      record.peerPortId &&
+      portsByPeerId.get(String(record.peerPortId)) === record
+    ) {
+      portsByPeerId.delete(String(record.peerPortId));
+    }
+  }
+  function sendPortMessageNow(record, message) {
+    postPortEnvelope('port-message', portWirePayload(record, message, true));
+  }
+  function flushPortQueue(record) {
+    if (record.disconnected || !record.peerPortId) return;
+    while (record.pendingQueue.length > 0) {
+      var queued = record.pendingQueue.shift();
+      sendPortMessageNow(record, queued);
+    }
+  }
+  function postPortMessage(record, message) {
+    if (record.disconnected) {
+      var rejected = Promise.reject(new Error('Attempting to use a disconnected port object'));
+      rejected.catch(function () {});
+      return rejected;
+    }
+    if (record.peerPortId) {
+      sendPortMessageNow(record, message);
+    } else {
+      record.pendingQueue.push(message);
+    }
+    return Promise.resolve(undefined);
+  }
+  function firePortDisconnect(record) {
+    if (record.disconnectFired) return false;
+    record.disconnectFired = true;
+    record.disconnected = true;
+    record.pendingQueue.length = 0;
+    unregisterPort(record);
+    var snapshot = record.disconnectListeners.slice();
+    for (var i = 0; i < snapshot.length; i += 1) {
+      try {
+        snapshot[i](record.port);
+      } catch (e) {}
+    }
+    return true;
+  }
+  function disconnectLocalPort(record) {
+    if (!record || record.disconnected) return;
+    var payload = portWirePayload(record, undefined, false);
+    if (firePortDisconnect(record)) {
+      postPortEnvelope('port-disconnect', payload);
+    }
+  }
+  function createPortRecord(options) {
+    var sender = normalizePortSender(options.sender, options.targetExtId || EXT_ID);
+    var record = {
+      localPortId: options.portId || nextId(),
+      peerPortId: options.peerPortId || null,
+      name: typeof options.name === 'string' ? options.name : '',
+      targetExtId: options.targetExtId || EXT_ID,
+      connectId: options.connectId || null,
+      inbound: !!options.inbound,
+      disconnected: false,
+      disconnectFired: false,
+      pendingQueue: [],
+      messageListeners: [],
+      disconnectListeners: [],
+      sender: sender,
+      port: null
+    };
+    var port = {
+      name: record.name,
+      id: sender.id,
+      sender: sender,
+      portId: record.localPortId,
+      localPortId: record.localPortId,
+      peerPortId: record.peerPortId,
+      onMessage: listenerRegistry(record.messageListeners),
+      onDisconnect: listenerRegistry(record.disconnectListeners),
+      postMessage: function (message) {
+        return postPortMessage(record, message);
+      },
+      disconnect: function () {
+        disconnectLocalPort(record);
+      }
+    };
+    record.port = port;
+    registerPort(record);
+    return record;
+  }
+  function bindPortPeer(record, peerPortId) {
+    if (!record || record.disconnected) return false;
+    if (peerPortId === undefined || peerPortId === null || peerPortId === '') return false;
+    var peer = String(peerPortId);
+    if (
+      record.peerPortId &&
+      String(record.peerPortId) !== peer &&
+      portsByPeerId.get(String(record.peerPortId)) === record
+    ) {
+      portsByPeerId.delete(String(record.peerPortId));
+    }
+    record.peerPortId = peer;
+    portsByPeerId.set(peer, record);
+    if (record.port) record.port.peerPortId = peer;
+    flushPortQueue(record);
+    return true;
+  }
+  function findPortByKeys(keys) {
+    for (var i = 0; i < keys.length; i += 1) {
+      var key = keys[i];
+      if (key === undefined || key === null || key === '') continue;
+      var record = portsById.get(key) || portsByPeerId.get(key);
+      if (record) return record;
+      var textKey = String(key);
+      if (textKey !== key) {
+        record = portsById.get(textKey) || portsByPeerId.get(textKey);
+        if (record) return record;
+      }
+    }
+    return null;
+  }
+  function findPortByConnectId(id) {
+    if (id === undefined || id === null || id === '') return null;
+    var found = null;
+    portsById.forEach(function (record) {
+      if (!found && record.connectId && String(record.connectId) === String(id)) found = record;
+    });
+    return found;
+  }
+  function soleActivePort() {
+    var found = null;
+    var count = 0;
+    portsById.forEach(function (record) {
+      count += 1;
+      found = record;
+    });
+    return count === 1 ? found : null;
+  }
+  function portPayloadOf(data) {
+    if (data && data.payload && typeof data.payload === 'object') return data.payload;
+    return {};
+  }
+  function portKeysFrom(payload, data) {
+    var extra = data && data.payload !== undefined && data.payload !== null &&
+      typeof data.payload !== 'object'
+      ? [data.payload]
+      : [];
+    return extra.concat([
+      payload.portId,
+      payload.peerPortId,
+      payload.localPortId,
+      payload.peerId,
+      payload.sourcePortId,
+      payload.fromPortId,
+      payload.toPortId,
+      payload.destinationPortId,
+      payload.serverPortId,
+      payload.remotePortId,
+      payload.senderPortId
+    ]);
+  }
+  function hasAnyPortKey(keys) {
+    for (var i = 0; i < keys.length; i += 1) {
+      if (keys[i] !== undefined && keys[i] !== null && keys[i] !== '') return true;
+    }
+    return false;
+  }
+  function handlePortConnected(data) {
+    var payload = portPayloadOf(data);
+    var correlationId =
+      data.responseFor !== undefined && data.responseFor !== null
+        ? data.responseFor
+        : data.requestId !== undefined && data.requestId !== null
+          ? data.requestId
+          : null;
+    var keys = portKeysFrom(payload, data);
+    var record =
+      findPortByConnectId(correlationId) ||
+      findPortByConnectId(data.id) ||
+      findPortByKeys(keys);
+    if (!record && !hasAnyPortKey(keys)) record = soleActivePort();
+    if (!record) return false;
+    if (data.ok === false || (data.error !== undefined && data.error !== null)) {
+      firePortDisconnect(record);
+      return true;
+    }
+    var candidates = [
+      payload.peerPortId,
+      payload.peerId,
+      payload.remotePortId,
+      payload.serverPortId,
+      payload.portId,
+      payload.toPortId,
+      payload.destinationPortId
+    ];
+    var peerPortId = null;
+    for (var i = 0; i < candidates.length; i += 1) {
+      var candidate = candidates[i];
+      if (candidate === undefined || candidate === null || candidate === '') continue;
+      if (String(candidate) === String(record.localPortId)) continue;
+      if (record.connectId && String(candidate) === String(record.connectId)) continue;
+      peerPortId = candidate;
+      break;
+    }
+    if (peerPortId !== null) {
+      bindPortPeer(record, peerPortId);
+    } else if (record.peerPortId) {
+      flushPortQueue(record);
+    }
+    return true;
+  }
+  function tryPortConnectedReply(data) {
+    var payload = portPayloadOf(data);
+    var hasBinding =
+      payload.peerPortId !== undefined ||
+      payload.peerId !== undefined ||
+      payload.remotePortId !== undefined ||
+      payload.serverPortId !== undefined ||
+      payload.portId !== undefined;
+    if (!hasBinding) return false;
+    var record =
+      findPortByConnectId(data.responseFor) ||
+      findPortByConnectId(data.requestId) ||
+      findPortByConnectId(data.id);
+    if (!record) return false;
+    return handlePortConnected(data);
+  }
+  function dispatchPortMessage(record, message, senderHint) {
+    if (!record || record.disconnected) return;
+    var sender = senderHint
+      ? normalizePortSender(senderHint, record.sender && record.sender.id)
+      : normalizePortSender(record.sender, EXT_ID);
+    var snapshot = record.messageListeners.slice();
+    for (var i = 0; i < snapshot.length; i += 1) {
+      try {
+        snapshot[i](message, record.port, sender);
+      } catch (e) {}
+    }
+  }
+  function handlePortMessage(data) {
+    var payloadRaw = data ? data.payload : undefined;
+    var payload =
+      payloadRaw && typeof payloadRaw === 'object' && !Array.isArray(payloadRaw) ? payloadRaw : {};
+    var message;
+    if (Object.prototype.hasOwnProperty.call(payload, 'message')) message = payload.message;
+    else if (Object.prototype.hasOwnProperty.call(payload, 'msg')) message = payload.msg;
+    else if (data && Object.prototype.hasOwnProperty.call(data, 'message')) message = data.message;
+    else if (Object.prototype.hasOwnProperty.call(payload, 'data')) message = payload.data;
+    else message = payloadRaw;
+    var keys = portKeysFrom(payload, data);
+    var record = findPortByKeys(keys);
+    if (!record && !hasAnyPortKey(keys)) record = soleActivePort();
+    if (!record || record.disconnected) return false;
+    var senderHint =
+      (payload && payload.sender) ||
+      (data && data.sender) ||
+      (payload && payload.senderId ? { id: payload.senderId } : undefined);
+    dispatchPortMessage(record, message, senderHint);
+    return true;
+  }
+  function handlePortDisconnect(data) {
+    var payload = portPayloadOf(data);
+    var keys = portKeysFrom(payload, data);
+    var record = findPortByKeys(keys);
+    if (!record && !hasAnyPortKey(keys)) record = soleActivePort();
+    if (!record) return false;
+    firePortDisconnect(record);
+    return true;
+  }
+  function handleInboundPortConnect(data) {
+    var payload = portPayloadOf(data);
+    var localValue =
+      payload.portId !== undefined && payload.portId !== null && payload.portId !== ''
+        ? payload.portId
+        : payload.localPortId !== undefined && payload.localPortId !== null && payload.localPortId !== ''
+          ? payload.localPortId
+          : payload.id !== undefined && payload.id !== null && payload.id !== ''
+            ? payload.id
+            : null;
+    var localPortId = localValue !== null ? String(localValue) : nextId();
+    var peerValue =
+      payload.peerPortId || payload.peerId || payload.remotePortId || payload.serverPortId ||
+      payload.fromPortId || payload.sourcePortId || payload.senderPortId || null;
+    var senderValue =
+      payload.sender ||
+      (data && data.sender) ||
+      (payload.senderId ? { id: payload.senderId } : undefined) ||
+      (payload.senderExtId ? { id: payload.senderExtId } : undefined);
+    var record = portsById.get(localPortId) || null;
+    if (record && !record.disconnected) {
+      if (peerValue && String(peerValue) !== localPortId) bindPortPeer(record, peerValue);
+    } else {
+      record = createPortRecord({
+        portId: localPortId,
+        peerPortId: peerValue ? String(peerValue) : localPortId,
+        name: typeof payload.name === 'string' ? payload.name : '',
+        sender: senderValue,
+        targetExtId:
+          payload.targetExtId ||
+          (senderValue && typeof senderValue === 'object' && senderValue.id) ||
+          EXT_ID,
+        inbound: true
+      });
+    }
+    var snapshot = connectListeners.slice();
+    for (var i = 0; i < snapshot.length; i += 1) {
+      try {
+        snapshot[i](record.port);
+      } catch (e) {}
+    }
+    return record;
+  }
+  function handlePortConnectKind(data) {
+    var payload = portPayloadOf(data);
+    var hasPeerBinding =
+      payload.peerPortId !== undefined ||
+      payload.peerId !== undefined ||
+      payload.remotePortId !== undefined ||
+      payload.serverPortId !== undefined;
+    var correlated =
+      findPortByConnectId(data.responseFor) ||
+      findPortByConnectId(data.requestId) ||
+      findPortByConnectId(data.id);
+    var hasCorrelation =
+      data.responseFor !== undefined && data.responseFor !== null
+        ? true
+        : data.requestId !== undefined && data.requestId !== null;
+    if (correlated && (hasPeerBinding || hasCorrelation)) {
+      if (handlePortConnected(data)) return true;
+    }
+    var keyed = findPortByKeys(portKeysFrom(payload, data));
+    if (keyed && hasPeerBinding && !payload.sender && !data.sender) {
+      if (handlePortConnected(data)) return true;
+    }
+    if (data.id !== undefined && data.id !== null && sentPortIds.has(data.id)) return true;
+    handleInboundPortConnect(data);
+    return true;
+  }
+  function portNameFromConnectInfo(info) {
+    if (typeof info === 'string') return info;
+    if (info && typeof info === 'object' && typeof info.name === 'string') return info.name;
+    return '';
+  }
+  function connectPort(firstArg, secondArg) {
+    var targetExtId = EXT_ID;
+    var name = '';
+    var first = arguments.length > 0 ? arguments[0] : undefined;
+    var second = arguments.length > 1 ? arguments[1] : undefined;
+    if (first !== undefined && first !== null) {
+      if (typeof first === 'string') {
+        targetExtId = first;
+        if (second !== undefined && second !== null) name = portNameFromConnectInfo(second);
+      } else if (typeof first === 'object') {
+        name = portNameFromConnectInfo(first);
+      }
+    } else if (second !== undefined && second !== null) {
+      name = portNameFromConnectInfo(second);
+    }
+    if (typeof name !== 'string') name = String(name || '');
+    var portId = nextId();
+    var connectId = nextId();
+    var payload = { name: name, portId: portId };
+    if (targetExtId && targetExtId !== EXT_ID) {
+      payload.targetExtId = targetExtId;
+      payload.extensionId = targetExtId;
+      payload.toExtId = targetExtId;
+      payload.destinationExtId = targetExtId;
+    }
+    var record = createPortRecord({
+      portId: portId,
+      peerPortId: null,
+      name: name,
+      targetExtId: targetExtId,
+      connectId: connectId
+    });
+    postPortEnvelope('port-connect', payload, connectId);
+    return record.port;
+  }
   function dispatchRuntimeMessage(data) {
     var payload = data.payload;
     var message = payload;
@@ -320,13 +764,39 @@ export function contentScriptShimSource(extId: string): string {
     entry.resolve(payload);
   }
   function onWindowMessage(event) {
+    if (event && event.isTrusted === false) return;
     var data = event && event.data;
     if (!data || typeof data !== 'object') return;
     if (data.ns !== NS) return;
     if (data.extId !== undefined && data.extId !== null && data.extId !== EXT_ID) return;
+    var portKind =
+      typeof data.kind === 'string' && data.kind
+        ? data.kind
+        : typeof data.type === 'string'
+          ? data.type
+          : '';
+    if (portKind === 'port-connected') {
+      handlePortConnected(data);
+      return;
+    }
+    if (portKind === 'port-message') {
+      if (data.id !== undefined && data.id !== null && sentPortIds.has(data.id)) return;
+      handlePortMessage(data);
+      return;
+    }
+    if (portKind === 'port-disconnect') {
+      if (data.id !== undefined && data.id !== null && sentPortIds.has(data.id)) return;
+      handlePortDisconnect(data);
+      return;
+    }
+    if (portKind === 'port-connect') {
+      handlePortConnectKind(data);
+      return;
+    }
     // ExtResponse-style replies correlate via responseFor and must never be
     // dispatched as new host messages, even when kind is "runtime-message".
     if (data.responseFor !== undefined && data.responseFor !== null) {
+      if (tryPortConnectedReply(data)) return;
       if (pending.has(data.responseFor)) handleReply(data, data.responseFor);
       return;
     }
@@ -344,6 +814,7 @@ export function contentScriptShimSource(extId: string): string {
       dispatchRuntimeMessage(data);
       return;
     }
+    if (tryPortConnectedReply(data)) return;
     if (data.id === undefined || data.id === null) return;
     if (!isReplyKind(data.kind, event)) return;
     handleReply(data, data.id);
@@ -373,7 +844,10 @@ export function contentScriptShimSource(extId: string): string {
         hasListener: function (listener) {
           return listeners.indexOf(listener) >= 0;
         }
-      }
+      },
+      connect: connectPort,
+      onConnect: runtimeOnConnect,
+      onConnectExternal: runtimeOnConnect
     },
     storage: {
       local: storageArea('local'),

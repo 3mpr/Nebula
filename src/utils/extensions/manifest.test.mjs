@@ -82,24 +82,159 @@ test('minimal MV3 manifest parses; absent optional arrays are undefined', () => 
 	assert.equal(m.action, undefined);
 });
 
-test('MV2 and missing manifest_version are rejected as mv2-unsupported', () => {
-	const mv2 = assertThrowsCode(
-		() => parseExtensionManifest(JSON.stringify({ ...base, manifest_version: 2 })),
-		'mv2-unsupported'
-	);
-	assert.match(mv2.message, /Manifest V2|manifest_version/);
-	assertThrowsCode(
+test('missing and unsupported manifest_version values are rejected as mv2-unsupported', () => {
+	const missing = assertThrowsCode(
 		() => parseExtensionManifest(JSON.stringify({ name: 'X', version: '1.0' })),
 		'mv2-unsupported'
 	);
-	assertThrowsCode(
-		() => parseExtensionManifest(JSON.stringify({ ...base, manifest_version: '3' })),
-		'mv2-unsupported'
+	assert.match(missing.message, /only Manifest V2 and V3 extensions are supported/);
+	for (const manifest_version of [4, '3', 1, 0, null]) {
+		const err = assertThrowsCode(
+			() => parseExtensionManifest(JSON.stringify({ ...base, manifest_version })),
+			'mv2-unsupported'
+		);
+		assert.match(err.message, /only Manifest V2 and V3 extensions are supported/);
+	}
+});
+
+test('MV2 manifest parses and normalizes to the MV3 shape', () => {
+	const m = parseExtensionManifest(
+		JSON.stringify({
+			...base,
+			manifest_version: 2,
+			permissions: ['storage', 'https://example.com/*', '<all_urls>', 'tabs'],
+			host_permissions: ['https://example.com/*'],
+			browser_action: {
+				default_title: 'Helper',
+				default_popup: 'popup.html',
+				default_icon: { 16: 'icon16.png', 48: 'icon48.png' }
+			},
+			background: { scripts: ['bg.js'], persistent: false },
+			web_accessible_resources: ['img/logo.png', 'data.json'],
+			content_scripts: [
+				{
+					matches: ['https://example.com/*'],
+					css: ['content.css'],
+					include_globs: ['https://example.com/*'],
+					exclude_globs: ['https://example.com/logout*'],
+					match_about_blank: true
+				}
+			]
+		})
 	);
-	assertThrowsCode(
-		() => parseExtensionManifest(JSON.stringify({ ...base, manifest_version: 1 })),
-		'mv2-unsupported'
+	assert.equal(m.manifest_version, 2);
+	// browser_action populates action, and the original key is kept.
+	assert.deepEqual(m.action, {
+		default_title: 'Helper',
+		default_popup: 'popup.html',
+		default_icon: { 16: 'icon16.png', 48: 'icon48.png' }
+	});
+	assert.deepEqual(m.browser_action, m.action);
+	// Host patterns move from permissions to host_permissions (deduped).
+	assert.deepEqual(m.permissions, ['storage', 'tabs']);
+	assert.deepEqual(m.host_permissions, ['https://example.com/*', '<all_urls>']);
+	// MV2 background scripts/persistent are kept.
+	assert.deepEqual(m.background.scripts, ['bg.js']);
+	assert.equal(m.background.persistent, false);
+	// Legacy string web_accessible_resources become a single MV3 entry.
+	assert.deepEqual(m.web_accessible_resources, [
+		{ resources: ['img/logo.png', 'data.json'], matches: ['<all_urls>'] }
+	]);
+	// CSS-only content scripts are allowed; MV2-only fields are preserved.
+	assert.equal(m.content_scripts.length, 1);
+	assert.equal(m.content_scripts[0].js, undefined);
+	assert.deepEqual(m.content_scripts[0].css, ['content.css']);
+	assert.deepEqual(m.content_scripts[0].include_globs, ['https://example.com/*']);
+	assert.deepEqual(m.content_scripts[0].exclude_globs, ['https://example.com/logout*']);
+	assert.equal(m.content_scripts[0].match_about_blank, true);
+});
+
+test('MV2 page_action populates action when no action/browser_action is present', () => {
+	const pageOnly = parseExtensionManifest(
+		JSON.stringify({
+			...base,
+			manifest_version: 2,
+			page_action: { default_title: 'Page', default_popup: 'page.html' }
+		})
 	);
+	assert.deepEqual(pageOnly.action, { default_title: 'Page', default_popup: 'page.html' });
+	assert.deepEqual(pageOnly.page_action, pageOnly.action);
+
+	const withAction = parseExtensionManifest(
+		JSON.stringify({
+			...base,
+			manifest_version: 2,
+			action: { default_title: 'Action' },
+			browser_action: { default_title: 'Browser' }
+		})
+	);
+	assert.equal(withAction.action.default_title, 'Action');
+	assert.equal(withAction.browser_action.default_title, 'Browser');
+});
+
+test('MV2 object-form web_accessible_resources are unchanged', () => {
+	const m = parseExtensionManifest(
+		JSON.stringify({
+			...base,
+			manifest_version: 2,
+			web_accessible_resources: [{ resources: ['img/logo.png'], matches: ['https://example.com/*'] }]
+		})
+	);
+	assert.deepEqual(m.web_accessible_resources, [
+		{ resources: ['img/logo.png'], matches: ['https://example.com/*'] }
+	]);
+});
+
+test('MV2 background requires service_worker or scripts and validates their types', () => {
+	for (const background of [
+		{},
+		{ persistent: true },
+		{ scripts: 'bg.js' },
+		{ scripts: [42] },
+		{ scripts: ['bg.js'], persistent: 'yes' },
+		{ service_worker: 42 }
+	]) {
+		assertThrowsCode(
+			() =>
+				parseExtensionManifest(JSON.stringify({ ...base, manifest_version: 2, background })),
+			'invalid-manifest'
+		);
+	}
+	const m = parseExtensionManifest(
+		JSON.stringify({
+			...base,
+			manifest_version: 2,
+			background: { scripts: ['bg.js'], persistent: true }
+		})
+	);
+	assert.deepEqual(m.background.scripts, ['bg.js']);
+	assert.equal(m.background.persistent, true);
+});
+
+test('MV3 manifests still reject MV2 keys as mv2-unsupported', () => {
+	for (const extra of [
+		{ browser_action: { default_title: 'Helper' } },
+		{ page_action: { default_title: 'Helper' } },
+		{ background: { scripts: ['bg.js'] } },
+		{ background: { service_worker: 'sw.js', persistent: true } },
+		{ background: { page: 'bg.html' } }
+	]) {
+		assertThrowsCode(
+			() => parseExtensionManifest(JSON.stringify({ ...base, ...extra })),
+			'mv2-unsupported'
+		);
+	}
+});
+
+test('manifestWarnings does not flag host patterns in permissions for MV2', () => {
+	const warnings = manifestWarnings({
+		manifest_version: 2,
+		name: 'Legacy',
+		version: '1.0',
+		permissions: ['https://example.com/*'],
+		host_permissions: ['https://example.com/*']
+	});
+	assert.ok(!warnings.some((w) => w.includes('https://example.com/*')));
 });
 
 test('bad JSON and non-object documents are invalid-manifest', () => {

@@ -67,13 +67,25 @@ function normalizeContentScripts(value: unknown): ContentScriptSpec[] | undefine
       throw invalid(`"${field}" must be an object.`);
     }
     const cs: ContentScriptSpec = {
-      matches: requiredStringArray(entry.matches, `${field}.matches`, true),
-      js: requiredStringArray(entry.js, `${field}.js`, true)
+      matches: requiredStringArray(entry.matches, `${field}.matches`, true)
     };
     const excludeMatches = optionalStringArray(entry.exclude_matches, `${field}.exclude_matches`);
     if (excludeMatches !== undefined) cs.exclude_matches = excludeMatches;
+    const js = optionalStringArray(entry.js, `${field}.js`);
     const css = optionalStringArray(entry.css, `${field}.css`);
+    const hasJs = js !== undefined && js.length > 0;
+    const hasCss = css !== undefined && css.length > 0;
+    if (!hasJs && !hasCss) {
+      throw invalid(`"${field}" must specify at least one of "js" or "css" as a non-empty array.`);
+    }
+    if (js !== undefined) cs.js = js;
     if (css !== undefined) cs.css = css;
+    const includeGlobs = optionalStringArray(entry.include_globs, `${field}.include_globs`);
+    if (includeGlobs !== undefined) cs.include_globs = includeGlobs;
+    const excludeGlobs = optionalStringArray(entry.exclude_globs, `${field}.exclude_globs`);
+    if (excludeGlobs !== undefined) cs.exclude_globs = excludeGlobs;
+    const matchAboutBlank = optionalBoolean(entry.match_about_blank, `${field}.match_about_blank`);
+    if (matchAboutBlank !== undefined) cs.match_about_blank = matchAboutBlank;
     const runAt = optionalString(entry.run_at, `${field}.run_at`);
     if (runAt !== undefined) cs.run_at = runAt;
     const allFrames = optionalBoolean(entry.all_frames, `${field}.all_frames`);
@@ -87,7 +99,8 @@ function normalizeContentScripts(value: unknown): ContentScriptSpec[] | undefine
 type WebAccessibleResourceObject = { resources: string[]; matches: string[]; use_dynamic_url?: boolean };
 
 function normalizeWebAccessibleResources(
-  value: unknown
+  value: unknown,
+  isMV2 = false
 ): ExtensionManifest['web_accessible_resources'] {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) {
@@ -110,11 +123,40 @@ function normalizeWebAccessibleResources(
     if (useDynamicUrl !== undefined) obj.use_dynamic_url = useDynamicUrl;
     return obj;
   });
+  if (isMV2) {
+    const strings = normalized.filter((entry): entry is string => typeof entry === 'string');
+    if (strings.length > 0) {
+      if (strings.length === normalized.length) {
+        return [{ resources: [...strings], matches: ['<all_urls>'] }];
+      }
+      // Mixed legacy/MV3 form: group the legacy strings into a single
+      // MV3-style entry (at the position of the first string); object
+      // entries are left unchanged.
+      const grouped: WebAccessibleResourceObject = {
+        resources: [...strings],
+        matches: ['<all_urls>']
+      };
+      const mixed: Array<string | WebAccessibleResourceObject> = [];
+      let groupedInserted = false;
+      for (const entry of normalized) {
+        if (typeof entry === 'string') {
+          if (!groupedInserted) {
+            mixed.push(grouped);
+            groupedInserted = true;
+          }
+        } else {
+          mixed.push(entry);
+        }
+      }
+      return mixed as ExtensionManifest['web_accessible_resources'];
+    }
+  }
   return normalized as ExtensionManifest['web_accessible_resources'];
 }
 
 function normalizeBackground(
-  value: unknown
+  value: unknown,
+  isMV2 = false
 ): ExtensionManifest['background'] {
   if (value === undefined) return undefined;
   if (!isPlainObject(value)) {
@@ -122,21 +164,35 @@ function normalizeBackground(
   }
   const serviceWorker = optionalString(value.service_worker, 'background.service_worker');
   const type = optionalString(value.type, 'background.type');
+  const scripts =
+    value.scripts === undefined
+      ? undefined
+      : optionalStringArray(value.scripts, 'background.scripts');
+  const persistent = optionalBoolean(value.persistent, 'background.persistent');
+  if (isMV2 && serviceWorker === undefined && !(scripts !== undefined && scripts.length > 0)) {
+    throw invalid(
+      '"background" must specify "service_worker" or "scripts" (Manifest V2 background scripts or a Manifest V3 service worker).'
+    );
+  }
   const background: Record<string, unknown> = { ...value };
   if (serviceWorker === undefined) delete background.service_worker;
   else background.service_worker = serviceWorker;
   if (type === undefined) delete background.type;
   else background.type = type;
+  if (scripts === undefined) delete background.scripts;
+  else background.scripts = scripts;
+  if (persistent === undefined) delete background.persistent;
+  else background.persistent = persistent;
   return background as ExtensionManifest['background'];
 }
 
-function normalizeAction(value: unknown): ExtensionAction | undefined {
+function normalizeAction(value: unknown, field = 'action'): ExtensionAction | undefined {
   if (value === undefined) return undefined;
   if (!isPlainObject(value)) {
-    throw invalid('"action" must be an object.');
+    throw invalid(`"${field}" must be an object.`);
   }
-  const defaultPopup = optionalString(value.default_popup, 'action.default_popup');
-  const defaultTitle = optionalString(value.default_title, 'action.default_title');
+  const defaultPopup = optionalString(value.default_popup, `${field}.default_popup`);
+  const defaultTitle = optionalString(value.default_title, `${field}.default_title`);
   let defaultIcon: string | Record<string, string> | undefined;
   if (value.default_icon !== undefined) {
     if (typeof value.default_icon === 'string') {
@@ -145,13 +201,13 @@ function normalizeAction(value: unknown): ExtensionAction | undefined {
       const icon: Record<string, string> = {};
       for (const [size, path] of Object.entries(value.default_icon)) {
         if (typeof path !== 'string') {
-          throw invalid('"action.default_icon" must be a string or an object of strings.');
+          throw invalid(`"${field}.default_icon" must be a string or an object of strings.`);
         }
         icon[size] = path;
       }
       defaultIcon = icon;
     } else {
-      throw invalid('"action.default_icon" must be a string or an object of strings.');
+      throw invalid(`"${field}.default_icon" must be a string or an object of strings.`);
     }
   }
   const action: Record<string, unknown> = { ...value };
@@ -200,12 +256,16 @@ function normalizeOptionsUi(
 /**
  * Parse and validate a `manifest.json` document.
  *
- * Only Manifest V3 is supported: a `manifest_version` other than `3`
- * (including `2` or a missing value) throws `mv2-unsupported`. Malformed
- * JSON, a non-object document, or missing/invalid required fields throw
+ * Manifest V2 and V3 are supported: a `manifest_version` other than `2`
+ * or `3` (including a missing value) throws `mv2-unsupported`. MV2-only
+ * keys still throw `mv2-unsupported` in an MV3 manifest. Malformed JSON,
+ * a non-object document, or missing/invalid required fields throw
  * `invalid-manifest`. Optional array fields normalize to `undefined` when
  * absent (never to non-array values); other unknown top-level fields are
- * preserved untouched.
+ * preserved untouched. MV2 manifests are normalized toward the MV3 shape:
+ * `browser_action`/`page_action` populate `action`, host patterns move
+ * from `permissions` to `host_permissions`, and string
+ * `web_accessible_resources` become MV3 objects scoped to `<all_urls>`.
  */
 export function parseExtensionManifest(text: string): ExtensionManifest {
   if (typeof text !== 'string') {
@@ -221,36 +281,41 @@ export function parseExtensionManifest(text: string): ExtensionManifest {
   if (!isPlainObject(raw)) {
     throw invalid('Manifest must be a JSON object.');
   }
-  if (raw.manifest_version !== 3) {
+  if (raw.manifest_version !== 2 && raw.manifest_version !== 3) {
     const seen =
       raw.manifest_version === undefined
         ? 'missing'
         : JSON.stringify(raw.manifest_version) ?? String(raw.manifest_version);
     throw new ExtensionError(
       'mv2-unsupported',
-      `Unsupported manifest_version ${seen}: only Manifest V3 (manifest_version 3) extensions are supported; Manifest V2 is not supported.`
+      `Unsupported manifest_version ${seen}: only Manifest V2 and V3 extensions are supported.`
     );
   }
-  // MV2-only keys are rejected even alongside manifest_version 3.
-  const mv2TopLevel: Array<[string, string]> = [
-    ['browser_action', 'Rename "browser_action" to "action" in manifest.json.'],
-    ['page_action', 'Rename "page_action" to "action". Page actions were merged into "action" in Manifest V3.'],
-  ];
-  for (const [key, action] of mv2TopLevel) {
-    if (key in raw) {
-      throw new ExtensionError(
-        'mv2-unsupported',
-        `Manifest V2 key "${key}" is not supported in Manifest V3. ${action}`
-      );
-    }
-  }
-  if (isPlainObject(raw.background)) {
-    for (const key of ['scripts', 'page', 'persistent'] as const) {
-      if (key in raw.background) {
+  const isMV2 = raw.manifest_version === 2;
+  const isMV3 = raw.manifest_version === 3;
+  // MV2-only keys are rejected alongside manifest_version 3 (they are
+  // legitimate, and normalized below, in a Manifest V2 manifest).
+  if (isMV3) {
+    const mv2TopLevel: Array<[string, string]> = [
+      ['browser_action', 'Rename "browser_action" to "action" in manifest.json.'],
+      ['page_action', 'Rename "page_action" to "action". Page actions were merged into "action" in Manifest V3.'],
+    ];
+    for (const [key, action] of mv2TopLevel) {
+      if (key in raw) {
         throw new ExtensionError(
           'mv2-unsupported',
-          `Manifest V2 key "background.${key}" is not supported in Manifest V3. Background code now runs in a service worker: move it to "background.service_worker".`
+          `Manifest V2 key "${key}" is not supported in Manifest V3. ${action}`
         );
+      }
+    }
+    if (isPlainObject(raw.background)) {
+      for (const key of ['scripts', 'page', 'persistent'] as const) {
+        if (key in raw.background) {
+          throw new ExtensionError(
+            'mv2-unsupported',
+            `Manifest V2 key "background.${key}" is not supported in Manifest V3. Background code now runs in a service worker: move it to "background.service_worker".`
+          );
+        }
       }
     }
   }
@@ -268,22 +333,54 @@ export function parseExtensionManifest(text: string): ExtensionManifest {
   };
 
   setOrDelete('description', optionalString(raw.description, 'description'));
-  setOrDelete('permissions', optionalStringArray(raw.permissions, 'permissions'));
+  let permissions = optionalStringArray(raw.permissions, 'permissions');
+  let hostPermissions = optionalStringArray(raw.host_permissions, 'host_permissions');
+  if (isMV2 && permissions !== undefined) {
+    // In Manifest V2 host patterns lived in `permissions`; move them to
+    // `host_permissions` (deduped against any already declared there).
+    const isHostEntry = (entry: string): boolean =>
+      entry === '<all_urls>' || entry.includes('://');
+    const moved = permissions.filter(isHostEntry);
+    if (moved.length > 0) {
+      permissions = permissions.filter((entry) => !isHostEntry(entry));
+      const merged: string[] = [];
+      for (const entry of [...(hostPermissions ?? []), ...moved]) {
+        if (!merged.includes(entry)) merged.push(entry);
+      }
+      hostPermissions = merged;
+    }
+  }
+  setOrDelete('permissions', permissions);
   setOrDelete(
     'optional_permissions',
     optionalStringArray(raw.optional_permissions, 'optional_permissions')
   );
-  setOrDelete('host_permissions', optionalStringArray(raw.host_permissions, 'host_permissions'));
+  setOrDelete('host_permissions', hostPermissions);
   setOrDelete(
     'optional_host_permissions',
     optionalStringArray(raw.optional_host_permissions, 'optional_host_permissions')
   );
-  setOrDelete('background', normalizeBackground(raw.background));
-  setOrDelete('action', normalizeAction(raw.action));
+  setOrDelete('background', normalizeBackground(raw.background, isMV2));
+  if (isMV2) {
+    // Keep the original MV2 keys (validated/normalized like `action`)
+    // and derive `action` as action ?? browser_action ?? page_action.
+    setOrDelete('browser_action', normalizeAction(raw.browser_action, 'browser_action'));
+    setOrDelete('page_action', normalizeAction(raw.page_action, 'page_action'));
+    const actionSource = raw.action ?? raw.browser_action ?? raw.page_action;
+    const actionField =
+      raw.action !== undefined && raw.action !== null
+        ? 'action'
+        : raw.browser_action !== undefined && raw.browser_action !== null
+          ? 'browser_action'
+          : 'page_action';
+    setOrDelete('action', normalizeAction(actionSource, actionField));
+  } else {
+    setOrDelete('action', normalizeAction(raw.action));
+  }
   setOrDelete('content_scripts', normalizeContentScripts(raw.content_scripts));
   setOrDelete(
     'web_accessible_resources',
-    normalizeWebAccessibleResources(raw.web_accessible_resources)
+    normalizeWebAccessibleResources(raw.web_accessible_resources, isMV2)
   );
   setOrDelete('options_page', optionalString(raw.options_page, 'options_page'));
   setOrDelete('options_ui', normalizeOptionsUi(raw.options_ui));
@@ -404,13 +501,18 @@ export function manifestWarnings(m: ExtensionManifest): string[] {
     ...stringArrayOf(m.permissions),
     ...stringArrayOf((m as Record<string, unknown>).optional_permissions)
   ];
+  // Host patterns in `permissions` are only a problem in Manifest V3;
+  // Manifest V2 legitimately declares them there.
+  const isMV3 = (m as Record<string, unknown>).manifest_version === 3;
   for (const permission of permissions) {
     if (seen.has(permission)) continue;
     seen.add(permission);
     if (looksLikeHostPattern(permission)) {
-      warnings.push(
-        `Permission "${permission}" looks like a host permission; move it to "host_permissions" (Manifest V3).`
-      );
+      if (isMV3) {
+        warnings.push(
+          `Permission "${permission}" looks like a host permission; move it to "host_permissions" (Manifest V3).`
+        );
+      }
     } else if (!KNOWN_PERMISSIONS.has(permission)) {
       warnings.push(`Unknown permission: "${permission}".`);
     }

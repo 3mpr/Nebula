@@ -232,7 +232,12 @@ const locale = lang === "jp" ? "jp" : "en_US";
   nebula-browser .workspace-tab-spacer { flex: 1; }
   nebula-browser .workspace-window-label { align-self: center; margin: 0 4px 4px 12px; color: var(--workspace-muted); font-size: 11px; letter-spacing: .02em; }
 
-  nebula-browser .workspace-toolbar { display: flex; flex: 0 0 48px; align-items: center; gap: 4px; min-width: 0; padding: 6px 8px; background: var(--workspace-toolbar); }
+  nebula-browser .workspace-toolbar { position: relative; display: flex; flex: 0 0 48px; align-items: center; gap: 4px; min-width: 0; padding: 6px 8px; background: var(--workspace-toolbar); }
+  nebula-browser .workspace-ext-popup { position: absolute; top: calc(100% + 8px); right: 8px; z-index: 30; display: flex; flex-direction: column; width: min(400px,calc(100vw - 16px)); max-height: min(600px,calc(100dvh - 120px)); overflow: hidden; border: 1px solid var(--workspace-border); border-radius: 12px; background: var(--workspace-surface); color: var(--workspace-text); box-shadow: 0 12px 32px #0006; }
+  nebula-browser .workspace-ext-popup-close { position: absolute; top: 6px; right: 6px; z-index: 2; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 6px; border: 0; border-radius: 50%; background: var(--workspace-hover); color: var(--workspace-text); }
+  nebula-browser .workspace-ext-popup-close svg { width: 14px; height: 14px; }
+  nebula-browser .workspace-ext-popup-body { position: relative; flex: 1 1 auto; height: min(500px,calc(100dvh - 180px)); min-height: 120px; overflow: hidden; }
+  nebula-browser .workspace-ext-popup-body iframe { position: relative; inset: auto; display: block; width: 100%; height: 100%; border: 0; background: var(--workspace-surface); }
   nebula-browser [data-address-form] { display: flex; flex: 1; align-items: center; gap: 2px; height: 36px; min-width: 0; margin: 0 4px; padding: 2px 4px; border: 2px solid transparent; border-radius: 24px; background: var(--workspace-input); }
   nebula-browser [data-address-form]:hover { background: color-mix(in srgb, var(--workspace-input) 94%, var(--workspace-text)); }
   nebula-browser [data-address-form]:focus-within { border-color: var(--workspace-accent); background: var(--workspace-input); }

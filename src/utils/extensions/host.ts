@@ -2,8 +2,12 @@ import type { ExtensionManifest, InstalledExtension, StorageAreaName } from "./t
 import { getExtensionFileText, listExtensions } from "./store";
 import { clearStorage, getStorage, removeStorage, setStorage } from "./storageAreas";
 import { matchPattern } from "./matchPattern";
+import { extensionHostAccess } from "./permissions";
 import { contentScriptShimSource } from "./contentShim";
 import { startBackgroundWorker } from "./backgroundWorker";
+import { startBackgroundPage } from "./mv2/backgroundPage";
+import { contentScriptUrlMatches } from "./mv2/matchGlobs";
+import { PortRegistry } from "./mv2/ports";
 import {
     EXT_MESSAGE_NS,
     extMessageResponse,
@@ -18,6 +22,8 @@ export interface ExtensionHostCallbacks {
     updateTab(id: number, props: any): Promise<any>;
     removeTab(id: number): Promise<void>;
     openPopup(extId: string): void;
+    executeInTab?(tabId: number, code: string): Promise<unknown>;
+    insertCssInTab?(tabId: number, cssTexts: string[]): Promise<void>;
 }
 
 type AnyRecord = Record<string, any>;
@@ -26,7 +32,20 @@ interface NormalizedExtension {
     id: string;
     record: InstalledExtension;
     manifest: ExtensionManifest;
+    manifestVersion: number;
+    backgroundScripts: string[];
     enabled: boolean;
+}
+
+interface PortSide {
+    side: "client" | "server";
+    extId: string;
+    peerId: string;
+    name: string;
+    // Content-shim-local port id from the port-connect payload; content
+    // port-message payloads carry it as `localPortId` (their `portId` field
+    // holds the peer/destination id), so it resolves the source port.
+    localPortId?: string;
 }
 
 /** Envelope fields that should never be forwarded as payload data. */
@@ -105,10 +124,19 @@ function normalizeExtension(record: any): NormalizedExtension | null {
         manifestCandidate && typeof manifestCandidate === "object" ? manifestCandidate : {}
     ) as ExtensionManifest;
     const enabledRaw = record.enabled ?? record.isEnabled ?? manifest.enabled;
+    const manifestVersionRaw =
+        (manifest as AnyRecord).manifest_version ?? record.manifestVersion ?? 3;
+    const manifestVersion = Number(manifestVersionRaw) === 2 ? 2 : 3;
+    const backgroundScripts =
+        manifestVersion === 2
+            ? toStringArray(asRecord((manifest as AnyRecord).background).scripts)
+            : [];
     return {
         id: String(rawId),
         record: record as InstalledExtension,
         manifest,
+        manifestVersion,
+        backgroundScripts,
         enabled: enabledRaw === undefined ? true : Boolean(enabledRaw)
     };
 }
@@ -149,6 +177,17 @@ export class ExtensionHost {
     // Extensions whose content scripts were injected into each document;
     // used to validate message senders (see handleExtMessage).
     private readonly appliedExtsByDoc = new WeakMap<Document, Set<string>>();
+    // MV2 long-lived ports: the registry owns pair creation/lookup; portSides
+    // mirrors which end (content "client" / background "server") each port id
+    // belongs to so messages can be delivered in the right direction.
+    private readonly portRegistry: any = (() => {
+        try {
+            return new (PortRegistry as any)();
+        } catch {
+            return null;
+        }
+    })();
+    private readonly portSides = new Map<string, PortSide>();
 
     constructor(callbacks: ExtensionHostCallbacks) {
         this.callbacks = callbacks;
@@ -284,6 +323,31 @@ export class ExtensionHost {
             }
         }
         this.pendingRuntime.clear();
+        try {
+            const registry: any = this.portRegistry;
+            if (registry && typeof registry.clearExtension === "function") {
+                for (const extId of Array.from(this.extensions.keys())) {
+                    try {
+                        registry.clearExtension(extId);
+                    } catch {
+                        // ignore
+                    }
+                }
+            }
+            for (const method of ["disconnectAll", "closeAll", "clear", "dispose"]) {
+                if (registry && typeof registry[method] === "function") {
+                    try {
+                        registry[method]();
+                    } catch {
+                        // ignore
+                    }
+                    break;
+                }
+            }
+        } catch {
+            // ignore
+        }
+        this.portSides.clear();
         for (const extId of Array.from(this.workers.keys())) {
             this.stopWorker(extId);
         }
@@ -324,6 +388,41 @@ export class ExtensionHost {
             this.workers.delete(extId);
             stopWorkerHandle(handle);
         }
+        this.clearPortsForExt(extId);
+    }
+
+    private clearPortsForExt(extId: string): void {
+        if (this.portSides.size === 0) return;
+        let cleared = false;
+        try {
+            if (typeof this.portRegistry?.clearExtension === "function") {
+                this.portRegistry.clearExtension(extId);
+                cleared = true;
+            }
+        } catch {
+            cleared = false;
+        }
+        for (const [portId, side] of Array.from(this.portSides.entries())) {
+            if (side.extId !== extId) continue;
+            if (!cleared) this.tryRegistryDisconnect(portId);
+            this.portSides.delete(portId);
+            this.portSides.delete(side.peerId);
+        }
+    }
+
+    private tryRegistryDisconnect(portId: string): void {
+        const registry: any = this.portRegistry;
+        if (!registry || !portId) return;
+        for (const method of ["disconnect", "close", "remove", "destroy"]) {
+            if (typeof registry[method] === "function") {
+                try {
+                    registry[method](portId);
+                } catch {
+                    // ignore
+                }
+                return;
+            }
+        }
     }
 
     private async startWorkerFor(extension: NormalizedExtension): Promise<void> {
@@ -339,13 +438,17 @@ export class ExtensionHost {
             manifest.serviceWorker,
             manifest.serviceWorkerPath
         );
-        if (!serviceWorkerPath) return;
+        const isMv2Background =
+            extension.manifestVersion === 2 && extension.backgroundScripts.length > 0;
+        if (!serviceWorkerPath && !isMv2Background) return;
 
         let source: string | null = null;
-        try {
-            source = await getExtensionFileText(extension.id, serviceWorkerPath);
-        } catch {
-            source = null;
+        if (!isMv2Background && serviceWorkerPath) {
+            try {
+                source = await getExtensionFileText(extension.id, serviceWorkerPath);
+            } catch {
+                source = null;
+            }
         }
 
         // Arity-tolerant: starters call this as readFile(path) or
@@ -367,6 +470,62 @@ export class ExtensionHost {
             const senderHint = typeof b === "function" ? a : undefined;
             return this.handleExtMessageInternal(msg, replyFn, extension.id, senderHint);
         };
+
+        if (isMv2Background) {
+            // MV2: persistent background page (iframe) instead of a Worker.
+            // The handle mirrors the worker handle ({ postMessage, terminate,
+            // onMessage }), so it lives in the same workers map and
+            // dispose/reload terminate it uniformly.
+            const extLike: AnyRecord = {
+                id: extension.id,
+                extId: extension.id,
+                extensionId: extension.id,
+                extension: extension.record,
+                record: extension.record,
+                manifest,
+                manifestVersion: extension.manifestVersion,
+                backgroundScripts: extension.backgroundScripts,
+                scripts: extension.backgroundScripts,
+                background: { scripts: extension.backgroundScripts },
+                getFileText: readFile,
+                getExtensionFileText: readFile,
+                getFile: readFile,
+                readFile,
+                onMessage,
+                onmessage: onMessage
+            };
+            const runtime: AnyRecord = {
+                onMessage: (a: any, b?: any, c?: any) => {
+                    if (typeof c === "function") {
+                        return this.handleExtMessageInternal(
+                            b,
+                            c,
+                            extension.id,
+                            typeof a === "string" ? { extId: a } : a
+                        );
+                    }
+                    if (typeof b === "function") {
+                        return this.handleExtMessageInternal(a, b, extension.id, undefined);
+                    }
+                    return this.handleExtMessageInternal(a, undefined, extension.id, undefined);
+                }
+            };
+            runtime.onmessage = runtime.onMessage;
+            let pageHandle: any;
+            try {
+                pageHandle = await (startBackgroundPage as any)(extLike, runtime);
+            } catch (error) {
+                console.error(
+                    `[extensions] startBackgroundPage failed for ${extension.id}: ${errorText(error)}`
+                );
+                return;
+            }
+            if (pageHandle && typeof pageHandle.then === "function") {
+                pageHandle = await pageHandle;
+            }
+            if (pageHandle) this.workers.set(extension.id, pageHandle);
+            return;
+        }
 
         const options = {
             extId: extension.id,
@@ -412,6 +571,23 @@ export class ExtensionHost {
     private matchesPattern(pattern: string, url: string): boolean {
         try {
             return matchPattern(pattern, url);
+        } catch {
+            return false;
+        }
+    }
+
+    private contentScriptRuleMatches(rule: AnyRecord, url: string): boolean {
+        // MV2 rules pass when a `matches` pattern or an `include_globs` glob
+        // matches and no `exclude_matches` / `exclude_globs` entry does; the
+        // helper in ./mv2/matchGlobs owns that evaluation.
+        const spec = {
+            matches: toStringArray(rule.matches),
+            exclude_matches: toStringArray(rule.exclude_matches ?? rule.excludeMatches),
+            include_globs: toStringArray(rule.include_globs ?? rule.includeGlobs),
+            exclude_globs: toStringArray(rule.exclude_globs ?? rule.excludeGlobs)
+        };
+        try {
+            return contentScriptUrlMatches(spec, url) === true;
         } catch {
             return false;
         }
@@ -530,12 +706,16 @@ export class ExtensionHost {
 
         for (let ruleIndex = 0; ruleIndex < rules.length; ruleIndex++) {
             const rule = asRecord(rules[ruleIndex]);
-            const matches = toStringArray(rule.matches);
-            if (matches.length === 0) continue;
-            if (!matches.some((pattern) => this.matchesPattern(pattern, url))) continue;
+            if (extension.manifestVersion === 2) {
+                if (!this.contentScriptRuleMatches(rule, url)) continue;
+            } else {
+                const matches = toStringArray(rule.matches);
+                if (matches.length === 0) continue;
+                if (!matches.some((pattern) => this.matchesPattern(pattern, url))) continue;
 
-            const excludeMatches = toStringArray(rule.exclude_matches ?? rule.excludeMatches);
-            if (excludeMatches.some((pattern) => this.matchesPattern(pattern, url))) continue;
+                const excludeMatches = toStringArray(rule.exclude_matches ?? rule.excludeMatches);
+                if (excludeMatches.some((pattern) => this.matchesPattern(pattern, url))) continue;
+            }
 
             // MAIN-world content scripts would run unsandboxed in the page
             // realm with full host access; v1 supports ISOLATED only.
@@ -723,12 +903,14 @@ export class ExtensionHost {
             const payload: AnyRecord = asRecord(payloadRaw);
             const sender: AnyRecord = asRecord(m.sender ?? payload.sender ?? senderHint);
 
+            // Authoritative identity (worker closure / validated frame
+            // source) always wins over payload-supplied ids.
             const extId = firstString(
+                fallbackExtId,
                 m.extId,
                 m.extensionId,
                 payload.extId,
                 payload.extensionId,
-                fallbackExtId,
                 sender.extId,
                 sender.extensionId,
                 sender.id
@@ -799,10 +981,22 @@ export class ExtensionHost {
                     await this.routeStorage(extId, subAction, m, payload, reply);
                     return;
                 case "tabs":
-                    await this.routeTabs(subAction, m, payload, payloadRaw, reply);
+                    await this.routeTabs(extId, subAction, m, payload, payloadRaw, reply);
                     return;
                 case "action":
                     this.routeAction(extId, subAction, payload, payloadRaw, reply);
+                    return;
+                case "scripting":
+                    await this.routeScripting(extId, subAction, m, payload, payloadRaw, reply);
+                    return;
+                case "port-connect":
+                    this.routePortConnect(extId, m, payloadRaw, payload, sender, replyOk, reply);
+                    return;
+                case "port-message":
+                    this.routePortMessage(extId, m, payloadRaw, payload, replyOk, reply);
+                    return;
+                case "port-disconnect":
+                    this.routePortDisconnect(extId, m, payload, replyOk);
                     return;
                 case "runtime-message":
                     this.routeRuntimeMessage(
@@ -832,10 +1026,26 @@ export class ExtensionHost {
                 .toLowerCase()
                 .replace(/^chrome\./, "");
             if (!normalized) continue;
+            const compact = normalized.replace(/[-_]/g, "");
+            const dashed = normalized.replace(/_/g, "-");
+            if (compact === "portconnect" || dashed === "port-connect") return "port-connect";
+            if (compact === "portmessage" || dashed === "port-message") return "port-message";
+            if (compact === "portdisconnect" || dashed === "port-disconnect") {
+                return "port-disconnect";
+            }
             if (normalized === "ready") return "ready";
             if (normalized.includes("storage")) return "storage";
             if (normalized.includes("tabs") || normalized === "tab") return "tabs";
-            if (normalized.includes("action")) return "action";
+            // MV2 chrome.browserAction.* / chrome.pageAction.* route exactly
+            // like MV3 chrome.action.*.
+            if (
+                normalized.startsWith("browseraction") ||
+                normalized.startsWith("pageaction") ||
+                normalized.includes("action")
+            ) {
+                return "action";
+            }
+            if (normalized.includes("scripting")) return "scripting";
             if (normalized.includes("runtime")) return "runtime-message";
         }
         return "";
@@ -850,6 +1060,15 @@ export class ExtensionHost {
     ): Promise<void> {
         if (!extId) {
             reply({ error: "Missing extension id for storage operation" });
+            return;
+        }
+        const extRecord = this.extensions.get(extId);
+        if (!extRecord?.enabled) {
+            reply({ error: "Extension is not installed or not enabled" });
+            return;
+        }
+        if (!(extRecord.manifest.permissions ?? []).includes("storage")) {
+            reply({ error: "unsupported-api: chrome.storage requires the 'storage' permission" });
             return;
         }
         const areaName = String(
@@ -900,13 +1119,33 @@ export class ExtensionHost {
         }
     }
 
+    private tabVisibleTo(extId: string, tab: any): boolean {
+        const ext = this.extensions.get(extId);
+        if (!ext?.enabled || !tab || typeof tab !== "object") return false;
+        const perms = ext.manifest.permissions ?? [];
+        if (perms.includes("tabs")) return true;
+        if (perms.includes("activeTab") && tab.active) return true;
+        return extensionHostAccess(ext.record, String(tab.url ?? ""));
+    }
+
+    private stripTab(extId: string, tab: any): any {
+        if (!tab || typeof tab !== "object") return tab;
+        if (this.tabVisibleTo(extId, tab)) return tab;
+        return { ...tab, url: "", title: "" };
+    }
+
     private async routeTabs(
+        extId: string,
         subAction: string,
         m: AnyRecord,
         payload: AnyRecord,
         payloadRaw: any,
         reply: (r: any) => void
     ): Promise<void> {
+        if (!extId || !this.extensions.get(extId)?.enabled) {
+            reply({ error: "Extension is not installed or not enabled" });
+            return;
+        }
         const stripped = stripEnvelope(payload);
         const tabId = (value: any): number => {
             const numeric = Number(value);
@@ -922,7 +1161,7 @@ export class ExtensionHost {
                         payload.info ??
                         (Object.keys(stripped).length > 0 ? stripped : {});
                     const result = await this.callbacks.queryTabs(info ?? {});
-                    reply(result ?? []);
+                    reply((Array.isArray(result) ? result : []).map((tab) => this.stripTab(extId, tab)));
                     return;
                 }
                 case "create": {
@@ -933,7 +1172,7 @@ export class ExtensionHost {
                         payload.tab ??
                         (Object.keys(stripped).length > 0 ? stripped : payloadRaw);
                     const result = await this.callbacks.createTab(props ?? {});
-                    reply(result ?? { ok: true });
+                    reply(result ? this.stripTab(extId, result) : { ok: true });
                     return;
                 }
                 case "update": {
@@ -949,7 +1188,7 @@ export class ExtensionHost {
                         payload.tab ??
                         stripped;
                     const result = await this.callbacks.updateTab(id, props ?? {});
-                    reply(result ?? { ok: true });
+                    reply(result ? this.stripTab(extId, result) : { ok: true });
                     return;
                 }
                 case "remove":
@@ -984,7 +1223,8 @@ export class ExtensionHost {
                         return;
                     }
                     const result = await this.callbacks.queryTabs({ id } as any);
-                    reply(Array.isArray(result) ? (result[0] ?? null) : (result ?? null));
+                    const found = Array.isArray(result) ? (result[0] ?? null) : (result ?? null);
+                    reply(found ? this.stripTab(extId, found) : null);
                     return;
                 }
                 default:
@@ -1003,12 +1243,20 @@ export class ExtensionHost {
         payloadRaw: any,
         reply: (r: any) => void
     ): void {
+        const opText = [payload.action, payload.op, payload.method, payload.operation]
+            .map((value) => String(value ?? ""))
+            .join(" ")
+            .toLowerCase();
         const wantsOpenPopup =
             subAction === "openpopup" ||
             payloadRaw === "openPopup" ||
             String(payload.action ?? "").toLowerCase() === "openpopup" ||
             String(payload.type ?? "").toLowerCase() === "openpopup" ||
-            payload.openPopup === true;
+            payload.openPopup === true ||
+            // MV2: browserAction.openPopup / pageAction.openPopup.
+            /(?:browseraction|pageaction)[._-]openpopup/.test(opText) ||
+            typeof payloadRaw === "string" &&
+                /(?:browseraction|pageaction)[._-]openpopup/i.test(payloadRaw);
 
         if (!wantsOpenPopup) {
             // Other action operations (setTitle, setIcon, ...) are acked as
@@ -1023,6 +1271,493 @@ export class ExtensionHost {
         } catch (error) {
             reply({ error: errorText(error) });
         }
+    }
+
+    private async readExtensionFileTexts(extId: string, files: any): Promise<string[]> {
+        const texts: string[] = [];
+        for (const file of toStringArray(files)) {
+            try {
+                const text = await getExtensionFileText(extId, file);
+                if (typeof text === "string") texts.push(text);
+            } catch {
+                // skip unreadable file
+            }
+        }
+        return texts;
+    }
+
+    private async routeScripting(
+        extId: string,
+        subAction: string,
+        m: AnyRecord,
+        payload: AnyRecord,
+        payloadRaw: any,
+        reply: (r: any) => void
+    ): Promise<void> {
+        const op = (
+            subAction ||
+            String(payload.op ?? payload.action ?? payload.method ?? "")
+                .split(".")
+                .pop() ||
+            ""
+        ).toLowerCase();
+        const options: AnyRecord = asRecord(payload.options ?? payload.details ?? m.options ?? payload);
+        const tabIdRaw =
+            options.tabId ??
+            asRecord(options.target).tabId ??
+            payload.tabId ??
+            asRecord(payload.target).tabId ??
+            m.tabId;
+        const tabId = Number(tabIdRaw);
+
+        const resolveTab = async (label: string): Promise<void> => {
+            if (!Number.isFinite(tabId)) throw new Error(`Missing tabId for ${label}`);
+            const tabs = await this.callbacks.queryTabs({ id: tabId } as any);
+            if (!Array.isArray(tabs) || tabs.length === 0) {
+                throw new Error(`No tab found for ${label}: ${tabId}`);
+            }
+        };
+
+        const authorizeTab = async (label: string): Promise<boolean> => {
+            const extRecord = this.extensions.get(extId);
+            if (!extRecord?.enabled) return false;
+            const perms = extRecord.manifest.permissions ?? [];
+            await resolveTab(label);
+            const tabs = await this.callbacks.queryTabs({ id: tabId } as any);
+            const tab = Array.isArray(tabs) ? tabs[0] : undefined;
+            if (!tab) return false;
+            if (perms.includes("activeTab") && tab.active) return true;
+            if (!perms.includes("scripting")) return false;
+            return extensionHostAccess(extRecord.record, String(tab.url ?? ""));
+        };
+
+        try {
+            if (op.includes("css")) {
+                if (typeof this.callbacks.insertCssInTab !== "function") {
+                    reply({ error: "unsupported-api: chrome.scripting.insertCSS" });
+                    return;
+                }
+                if (!(await authorizeTab("scripting.insertCSS"))) {
+                    reply({ error: "unsupported-api: chrome.scripting requires the 'scripting' permission and host access to this tab" });
+                    return;
+                }
+                const texts = await this.readExtensionFileTexts(
+                    extId,
+                    options.files ?? payload.files ?? options.file ?? payload.file
+                );
+                if (texts.length === 0) {
+                    const inline = options.css ?? options.code ?? payload.css ?? payload.code;
+                    if (typeof inline === "string" && inline.length > 0) texts.push(inline);
+                }
+                await this.callbacks.insertCssInTab(tabId, texts);
+                reply({ ok: true });
+                return;
+            }
+            if (op.includes("script")) {
+                if (typeof this.callbacks.executeInTab !== "function") {
+                    reply({ error: "unsupported-api: chrome.scripting.executeScript" });
+                    return;
+                }
+                if (!(await authorizeTab("scripting.executeScript"))) {
+                    reply({ error: "unsupported-api: chrome.scripting requires the 'scripting' permission and host access to this tab" });
+                    return;
+                }
+                let code: any = options.code ?? payload.code;
+                if (typeof code !== "string" || code.length === 0) {
+                    const fileTexts = await this.readExtensionFileTexts(
+                        extId,
+                        options.file ?? payload.file ?? options.files ?? payload.files
+                    );
+                    code = fileTexts.join("\n");
+                }
+                if (typeof code !== "string" || code.length === 0) {
+                    reply({ error: "Missing code or file for scripting.executeScript" });
+                    return;
+                }
+                const result = await this.callbacks.executeInTab(tabId, code);
+                reply(result === undefined ? [] : result);
+                return;
+            }
+            reply({ error: `Unknown scripting operation: ${op || "(none)"}` });
+        } catch (error) {
+            reply({ error: errorText(error) });
+        }
+    }
+
+    // -- MV2 long-lived ports -------------------------------------------------
+
+    private postToBackgroundHandle(handle: any, message: any): boolean {
+        if (!handle) return false;
+        try {
+            if (typeof handle.postMessage === "function") {
+                handle.postMessage(message);
+                return true;
+            }
+            if (typeof handle.post === "function") {
+                handle.post(message);
+                return true;
+            }
+            if (typeof handle.sendMessage === "function") {
+                handle.sendMessage(message);
+                return true;
+            }
+            if (typeof handle.send === "function") {
+                handle.send(message);
+                return true;
+            }
+            if (typeof handle === "function") {
+                handle(message);
+                return true;
+            }
+        } catch {
+            return false;
+        }
+        return false;
+    }
+
+    private backgroundHandleFor(extId: string): any {
+        if (!extId) return undefined;
+        return this.workers.get(extId) ?? undefined;
+    }
+
+    private portIdOfValue(value: any): string {
+        if (typeof value === "string") return value;
+        if (value && typeof value === "object") {
+            return firstString(value.id, value.portId, value.port_id, value.portID);
+        }
+        return "";
+    }
+
+    private parsePortPair(result: any): { clientId: string; serverId: string } | null {
+        if (Array.isArray(result) && result.length >= 2) {
+            const clientId = this.portIdOfValue(result[0]);
+            const serverId = this.portIdOfValue(result[1]);
+            if (clientId && serverId && clientId !== serverId) return { clientId, serverId };
+            return null;
+        }
+        if (!result || typeof result !== "object") return null;
+        const r: AnyRecord = result;
+        if (r.pair && typeof r.pair === "object") return this.parsePortPair(r.pair);
+        let clientId =
+            firstString(r.clientId, r.client_id, r.clientPortId) ||
+            this.portIdOfValue(r.client) ||
+            this.portIdOfValue(r.clientPort);
+        let serverId =
+            firstString(r.serverId, r.server_id, r.serverPortId) ||
+            this.portIdOfValue(r.server) ||
+            this.portIdOfValue(r.serverPort);
+        if ((!clientId || !serverId) && Array.isArray(r.ports) && r.ports.length >= 2) {
+            clientId = clientId || this.portIdOfValue(r.ports[0]);
+            serverId = serverId || this.portIdOfValue(r.ports[1]);
+        }
+        if (!serverId && (r.peerId || r.peerPortId)) {
+            clientId = clientId || this.portIdOfValue(r);
+            serverId = firstString(r.peerId, r.peerPortId);
+        }
+        if (clientId && serverId && clientId !== serverId) return { clientId, serverId };
+        return null;
+    }
+
+    private createPortPair(
+        extId: string,
+        name: string,
+        sender: AnyRecord
+    ): { clientId: string; serverId: string } {
+        const registry: any = this.portRegistry;
+        if (registry) {
+            // PortRegistry.connect({ extId, name, senderTabId, senderUrl })
+            // -> { client, server } (see ./mv2/ports).
+            if (typeof registry.connect === "function") {
+                try {
+                    const senderTabId =
+                        typeof sender.tabId === "number" && Number.isFinite(sender.tabId)
+                            ? sender.tabId
+                            : undefined;
+                    const senderUrl =
+                        typeof sender.url === "string"
+                            ? sender.url
+                            : typeof asRecord(sender.tab).url === "string"
+                              ? (asRecord(sender.tab).url as string)
+                              : undefined;
+                    const parsed = this.parsePortPair(
+                        registry.connect({ extId, name, senderTabId, senderUrl })
+                    );
+                    if (parsed) return parsed;
+                } catch {
+                    // fall through to the generic attempts / fallback ids
+                }
+            }
+            for (const method of [
+                "createPair",
+                "createConnection",
+                "connect",
+                "createPortPair",
+                "createPorts",
+                "openPair",
+                "pair"
+            ]) {
+                if (typeof registry[method] !== "function") continue;
+                const argSets: any[][] = [
+                    [{ extId, extensionId: extId, name, sender }],
+                    [extId, name],
+                    []
+                ];
+                for (const args of argSets) {
+                    try {
+                        const parsed = this.parsePortPair(registry[method](...args));
+                        if (parsed) return parsed;
+                    } catch {
+                        // try the next calling convention
+                    }
+                }
+                break;
+            }
+        }
+        const rand = (): string => {
+            try {
+                const cryptoObj: any = (globalThis as any).crypto;
+                if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
+                    return cryptoObj.randomUUID();
+                }
+            } catch {
+                // fall through
+            }
+            return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+        };
+        return { clientId: `port-client-${rand()}`, serverId: `port-server-${rand()}` };
+    }
+
+    private peerPortId(portId: string): string {
+        const entry = this.portSides.get(portId);
+        if (entry?.peerId) return entry.peerId;
+        for (const [id, side] of this.portSides) {
+            if (side.peerId === portId) return id;
+        }
+        const registry: any = this.portRegistry;
+        if (registry) {
+            for (const method of ["getPeer", "peerOf", "peer", "getPort", "lookup", "get"]) {
+                if (typeof registry[method] !== "function") continue;
+                try {
+                    const found = registry[method](portId);
+                    const peer = firstString(
+                        found?.peerPortId,
+                        found?.peerId,
+                        found?.peer_id,
+                        this.portIdOfValue(found?.peer)
+                    );
+                    if (peer && peer !== portId) return peer;
+                } catch {
+                    // ignore
+                }
+            }
+        }
+        return "";
+    }
+
+    private disconnectPortPair(portId: string, peerId: string): void {
+        this.tryRegistryDisconnect(portId);
+        if (peerId && peerId !== portId) this.tryRegistryDisconnect(peerId);
+        this.portSides.delete(portId);
+        if (peerId) this.portSides.delete(peerId);
+    }
+
+    private portIdOfMessage(m: AnyRecord, payload: AnyRecord): string {
+        return firstString(
+            payload.portId,
+            m.portId,
+            payload.port_id,
+            m.port_id,
+            payload.portID,
+            payload.id
+        );
+    }
+
+    private resolveSourcePortId(m: AnyRecord, payload: AnyRecord, portId: string): string {
+        // Content-shim port traffic carries its shim-local id as
+        // `localPortId` (its `portId` field is the destination), while
+        // background traffic carries the source server port id as `portId`.
+        // Resolve the source port so registry routing works for both.
+        const localId = firstString(payload.localPortId, m.localPortId);
+        if (localId) {
+            for (const [id, side] of this.portSides) {
+                if (side.side === "client" && side.localPortId === localId) return id;
+            }
+        }
+        return portId;
+    }
+
+    private portMessageOf(m: AnyRecord, payload: AnyRecord, payloadRaw: any): any {
+        if (payload.message !== undefined) return payload.message;
+        if (m.message !== undefined) return m.message;
+        if (payload.data !== undefined) return payload.data;
+        if (payload.msg !== undefined) return payload.msg;
+        if (
+            typeof payloadRaw === "string" ||
+            typeof payloadRaw === "number" ||
+            typeof payloadRaw === "boolean"
+        ) {
+            return payloadRaw;
+        }
+        const stripped = stripEnvelope(payload);
+        delete stripped.portId;
+        delete stripped.port_id;
+        delete stripped.id;
+        return Object.keys(stripped).length > 0 ? stripped : payloadRaw;
+    }
+
+    private routePortConnect(
+        extId: string,
+        m: AnyRecord,
+        payloadRaw: any,
+        payload: AnyRecord,
+        sender: AnyRecord,
+        replyOk: (value?: any) => void,
+        reply: (r: any) => void
+    ): void {
+        const targetExtId = extId;
+        const name =
+            firstString(payload.name, payload.portName, m.name) ||
+            (typeof payloadRaw === "string" ? payloadRaw : "");
+        const senderOut: AnyRecord =
+            sender && Object.keys(sender).length > 0
+                ? { ...sender }
+                : { extId: targetExtId, extensionId: targetExtId, id: targetExtId };
+        if (m.tabId !== undefined && senderOut.tabId === undefined) senderOut.tabId = m.tabId;
+        if (m.tab !== undefined && senderOut.tab === undefined) senderOut.tab = m.tab;
+
+        const { clientId, serverId } = this.createPortPair(targetExtId, name, senderOut);
+        const localPortId = firstString(payload.portId, m.portId);
+        this.portSides.set(clientId, {
+            side: "client",
+            extId: targetExtId,
+            peerId: serverId,
+            name,
+            ...(localPortId ? { localPortId } : {})
+        });
+        this.portSides.set(serverId, {
+            side: "server",
+            extId: targetExtId,
+            peerId: clientId,
+            name
+        });
+
+        const handle = this.backgroundHandleFor(targetExtId);
+        const delivered = handle
+            ? this.postToBackgroundHandle(handle, {
+                  kind: "port-connect",
+                  payload: { portId: serverId, name, sender: senderOut }
+              })
+            : false;
+        if (!delivered) {
+            this.disconnectPortPair(clientId, serverId);
+            reply({
+                error: `No background worker for extension: ${targetExtId || "(unknown)"}`
+            });
+            return;
+        }
+        replyOk({
+            kind: "port-connected",
+            payload: { portId: clientId, peerPortId: serverId }
+        });
+    }
+
+    private routePortMessage(
+        extId: string,
+        m: AnyRecord,
+        payloadRaw: any,
+        payload: AnyRecord,
+        replyOk: (value?: any) => void,
+        reply: (r: any) => void
+    ): void {
+        const portId = this.portIdOfMessage(m, payload);
+        if (!portId) {
+            reply({ error: "Missing portId for port-message" });
+            return;
+        }
+        const message = this.portMessageOf(m, payload, payloadRaw);
+        const sourcePortId = this.resolveSourcePortId(m, payload, portId);
+        // Route via the registry (PortRegistry.routeMessage); fall back to
+        // the host-side side map when the registry has no such pair.
+        let peerId = "";
+        try {
+            const routed = this.portRegistry?.routeMessage?.(sourcePortId, message);
+            if (routed && typeof routed.toPortId === "string") peerId = routed.toPortId;
+        } catch {
+            // fall through to the side map
+        }
+        if (!peerId) peerId = this.peerPortId(sourcePortId);
+        if (!peerId && sourcePortId !== portId) peerId = this.peerPortId(portId);
+        if (!peerId) {
+            reply({ error: `Unknown port: ${portId}` });
+            return;
+        }
+
+        const peerEntry = this.portSides.get(peerId);
+        const sourceEntry = this.portSides.get(sourcePortId);
+        if (sourceEntry && extId && sourceEntry.extId !== extId) {
+            reply({ error: "Port does not belong to this extension" });
+            return;
+        }
+        const peerSide: "client" | "server" =
+            peerEntry?.side ??
+            (sourceEntry ? (sourceEntry.side === "client" ? "server" : "client") : "server");
+
+        if (peerSide === "server") {
+            const handle = this.backgroundHandleFor(peerEntry?.extId || extId);
+            if (
+                !handle ||
+                !this.postToBackgroundHandle(handle, {
+                    kind: "port-message",
+                    payload: { portId: peerId, message }
+                })
+            ) {
+                reply({
+                    error: `No background worker for extension: ${
+                        peerEntry?.extId || extId || "(unknown)"
+                    }`
+                });
+            }
+            return;
+        }
+        // Client peer: reply through the sender's reply channel, keeping the
+        // envelope id correlation the existing reply mechanisms provide.
+        replyOk({ kind: "port-message", payload: { portId: peerId, message } });
+    }
+
+    private routePortDisconnect(
+        extId: string,
+        m: AnyRecord,
+        payload: AnyRecord,
+        replyOk: (value?: any) => void
+    ): void {
+        const portId = this.portIdOfMessage(m, payload);
+        if (!portId) return;
+        const sourcePortId = this.resolveSourcePortId(m, payload, portId);
+        let peerId = this.peerPortId(sourcePortId);
+        if (!peerId && sourcePortId !== portId) peerId = this.peerPortId(portId);
+        const peerEntry = peerId ? this.portSides.get(peerId) : undefined;
+        const sourceEntry = this.portSides.get(sourcePortId);
+        if (sourceEntry && extId && sourceEntry.extId !== extId) return;
+        const peerSide: "client" | "server" =
+            peerEntry?.side ??
+            (sourceEntry ? (sourceEntry.side === "client" ? "server" : "client") : "server");
+
+        this.disconnectPortPair(sourcePortId, peerId);
+        if (portId !== sourcePortId && portId !== peerId) {
+            this.portSides.delete(portId);
+        }
+        if (!peerId) return;
+        if (peerSide === "server") {
+            const handle = this.backgroundHandleFor(peerEntry?.extId || extId);
+            if (handle) {
+                this.postToBackgroundHandle(handle, {
+                    kind: "port-disconnect",
+                    payload: { portId: peerId }
+                });
+            }
+            return;
+        }
+        replyOk({ kind: "port-disconnect", payload: { portId: peerId } });
     }
 
     private routeRuntimeMessage(

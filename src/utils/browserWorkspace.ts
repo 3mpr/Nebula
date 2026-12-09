@@ -139,6 +139,10 @@ export function defineBrowserWorkspace(): void {
         private persisting = false;
         private aiSourceMoved = false;
         private extensionHost?: ExtensionHostLike;
+        private extensionPopup?: HTMLElement;
+        private extensionPopupExtId = "";
+        private extensionPopupGeneration = 0;
+        private extensionPopupAbort?: AbortController;
 
         private element<T extends HTMLElement>(selector: string): T {
             return this.querySelector<T>(selector)!;
@@ -161,6 +165,11 @@ export function defineBrowserWorkspace(): void {
                 // Extension shutdown is best-effort; tabs are disposed below regardless.
             }
             this.extensionHost = undefined;
+            try {
+                this.closeExtensionPopup();
+            } catch {
+                // Popup teardown is best-effort; tabs are disposed below regardless.
+            }
             for (const tab of this.tabs) this.dispose(tab);
             this.tabs = [];
             this.activeId = "";
@@ -223,12 +232,16 @@ export function defineBrowserWorkspace(): void {
                     address.focus();
                     address.select();
                 } else if (event.key === "Escape") {
-                    const menu = this.querySelector<HTMLDetailsElement>(".workspace-menu[open]");
-                    if (menu) {
-                        menu.open = false;
-                        menu.querySelector<HTMLElement>("summary")?.focus();
-                    } else if (!this.element("[data-library]").hidden) {
-                        this.closeLibrary();
+                    if (this.extensionPopup) {
+                        this.closeExtensionPopup();
+                    } else {
+                        const menu = this.querySelector<HTMLDetailsElement>(".workspace-menu[open]");
+                        if (menu) {
+                            menu.open = false;
+                            menu.querySelector<HTMLElement>("summary")?.focus();
+                        } else if (!this.element("[data-library]").hidden) {
+                            this.closeLibrary();
+                        }
                     }
                 }
             }, { signal });
@@ -759,7 +772,9 @@ export function defineBrowserWorkspace(): void {
                     createTab: async (props: ExtensionTabCreateProps): Promise<ChromeTabLike | undefined> => this.extensionCreateTab(props ?? {}),
                     updateTab: async (id: number, props: ExtensionTabUpdateProps): Promise<ChromeTabLike | undefined> => this.extensionUpdateTab(id, props ?? {}),
                     removeTab: async (id: number): Promise<void> => { this.extensionRemoveTab(id); },
-                    openPopup: (_extId: string): void => { this.extensionOpenPopup(); },
+                    openPopup: (extId: string): void => { void this.extensionOpenPopup(extId); },
+                    executeInTab: async (tabId: number, code: string): Promise<unknown> => this.extensionExecuteInTab(tabId, code),
+                    insertCssInTab: async (tabId: number, css: string[]): Promise<void> => this.extensionInsertCssInTab(tabId, css),
                 });
                 if (!this.current(signal)) {
                     try { host.dispose(); } catch {}
@@ -771,6 +786,7 @@ export function defineBrowserWorkspace(): void {
                 // validates the sender against scripts it injected.
                 window.addEventListener("message", (event) => {
                     const data = event.data as { ns?: unknown; extId?: unknown } | null;
+                    if (!event.isTrusted) return;
                     if (!data || data.ns !== "superfission-ext" || typeof data.extId !== "string") return;
                     if (event.origin !== window.location.origin) return;
                     const tab = this.tabs.find((item) => item.iframe?.contentWindow === event.source);
@@ -863,9 +879,194 @@ export function defineBrowserWorkspace(): void {
             this.persist();
         }
 
-        private extensionOpenPopup(): void {
-            this.status("Extension popups are not available in this browser yet. Opening Extensions.");
-            void this.navigate("sf://extensions");
+        private closeExtensionPopup(): void {
+            this.extensionPopupGeneration++;
+            this.extensionPopupExtId = "";
+            try {
+                this.extensionPopupAbort?.abort();
+            } catch {
+                // Listener teardown is best-effort.
+            }
+            this.extensionPopupAbort = undefined;
+            try {
+                this.extensionPopup?.remove();
+            } catch {
+                // Panel teardown is best-effort.
+            }
+            this.extensionPopup = undefined;
+        }
+
+        private ensureExtensionPopupPanel(): HTMLElement {
+            const existing = this.extensionPopup;
+            if (existing?.isConnected) return existing;
+            if (existing) {
+                try { existing.remove(); } catch {}
+                this.extensionPopup = undefined;
+            }
+            const panel = document.createElement("div");
+            panel.className = "workspace-ext-popup";
+            panel.setAttribute("role", "dialog");
+            panel.setAttribute("aria-label", "Extension popup");
+            const close = document.createElement("button");
+            close.type = "button";
+            close.className = "workspace-ext-popup-close";
+            close.dataset.action = "close-extension-popup";
+            close.setAttribute("aria-label", "Close extension popup");
+            close.title = "Close extension popup";
+            close.append(this.icon("m6 6 12 12M6 18 18 6"));
+            close.addEventListener("click", () => {
+                try { this.closeExtensionPopup(); } catch {}
+            });
+            const body = document.createElement("div");
+            body.className = "workspace-ext-popup-body";
+            panel.append(close, body);
+            const toolbar = this.querySelector<HTMLElement>(".workspace-toolbar");
+            (toolbar ?? this).append(panel);
+            this.extensionPopup = panel;
+            try { this.extensionPopupAbort?.abort(); } catch {}
+            const controller = new AbortController();
+            this.extensionPopupAbort = controller;
+            const signal = controller.signal;
+            window.addEventListener("click", (event) => {
+                try {
+                    const target = event.target as Node | null;
+                    if (target && panel.contains(target)) return;
+                    this.closeExtensionPopup();
+                } catch {
+                    try { this.closeExtensionPopup(); } catch {}
+                }
+            }, { signal, capture: true });
+            window.addEventListener("keydown", (event) => {
+                if (event.key === "Escape") {
+                    try { this.closeExtensionPopup(); } catch {}
+                }
+            }, { signal });
+            return panel;
+        }
+
+        private extensionPopupFallback(message: string): void {
+            try {
+                this.status(message);
+            } catch {
+                // Status is best-effort; the fallback navigation below still runs.
+            }
+            try {
+                void this.navigate("sf://extensions");
+            } catch {
+                try { this.status(message); } catch {}
+            }
+        }
+
+        private async extensionOpenPopup(extId: string): Promise<void> {
+            let panel: HTMLElement | undefined;
+            let generation = -1;
+            try {
+                if (!this.isConnected) return;
+                const id = typeof extId === "string" ? extId.trim() : String(extId ?? "").trim();
+                if (id && this.extensionPopup && this.extensionPopupExtId === id) {
+                    this.closeExtensionPopup();
+                    return;
+                }
+                if (this.extensionPopup) this.closeExtensionPopup();
+                if (!id) {
+                    this.extensionPopupFallback("Extension popup is unavailable. Opening Extensions.");
+                    return;
+                }
+                generation = ++this.extensionPopupGeneration;
+                panel = this.ensureExtensionPopupPanel();
+                this.extensionPopupExtId = id;
+                const body = panel.querySelector<HTMLElement>(".workspace-ext-popup-body") ?? panel;
+                try { panel.setAttribute("aria-busy", "true"); } catch {}
+                let rendered = false;
+                let popupTitle = "";
+                try {
+                    const [{ renderExtensionPopup }, { getExtension }] = await Promise.all([
+                        import("./extensions/popup"),
+                        import("./extensions/store"),
+                    ]);
+                    if (generation !== this.extensionPopupGeneration || this.extensionPopup !== panel || !this.isConnected) return;
+                    const ext = typeof getExtension === "function" ? await getExtension(id) : null;
+                    if (generation !== this.extensionPopupGeneration || this.extensionPopup !== panel || !this.isConnected) return;
+                    if (ext) {
+                        const candidate = ext as {
+                            name?: unknown;
+                            manifest?: { name?: unknown; action?: { default_title?: unknown } };
+                        };
+                        const title = candidate.manifest?.action?.default_title ?? candidate.name ?? candidate.manifest?.name;
+                        if (typeof title === "string" && title.trim()) popupTitle = title;
+                        rendered = await renderExtensionPopup(body, ext);
+                    }
+                } catch {
+                    rendered = false;
+                }
+                if (generation !== this.extensionPopupGeneration || this.extensionPopup !== panel || !this.isConnected) return;
+                try { panel.removeAttribute("aria-busy"); } catch {}
+                if (!rendered) {
+                    this.closeExtensionPopup();
+                    this.extensionPopupFallback("Extension popup is unavailable. Opening Extensions.");
+                    return;
+                }
+                if (popupTitle) {
+                    try { panel.setAttribute("aria-label", popupTitle); } catch {}
+                }
+            } catch {
+                try {
+                    if ((panel && this.extensionPopup === panel) || (generation >= 0 && generation === this.extensionPopupGeneration && this.extensionPopup)) {
+                        this.closeExtensionPopup();
+                    }
+                    this.extensionPopupFallback("Extension popup is unavailable and could not be opened. Opening Extensions.");
+                } catch {
+                    // Popup failures must not affect browsing.
+                }
+            }
+        }
+
+        private extensionScriptingTarget(tabId: number): { tab: BrowserTab; win: Window; doc: Document } {
+            const unavailable = (): Error => new Error("Extension scripting is unavailable for this tab (unsupported: no readable frame).");
+            const found = this.extensionTabById(tabId);
+            const iframe = found?.tab.iframe;
+            if (!found || !iframe) throw unavailable();
+            let win: Window | null = null;
+            let doc: Document | null = null;
+            try { win = iframe.contentWindow; } catch { win = null; }
+            try { doc = iframe.contentDocument; } catch { doc = null; }
+            if (!win || !doc) throw unavailable();
+            return { tab: found.tab, win, doc };
+        }
+
+        private async extensionExecuteInTab(tabId: number, code: string): Promise<unknown> {
+            // Validate before loading the scripting module so tabs without a
+            // readable frame reject promptly (and the import can fail gracefully).
+            this.extensionScriptingTarget(tabId);
+            let scripting: typeof import("./extensions/scripting");
+            try {
+                scripting = await import("./extensions/scripting");
+            } catch {
+                throw new Error("Extension scripting is unavailable (unsupported: scripting module could not be loaded).");
+            }
+            if (typeof scripting.executeScriptInDocument !== "function") {
+                throw new Error("Extension scripting is unavailable (unsupported: scripting module could not be loaded).");
+            }
+            // Re-resolve after the import: the tab/frame may have changed.
+            const target = this.extensionScriptingTarget(tabId);
+            const source = typeof code === "string" ? code : String(code ?? "");
+            return scripting.executeScriptInDocument(target.doc, target.win, [{ code: source }]);
+        }
+
+        private async extensionInsertCssInTab(tabId: number, css: string[]): Promise<void> {
+            this.extensionScriptingTarget(tabId);
+            let scripting: typeof import("./extensions/scripting");
+            try {
+                scripting = await import("./extensions/scripting");
+            } catch {
+                throw new Error("Extension scripting is unavailable (unsupported: scripting module could not be loaded).");
+            }
+            if (typeof scripting.insertCssIntoDocument !== "function") {
+                throw new Error("Extension scripting is unavailable (unsupported: scripting module could not be loaded).");
+            }
+            const target = this.extensionScriptingTarget(tabId);
+            const cssTexts = Array.isArray(css) ? css.map((entry) => (typeof entry === "string" ? entry : String(entry ?? ""))) : [];
+            await scripting.insertCssIntoDocument(target.doc, cssTexts);
         }
 
         private applyExtensionContentScripts(tab: BrowserTab): void {
@@ -1093,6 +1294,7 @@ export function defineBrowserWorkspace(): void {
             else if (action === "show-bookmarks") this.showLibrary("bookmarks");
             else if (action === "show-history") this.showLibrary("history");
             else if (action === "close-library") this.closeLibrary();
+            else if (action === "close-extension-popup") this.closeExtensionPopup();
             else if (action === "open-app") {
                 void this.navigate(target.dataset.sf ? `sf://${target.dataset.sf}` : new URL(target.dataset.path!, window.location.href).href);
             } else if (action === "open-page" || action === "open-shortcut" || action === "open-bookmark") {
