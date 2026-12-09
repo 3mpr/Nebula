@@ -15,6 +15,7 @@ interface BrowserTab {
     title: string;
     frame?: Frame;
     iframe?: HTMLIFrameElement;
+    panel?: HTMLElement;
     attempt: number;
     loading?: boolean;
     failed?: boolean;
@@ -82,6 +83,7 @@ export function defineBrowserWorkspace(): void {
         private interval?: ReturnType<typeof setInterval>;
         private pendingPersist?: string;
         private persisting = false;
+        private aiSourceMoved = false;
 
         private element<T extends HTMLElement>(selector: string): T {
             return this.querySelector<T>(selector)!;
@@ -251,8 +253,11 @@ export function defineBrowserWorkspace(): void {
         private select(id: string): void {
             this.activeId = id;
             const active = this.active();
-            for (const tab of this.tabs) if (tab.iframe) tab.iframe.hidden = tab !== active;
-            this.element("[data-empty]").hidden = !!active?.iframe;
+            for (const tab of this.tabs) {
+                if (tab.iframe) tab.iframe.hidden = tab !== active;
+                if (tab.panel) tab.panel.hidden = tab !== active;
+            }
+            this.element("[data-empty]").hidden = !!active?.iframe || !!active?.panel;
             this.element<HTMLInputElement>("[data-address]").value = active ? (this.sfDisplay(active) ?? active.url) : "";
             for (const action of ["back", "forward", "reload"]) {
                 this.element<HTMLButtonElement>(`[data-action="${action}"]`).disabled = !active?.iframe;
@@ -580,6 +585,34 @@ export function defineBrowserWorkspace(): void {
             if (!target) return;
             target.attempt++;
             const title = SF_TITLES[route ?? this.routeKeyForUrl(url) ?? ""] ?? "Superfission";
+            // AI chat gets a dedicated panel (the AIChat component itself)
+            // instead of an embedded page, so no app chrome comes with it.
+            if ((route ?? this.routeKeyForUrl(url)) === "ai") {
+                const source = this.querySelector<HTMLElement>("[data-ai-source] > *");
+                if (source) {
+                    if (!target.panel) {
+                        const panel = document.createElement("div");
+                        panel.className = "workspace-ai-panel";
+                        if (!this.aiSourceMoved) {
+                            this.aiSourceMoved = true;
+                            panel.append(source);
+                        } else {
+                            const existing = this.querySelector<HTMLElement>(".workspace-ai-panel > *");
+                            panel.append((existing ?? source).cloneNode(true) as HTMLElement);
+                        }
+                        target.panel = panel;
+                        this.element("[data-stage]").append(panel);
+                    }
+                    target.url = url;
+                    target.title = title;
+                    target.sfRoute = undefined;
+                    target.loading = false;
+                    target.failed = false;
+                    this.record(target);
+                    this.select(target.id);
+                    return;
+                }
+            }
             if (!target.iframe) {
                 const iframe = document.createElement("iframe");
                 iframe.title = title;
@@ -691,6 +724,7 @@ export function defineBrowserWorkspace(): void {
                 if (index !== -1) frames.splice(index, 1);
             }
             tab.iframe?.remove();
+            tab.panel?.remove();
         }
 
         private updateBookmark(): void {

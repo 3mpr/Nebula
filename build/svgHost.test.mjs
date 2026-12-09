@@ -326,7 +326,8 @@ test(
 		);
 		const svg = buildLocalizedStaticSvg(html, 'en_US/index.html', true);
 		parseSvg(svg);
-		assert.match(svg, /href="\.\/en_US\/games\/index\.svg"/);
+		assert.match(svg, /href="\.\/en_US\/browser\/index\.svg\?url=sf%3A%2F%2Fgames"/);
+		assert.match(svg, /href="\.\/en_US\/browser\/index\.svg\?url=sf%3A%2F%2Fai"/);
 		assert.match(svg, /href="\.\/favicon\.svg"/);
 		assert.match(svg, /href="\.\/nebula\.css"/);
 		assert.doesNotMatch(svg, /href="(?:\.\.\/)?en_US\/(?:games\/)?"/);

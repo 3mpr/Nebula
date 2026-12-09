@@ -1,5 +1,6 @@
 ---
 import Logo from "./Logo.astro";
+import AIChat from "./AIChat.astro";
 interface Props { lang?: string }
 const { lang = "en_US" } = Astro.props;
 const locale = lang === "jp" ? "jp" : "en_US";
@@ -133,6 +134,7 @@ const locale = lang === "jp" ? "jp" : "en_US";
     <p data-status role="status" aria-live="polite">Ready</p>
     <span data-network></span>
   </div>
+  <div data-ai-source hidden><AIChat lang={locale} /></div>
   <noscript>This browser requires JavaScript and service worker support.</noscript>
 </nebula-browser>
 
@@ -312,6 +314,9 @@ const locale = lang === "jp" ? "jp" : "en_US";
   nebula-browser .workspace-import { position: relative; overflow: hidden; }
   nebula-browser [data-import] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
   nebula-browser .workspace-import:focus-within { outline: 2px solid var(--workspace-accent); outline-offset: 2px; }
+
+  nebula-browser .workspace-ai-panel { position: absolute; inset: 0; overflow: hidden; background: var(--workspace-surface); }
+  nebula-browser .workspace-ai-panel .ai-chat { height: 100% !important; }
 
   nebula-browser .workspace-status-row { display: flex; flex: 0 0 24px; align-items: center; justify-content: space-between; gap: 16px; min-width: 0; padding: 0 12px; border-top: 1px solid var(--workspace-border); color: var(--workspace-muted); background: var(--workspace-surface); font-size: 10px; }
   nebula-browser [data-status] { overflow: hidden; margin: 0; white-space: nowrap; text-overflow: ellipsis; }
