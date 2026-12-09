@@ -98,6 +98,103 @@ test("workspace starts without contacting or saving any destination", async () =
     } finally { app.close(); }
 });
 
+test("the new-tab search uses the same validated proxy navigation as the omnibox", async () => {
+    const app = await fixture(null, { engine: "other" });
+    try {
+        const input = app.query("[data-newtab-address]");
+        const form = app.query("[data-newtab-form]");
+        input.value = "a new tab search";
+        form.dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+        await settle();
+        assert.deepEqual(app.state.navigations, ["https://search.example/?q=a%20new%20tab%20search"]);
+        assert.equal(app.query("[data-address]").value, app.state.navigations[0]);
+        assert.equal(app.query("[data-empty]").hidden, true);
+        await app.click("new-tab");
+        input.value = "javascript:alert(1)";
+        form.dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+        await settle();
+        assert.equal(app.state.navigations.length, 1);
+        assert.match(app.query("[data-status]").textContent, /HTTP and HTTPS/);
+        assert.equal(app.query("[data-empty]").hidden, false);
+    } finally { app.close(); }
+});
+
+test("new-tab shortcuts remain local until clicked, then open through the proxy", async () => {
+    const app = await fixture();
+    try {
+        assert.equal(app.root.querySelectorAll('[data-action="open-shortcut"]').length, 6);
+        assert.equal(app.query("[data-shortcuts] img, [data-shortcuts] iframe"), null);
+        assert.deepEqual(app.state.navigations, []);
+        assert.deepEqual(app.state.writes, []);
+        const button = app.query('[data-action="open-shortcut"]');
+        const destination = button.dataset.url;
+        // Clicking an icon child must work just like clicking the whole tile.
+        button.querySelector("span").dispatchEvent(new app.window.MouseEvent("click", { bubbles: true }));
+        await settle();
+        assert.deepEqual(app.state.navigations, [destination]);
+        assert.equal(app.state.frames.length, 1);
+    } finally { app.close(); }
+});
+
+test("the bookmarks bar and new-tab shortcuts reflect bounded local bookmarks", async () => {
+    const bookmarks = Array.from({ length: 10 }, (_, index) => ({
+        url: `https://saved${index}.example/`, title: index ? `Saved ${index}` : '<img src=x onerror="alert(1)">', visitedAt: index,
+    }));
+    const app = await fixture(JSON.stringify({ version: 1, bookmarks }));
+    try {
+        assert.equal(app.root.querySelectorAll('[data-action="open-bookmark"]').length, 6);
+        assert.equal(app.root.querySelectorAll('[data-action="open-shortcut"]').length, 8);
+        assert.equal(app.query("[data-shortcuts] img, [data-bookmarks-bar] img"), null);
+        assert.match(app.query("[data-shortcuts]").textContent, /<img src=x/);
+        await app.click("open-bookmark");
+        assert.deepEqual(app.state.navigations, [bookmarks[0].url]);
+        const star = app.query('[data-action="bookmark"] svg');
+        assert.equal(app.query('[data-action="bookmark"]').getAttribute("aria-pressed"), "true");
+        await app.click("bookmark");
+        assert.equal(app.query('[data-action="bookmark"] svg'), star, "bookmark state does not replace its icon");
+        assert.equal(app.query('[data-action="bookmark"]').getAttribute("aria-pressed"), "false");
+        assert.equal(app.query('[data-action="open-bookmark"]').dataset.url, bookmarks[1].url);
+        assert.equal(app.query('[data-action="open-shortcut"]').dataset.url, bookmarks[1].url);
+        assert.equal(JSON.parse(app.state.raw).bookmarks.length, 9);
+    } finally { app.close(); }
+});
+
+test("navigation controls and selected tab styling follow the active tab", async () => {
+    const app = await fixture();
+    try {
+        for (const action of ["back", "forward", "reload"]) assert.equal(app.query(`[data-action="${action}"]`).disabled, true);
+        await app.go("one.example");
+        for (const action of ["back", "forward", "reload"]) assert.equal(app.query(`[data-action="${action}"]`).disabled, false);
+        await app.click("new-tab");
+        assert.equal(app.query('[data-action="reload"]').disabled, true);
+        assert.equal(app.root.querySelectorAll(".workspace-tab.is-active").length, 1);
+        assert.equal(app.query('.workspace-tab.is-active [role="tab"]').getAttribute("aria-selected"), "true");
+        assert.ok(app.query('[role="tab"] svg[aria-hidden="true"]'));
+    } finally { app.close(); }
+});
+
+test("side panels and the browser menu are keyboard dismissible without navigating", async () => {
+    const app = await fixture();
+    try {
+        await app.click("show-bookmarks");
+        assert.equal(app.query("[data-library]").hidden, false);
+        app.query("[data-filter]").dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        assert.equal(app.query("[data-library]").hidden, true);
+        assert.equal(app.window.document.activeElement, app.query('[data-action="bookmarks"]'));
+        const menu = app.query(".workspace-menu");
+        menu.open = true;
+        await app.click("show-history");
+        assert.equal(menu.open, false);
+        assert.equal(app.query("[data-library-title]").textContent, "History");
+        menu.open = true;
+        menu.querySelector("summary").dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        assert.equal(menu.open, false);
+        app.root.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true }));
+        assert.equal(app.window.document.activeElement, app.query("[data-address]"));
+        assert.deepEqual(app.state.navigations, []);
+    } finally { app.close(); }
+});
+
 test("the AI partner link opens its destination in a proxied Nebula browser frame", async () => {
     for (const lang of ["en_US", "jp"]) {
         const app = await fixture(null, { url: new URL(partnerBrowserUrl(lang), "https://nebula.example").href });

@@ -17,11 +17,20 @@ interface BrowserTab {
 }
 
 const STORAGE_KEY = "browserWorkspace";
+const DEFAULT_SHORTCUTS = [
+    { title: "Google", url: "https://www.google.com/" },
+    { title: "YouTube", url: "https://www.youtube.com/" },
+    { title: "Wikipedia", url: "https://www.wikipedia.org/" },
+    { title: "Reddit", url: "https://www.reddit.com/" },
+    { title: "GitHub", url: "https://github.com/" },
+    { title: "ChatGPT", url: "https://chatgpt.com/" },
+];
 const REQUIRED_ELEMENTS = [
     "[data-tabs]", "[data-address-form]", "[data-address]", '[data-action="bookmark"]',
     '[data-action="bookmarks"]', '[data-action="history"]', "[data-status]", "[data-network]",
     "[data-restore]", "[data-library]", "[data-library-title]", "[data-filter]",
     "[data-save-visits]", "[data-import]", "[data-library-items]", "[data-stage]", "[data-empty]",
+    "[data-newtab-form]", "[data-newtab-address]", "[data-bookmarks-bar]", "[data-shortcuts]",
 ];
 
 export function defineBrowserWorkspace(): void {
@@ -98,10 +107,31 @@ export function defineBrowserWorkspace(): void {
             this.element("[data-restore]").hidden = this.restorable.length === 0;
             this.element<HTMLInputElement>("[data-save-visits]").checked = this.data.saveVisits;
             this.newTab();
+            this.renderSavedPages();
             this.addEventListener("click", (event) => this.handleClick(event), { signal });
             this.element("[data-address-form]").addEventListener("submit", (event) => {
                 event.preventDefault();
                 void this.navigate(this.element<HTMLInputElement>("[data-address]").value);
+            }, { signal });
+            this.element("[data-newtab-form]").addEventListener("submit", (event) => {
+                event.preventDefault();
+                void this.navigate(this.element<HTMLInputElement>("[data-newtab-address]").value);
+            }, { signal });
+            window.addEventListener("keydown", (event) => {
+                if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+                    event.preventDefault();
+                    const address = this.element<HTMLInputElement>("[data-address]");
+                    address.focus();
+                    address.select();
+                } else if (event.key === "Escape") {
+                    const menu = this.querySelector<HTMLDetailsElement>(".workspace-menu[open]");
+                    if (menu) {
+                        menu.open = false;
+                        menu.querySelector<HTMLElement>("summary")?.focus();
+                    } else if (!this.element("[data-library]").hidden) {
+                        this.closeLibrary();
+                    }
+                }
             }, { signal });
             this.element("[data-filter]").addEventListener("input", () => this.renderLibrary(), { signal });
             this.element<HTMLInputElement>("[data-save-visits]").addEventListener("change", (event) => {
@@ -146,7 +176,9 @@ export function defineBrowserWorkspace(): void {
         }
 
         private network(): void {
-            this.element("[data-network]").textContent = navigator.onLine ? "Online" : "Offline";
+            const network = this.element("[data-network]");
+            network.textContent = navigator.onLine ? "Online" : "Offline";
+            network.dataset.offline = String(!navigator.onLine);
             if (!navigator.onLine) this.status("You are offline. Saved bookmarks are available; web pages need a connection.");
         }
 
@@ -158,6 +190,7 @@ export function defineBrowserWorkspace(): void {
             const tab: BrowserTab = { id: crypto.randomUUID(), title: "New tab", url: "", attempt: 0 };
             this.tabs.push(tab);
             this.select(tab.id);
+            this.element<HTMLInputElement>("[data-newtab-address]").value = "";
             return tab;
         }
 
@@ -167,17 +200,26 @@ export function defineBrowserWorkspace(): void {
             for (const tab of this.tabs) if (tab.iframe) tab.iframe.hidden = tab !== active;
             this.element("[data-empty]").hidden = !!active?.iframe;
             this.element<HTMLInputElement>("[data-address]").value = active?.url ?? "";
+            for (const action of ["back", "forward", "reload"]) {
+                this.element<HTMLButtonElement>(`[data-action="${action}"]`).disabled = !active?.frame;
+            }
+            const stage = this.element("[data-stage]");
+            if (active) stage.setAttribute("aria-labelledby", `workspace-tab-${active.id}`);
+            else stage.removeAttribute("aria-labelledby");
             this.renderTabs();
             this.updateBookmark();
         }
 
         private renderTabs(): void {
             const root = this.element("[data-tabs]");
-            const focusedId = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>('[role="tab"]')?.dataset.id;
+            const activeElement = document.activeElement as HTMLElement | null;
+            const focusInTabs = !!activeElement && root.contains(activeElement);
+            const focusedTabId = activeElement?.closest<HTMLElement>('[role="tab"]')?.dataset.id;
+            const focusedCloseId = activeElement?.dataset.action === "close-tab" ? activeElement.dataset.id : undefined;
             const fragment = document.createDocumentFragment();
             for (const tab of this.tabs) {
                 const wrapper = document.createElement("div");
-                wrapper.className = "workspace-tab";
+                wrapper.className = `workspace-tab${tab.id === this.activeId ? " is-active" : ""}`;
                 const select = document.createElement("button");
                 select.type = "button";
                 select.setAttribute("role", "tab");
@@ -186,19 +228,87 @@ export function defineBrowserWorkspace(): void {
                 select.tabIndex = tab.id === this.activeId ? 0 : -1;
                 select.dataset.action = "select-tab";
                 select.dataset.id = tab.id;
-                select.textContent = tab.title;
+                select.id = `workspace-tab-${tab.id}`;
+                select.setAttribute("aria-label", tab.title);
+                const icon = this.icon(tab.url
+                    ? "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM3 12h18M12 3a18 18 0 0 1 0 18 18 18 0 0 1 0-18Z"
+                    : "M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM8 16l3-7 5-1-3 7-5 1Z");
+                icon.classList.add("workspace-tab-icon");
+                const title = document.createElement("span");
+                title.className = "workspace-tab-title";
+                title.textContent = tab.title;
+                select.append(icon, title);
                 select.title = tab.url || tab.title;
                 const close = document.createElement("button");
                 close.type = "button";
                 close.dataset.action = "close-tab";
                 close.dataset.id = tab.id;
                 close.setAttribute("aria-label", `Close ${tab.title}`);
-                close.textContent = "×";
+                close.append(this.icon("m6 6 12 12M6 18 18 6"));
                 wrapper.append(select, close);
                 fragment.append(wrapper);
             }
             root.replaceChildren(fragment);
-            if (focusedId) root.querySelector<HTMLElement>(`[data-id="${focusedId}"][role="tab"]`)?.focus();
+            if (focusedCloseId) {
+                root.querySelector<HTMLElement>(`[data-action="close-tab"][data-id="${focusedCloseId}"]`)?.focus();
+            } else if (focusedTabId) {
+                root.querySelector<HTMLElement>(`[data-id="${focusedTabId}"][role="tab"]`)?.focus();
+            } else if (focusInTabs) {
+                root.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+            }
+        }
+
+        private icon(path: string): SVGSVGElement {
+            const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+            svg.setAttribute("viewBox", "0 0 24 24");
+            svg.setAttribute("aria-hidden", "true");
+            const shape = document.createElementNS("http://www.w3.org/2000/svg", "path");
+            shape.setAttribute("d", path);
+            svg.append(shape);
+            return svg;
+        }
+
+        private renderSavedPages(): void {
+            const bar = document.createDocumentFragment();
+            for (const page of this.data.bookmarks.slice(0, 6)) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.dataset.action = "open-bookmark";
+                button.dataset.url = page.url;
+                button.title = page.url;
+                const label = document.createElement("span");
+                label.textContent = page.title || new URL(page.url).hostname;
+                button.append(this.icon("m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9L12 3Z"), label);
+                bar.append(button);
+            }
+            if (!bar.childNodes.length) {
+                const hint = document.createElement("p");
+                hint.textContent = "Bookmark a page to keep it here.";
+                bar.append(hint);
+            }
+            this.element("[data-bookmarks-bar]").replaceChildren(bar);
+
+            const shortcuts = document.createDocumentFragment();
+            const pages = this.data.bookmarks.length ? this.data.bookmarks.slice(0, 8) : DEFAULT_SHORTCUTS;
+            for (const page of pages) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = "workspace-shortcut";
+                button.dataset.action = "open-shortcut";
+                button.dataset.url = page.url;
+                button.title = page.url;
+                const title = page.title || new URL(page.url).hostname;
+                const icon = document.createElement("span");
+                icon.className = "workspace-shortcut-icon";
+                icon.setAttribute("aria-hidden", "true");
+                icon.textContent = title.slice(0, 1).toLocaleUpperCase();
+                const label = document.createElement("span");
+                label.className = "workspace-shortcut-label";
+                label.textContent = title;
+                button.append(icon, label);
+                shortcuts.append(button);
+            }
+            this.element("[data-shortcuts]").replaceChildren(shortcuts);
         }
 
         private tabKeys(event: KeyboardEvent): void {
@@ -342,7 +452,7 @@ export function defineBrowserWorkspace(): void {
             button.disabled = !tab?.url;
             button.setAttribute("aria-pressed", String(saved));
             button.setAttribute("aria-label", saved ? "Remove bookmark for this page" : "Bookmark this page");
-            button.textContent = saved ? "★" : "☆";
+            button.title = saved ? "Remove bookmark for this page" : "Bookmark this page";
         }
 
         private toggleBookmark(): void {
@@ -359,6 +469,7 @@ export function defineBrowserWorkspace(): void {
             }
             this.persist();
             this.updateBookmark();
+            this.renderSavedPages();
             this.renderLibrary();
             this.status(exists ? "Bookmark removed." : "Bookmark saved on this device.");
         }
@@ -372,6 +483,14 @@ export function defineBrowserWorkspace(): void {
             this.libraryExpanded();
         }
 
+        private closeLibrary(): void {
+            this.element("[data-library]").hidden = true;
+            this.libraryExpanded();
+            const compact = window.matchMedia?.("(max-width: 480px)").matches;
+            const fallback = compact && this.library === "history" ? "bookmarks" : this.library;
+            this.element(`[data-action="${fallback}"]`).focus();
+        }
+
         private libraryExpanded(): void {
             for (const kind of ["bookmarks", "history"]) {
                 this.element(`[data-action="${kind}"]`).setAttribute("aria-expanded", String(!this.element("[data-library]").hidden && kind === this.library));
@@ -383,6 +502,7 @@ export function defineBrowserWorkspace(): void {
             const query = this.element<HTMLInputElement>("[data-filter]").value.trim().toLocaleLowerCase();
             const pages = query ? this.data[this.library].filter((page) => `${page.title} ${page.url}`.toLocaleLowerCase().includes(query)) : this.data[this.library];
             const root = this.element("[data-library-items]");
+            const focusInList = root.contains(document.activeElement);
             const fragment = document.createDocumentFragment();
             if (!pages.length) {
                 const empty = document.createElement("li");
@@ -411,6 +531,9 @@ export function defineBrowserWorkspace(): void {
                 fragment.append(item);
             }
             root.replaceChildren(fragment);
+            if (focusInList && !root.contains(document.activeElement)) {
+                this.element<HTMLInputElement>("[data-filter]").focus();
+            }
         }
 
         private async importBookmarks(input: HTMLInputElement): Promise<void> {
@@ -428,6 +551,7 @@ export function defineBrowserWorkspace(): void {
                 this.data.bookmarks = savedPages([...this.data.bookmarks, ...imported], MAX_BOOKMARKS);
                 this.persist();
                 this.updateBookmark();
+                this.renderSavedPages();
                 this.renderLibrary();
                 this.status(`Bookmarks imported. ${this.data.bookmarks.length} saved in total (limit ${MAX_BOOKMARKS}).`);
             } catch (error) {
@@ -449,8 +573,13 @@ export function defineBrowserWorkspace(): void {
         }
 
         private handleClick(event: MouseEvent): void {
-            const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action]");
+            const rawTarget = event.target as HTMLElement;
+            const target = rawTarget.closest<HTMLElement>("[data-action]");
+            const openMenu = this.querySelector<HTMLDetailsElement>(".workspace-menu[open]");
+            if (openMenu && !rawTarget.closest(".workspace-menu")) openMenu.open = false;
             if (!target || !this.contains(target)) return;
+            const menu = target.closest<HTMLDetailsElement>(".workspace-menu");
+            if (menu) menu.open = false;
             const action = target.dataset.action;
             const tab = this.active();
             if (action === "new-tab") {
@@ -470,19 +599,23 @@ export function defineBrowserWorkspace(): void {
                 try { tab?.frame?.[action](); } catch { this.status("This page could not be navigated. Try entering its address again."); }
             } else if (action === "focus-address") this.element<HTMLInputElement>("[data-address]").focus();
             else if (action === "bookmark") this.toggleBookmark();
-            else if (action === "bookmarks" || action === "history") this.showLibrary(action);
-            else if (action === "close-library") {
-                this.element("[data-library]").hidden = true;
-                this.libraryExpanded();
-                this.element(`[data-action="${this.library}"]`).focus();
-            } else if (action === "open-page") {
+            else if (action === "bookmarks" || action === "history") {
+                if (!this.element("[data-library]").hidden && this.library === action) this.closeLibrary();
+                else this.showLibrary(action);
+            }
+            else if (action === "show-bookmarks") this.showLibrary("bookmarks");
+            else if (action === "show-history") this.showLibrary("history");
+            else if (action === "close-library") this.closeLibrary();
+            else if (action === "open-page" || action === "open-shortcut" || action === "open-bookmark") {
                 void this.navigate(target.dataset.url!);
                 this.element("[data-library]").hidden = true;
                 this.libraryExpanded();
+                this.element<HTMLInputElement>("[data-address]").focus();
             } else if (action === "remove-page") {
                 this.data[this.library] = this.data[this.library].filter((page) => page.url !== target.dataset.url);
                 this.persist();
                 this.updateBookmark();
+                this.renderSavedPages();
                 this.renderLibrary();
             } else if (action === "clear-history") {
                 this.data.history = [];

@@ -150,7 +150,11 @@ export default defineConfig({
 			HTML: true,
 			Image: true,
 			JavaScript: true,
-			SVG: true
+			// These SVGs are executable app documents, not just images. SVGO's
+			// image defaults remove empty XHTML data-* hooks and hidden attributes
+			// inside foreignObject, breaking startup and exposing closed panels.
+			// Preserve the complete DOM, bootstrap scripts, IDs and inline icons.
+			SVG: false
 		}),
 		// Vocabulary scrub of proxy-stack "tells" — runs LAST, static builds
 		// only, over the final dist (content + file/dir names). See build/scrub.ts.

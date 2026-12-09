@@ -4,16 +4,9 @@ on:
   push:
     branches:
       - main
-    paths:
-      - '.github/workflows/static-build.yml'
-      - 'astro.config.ts'
-      - 'build/**'
-      - 'config.example.toml'
-      - 'package.json'
-      - 'patches/**'
-      - 'pnpm-lock.yaml'
-      - 'public/**'
-      - 'src/**'
+    # Every main revision needs a replacement run if the freshness guard skips
+    # an older build, even when only documentation changed. Publication commits
+    # use [skip ci], so generated output cannot trigger a build loop.
   pull_request:
     paths:
       - '.github/workflows/static-build.yml'
@@ -23,8 +16,13 @@ on:
       - 'package.json'
       - 'patches/**'
       - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
       - 'public/**'
+      - 'server/config.ts'
       - 'src/**'
+      - 'svelte.config.js'
+      - 'tailwind.config.ts'
+      - 'tsconfig.json'
   workflow_dispatch:
 
 env:
@@ -55,6 +53,9 @@ jobs:
           node-version: 22.23.4
           cache: pnpm
 
+      - name: Test static publication guards
+        run: node --test build/staticPublish.test.mjs
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -62,7 +63,10 @@ jobs:
         run: cp config.example.toml config.toml
 
       - name: Build all static formats
-        run: pnpm build:static
+        run: |
+          # The checkout includes the previously published generated tree.
+          rm -rf -- dist
+          pnpm build:static
 
       - name: Validate generated static routes
         env:
@@ -75,36 +79,92 @@ jobs:
           name: nebula-static-${{ github.sha }}
           path: dist/
           if-no-files-found: error
+          include-hidden-files: true
           retention-days: 14
 
   publish:
     name: Publish generated dist directory
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs: static
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: static-dist-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
 
     steps:
-      - name: Checkout main
+      - name: Checkout built revision
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
+      - name: Check artifact is still current
+        id: current
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo '::error::Checkout does not match the built revision'
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if [ "$(git rev-parse refs/remotes/origin/main)" != "$GITHUB_SHA" ]; then
+            echo 'main no longer matches the built revision; skipping this artifact'
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
+
       - name: Download built static site
+        if: steps.current.outputs.publish == 'true'
         uses: actions/download-artifact@v4
         with:
           name: nebula-static-${{ github.sha }}
-          path: dist
+          path: ${{ runner.temp }}/nebula-static
+
+      - name: Validate and replace generated dist directory
+        if: steps.current.outputs.publish == 'true'
+        run: |
+          artifact="$RUNNER_TEMP/nebula-static"
+          for required in index.html index.svg en_US/browser/index.html jp/browser/index.html; do
+            if [ ! -s "$artifact/$required" ]; then
+              echo "::error::Static artifact is missing $required"
+              exit 1
+            fi
+          done
+          if [ ! -d "$artifact/_astro" ] || [ -z "$(find "$artifact/_astro" -type f -name '*.js' -print -quit)" ]; then
+            echo '::error::Static artifact has no generated JavaScript'
+            exit 1
+          fi
+          if [ -e "$artifact/client" ] || [ -e "$artifact/server" ] || [ -e "$artifact/dist" ] || [ -n "$(find "$artifact" -type l -print -quit)" ]; then
+            echo '::error::Expected a standalone static artifact, without nested output trees or symlinks'
+            exit 1
+          fi
+          if [ -L dist ] || { [ -e dist ] && [ ! -d dist ]; }; then
+            echo '::error::Refusing to replace a non-directory dist target'
+            exit 1
+          fi
+          # Sync only workflow-owned output, including deletions of old hashes/routes.
+          rsync -a --checksum --delete "$artifact/" dist/
+          diff -qr "$artifact" dist
 
       - name: Commit generated dist directory
+        if: steps.current.outputs.publish == 'true'
         run: |
+          # main may have advanced while the artifact was downloaded and synced.
+          git fetch --no-tags origin main
+          if [ "$(git rev-parse refs/remotes/origin/main)" != "$GITHUB_SHA" ]; then
+            echo 'main no longer matches the built revision; skipping publication'
+            exit 0
+          fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add --force dist
+          git add --force --all -- dist
           if git diff --cached --quiet -- dist; then
             echo 'dist is already up to date'
             exit 0
           fi
-          git commit -m "chore: update generated static dist [skip ci]"
+          git commit -m "chore: update generated static dist [skip ci]" -m "Built from $GITHUB_SHA."
+          # Never force/rebase an older artifact over a source commit that raced us.
           git push origin HEAD:main
