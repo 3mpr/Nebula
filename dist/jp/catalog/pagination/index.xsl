@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Generated from the matching compressed SVG source by Nebula's static format builder. Do not edit by hand. --><svg xmlns="http://www.w3.org/2000/svg" style="position:fixed;top:0;left:0"><foreignObject width="100%" height="100%" x="0" y="0"><body xmlns="http://www.w3.org/1999/xhtml"><input id="pageinationInput" class="w-10 h-8 bg-navbar-color items-center text-center content-center text-text-color rounded-md [appearance:textfield] [&amp;::-webkit-outer-spin-button]:appearance-none [&amp;::-webkit-inner-spin-button]:appearance-none" placeholder="..." type="number"/></body></foreignObject><script><![CDATA[
+<!-- Generated from the matching compressed SVG source by Nebula's static format builder. Do not edit by hand. --><svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" style="position: fixed; top: 0; left: 0;">
+  <style><![CDATA[]]></style>
+  <foreignObject x="0" y="0" width="100%" height="100%">
+    <body xmlns="http://www.w3.org/1999/xhtml">
+      <input class="w-10 h-8 bg-navbar-color items-center text-center content-center text-text-color rounded-md [appearance:textfield] [&#38;::-webkit-outer-spin-button]:appearance-none [&#38;::-webkit-inner-spin-button]:appearance-none" type="number" id="pageinationInput" placeholder="..." />
+      
+    </body>
+  </foreignObject>
+  <script><![CDATA[
 (function() {
   var ns = "http://www.w3.org/1999/xhtml";
   var body = document.querySelector("body");
@@ -106,6 +114,7 @@ self.__ddxBase=new URL("../../../",location.href).href;
   loadModules();
 })();
   ]]></script>
+
   <rect xmlns="http://www.w3.org/2000/svg" id="blank-screen" x="0" y="0" width="100%" height="100%" fill="#ffffff"/>
   <script xmlns="http://www.w3.org/2000/svg"><![CDATA[
 (function () {
