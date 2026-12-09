@@ -48,6 +48,10 @@ const production = productionCompression();
 const component = readFileSync(new URL('../src/components/BrowserWorkspace.astro', import.meta.url), 'utf8');
 const markup = component.match(/<nebula-browser\b[^>]*>[\s\S]*?<\/nebula-browser>/)?.[0];
 assert.ok(markup, 'the regression uses the real workspace light DOM');
+// The fixture embeds raw component markup without an Astro compile pass, so
+// swap the Logo component for an inline placeholder SVG (the real build
+// compiles it; logo artwork itself is covered by the production build).
+const fixtureMarkup = markup.replaceAll('<Logo />', '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4z" /></svg>');
 const css = component.match(/<style\b[^>]*>([\s\S]*?)<\/style>/)?.[1] ?? '';
 const workspace = ts.transpileModule(readFileSync(new URL('../src/utils/browserWorkspace.ts', import.meta.url), 'utf8'), {
 	compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
@@ -63,7 +67,7 @@ body[data-theme="dark"]{color:#e8eaed;background:#202124}
 <body class="dark" data-theme="dark">
 <nav id="navbar" data-nav aria-label="Main navigation"><a href="/en_US/browser/">Browser</a></nav>
 <svg id="controls-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><defs><clipPath id="controls-clip"><rect width="16" height="16" /></clipPath></defs><path clip-path="url(#controls-clip)" d="M2 8h12M8 2v12" fill="none" stroke="currentColor" /></svg>
-${markup}
+${fixtureMarkup}
 <script id="bootstrap-payload" type="text/plain">startup-payload</script>
 <script>${workspace}\nexports.defineBrowserWorkspace();</script>
 </body></html>`;

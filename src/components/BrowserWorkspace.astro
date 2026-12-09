@@ -1,7 +1,14 @@
+---
+import Logo from "./Logo.astro";
+interface Props { lang?: string }
+const { lang = "en_US" } = Astro.props;
+const locale = lang === "jp" ? "jp" : "en_US";
+---
+
 <nebula-browser>
   <div class="workspace-tabs" aria-label="Browser tabs">
-    <a class="workspace-app" href="../" aria-label="Nebula home" title="Nebula home">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" /><path d="m8 16 3-7 5-1-3 7-5 1Z" /></svg>
+    <a class="workspace-app" href={`/${locale}/`} aria-label="Nebula home" title="Nebula home">
+      <span class="workspace-logo workspace-app-logo" aria-hidden="true"><Logo /></span>
     </a>
     <div data-tabs role="tablist" aria-label="Open pages"></div>
     <button class="workspace-icon-button workspace-new-tab" type="button" data-action="new-tab" aria-label="New tab" title="New tab">
@@ -22,7 +29,7 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M19 12a7 7 0 1 0-2 5M20 12l-3-5" /></svg>
     </button>
     <form data-address-form role="search" aria-label="Address bar">
-      <span class="workspace-site-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 8h7m4 0h5M4 16h3m4 0h9" /><circle cx="13" cy="8" r="2" /><circle cx="9" cy="16" r="2" /></svg></span>
+      <span class="workspace-site-icon" data-site-icon aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 8h7m4 0h5M4 16h3m4 0h9" /><circle cx="13" cy="8" r="2" /><circle cx="9" cy="16" r="2" /></svg></span>
       <label class="workspace-sr" for="workspace-address">Web address or search</label>
       <input id="workspace-address" data-address type="text" placeholder="Search the web or enter a URL" autocomplete="off" spellcheck="false" />
       <button class="workspace-icon-button workspace-bookmark" type="button" data-action="bookmark" aria-label="Bookmark this page" title="Bookmark this page" aria-pressed="false">
@@ -44,13 +51,14 @@
       </summary>
       <nav aria-label="Nebula pages">
         <p>Nebula</p>
-        <button type="button" data-action="show-history">History</button>
-        <button type="button" data-action="show-bookmarks">Bookmarks</button>
-        <a href="../">Home <span aria-hidden="true">↗</span></a>
-        <a href="../ai/">AI chat</a>
-        <a href="../games/">Games</a>
-        <a href="../settings/pr/">Connection settings</a>
-        <a href="../settings/appearance/">Appearance</a>
+        <button type="button" data-action="show-history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v5h5M3.5 10a9 9 0 1 1 .5 6M12 7v5l3 2" /></svg>History</button>
+        <button type="button" data-action="show-bookmarks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9L12 3Z" /></svg>Bookmarks</button>
+        <a href={`/${locale}/`}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11l8-7 8 7v9H14v-6h-4v6H4z" /></svg>Home <span aria-hidden="true">↗</span></a>
+        <button type="button" data-action="open-app" data-path="../ai/"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4zM8 10h.01M12 10h.01M16 10h.01" /></svg>AI chat</button>
+        <a href={`/${locale}/games/`}><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="11" rx="5.5" /><path d="M7.5 10.5v4M5.5 12.5h4M16 11h.01M18.5 13.5h.01" /></svg>Games</a>
+        <a href={`/${locale}/catalog/?page=1`}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9ZM12 12 4 7.5m8 4.5 8-4.5M12 12v9" /></svg>Catalog</a>
+        <a href={`/${locale}/settings/pr/`}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h7m4 0h5M4 16h3m4 0h9" /><circle cx="13" cy="8" r="2" /><circle cx="9" cy="16" r="2" /></svg>Connection settings</a>
+        <a href={`/${locale}/settings/appearance/`}><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" /><path d="M8.5 10h.01M12 7.5h.01M15.5 10h.01M12 15.5c1.5 0 2-.8 2-1.8 0-.7-.4-1.2-1-1.7" /></svg>Appearance</a>
       </nav>
     </details>
   </div>
@@ -64,6 +72,7 @@
   </div>
 
   <div data-restore class="workspace-restore" hidden>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v5h5M3.5 10a9 9 0 1 1 .5 6M12 7v5l3 2" /></svg>
     <p><strong>Pick up where you left off?</strong> Your previous tabs are ready to restore.</p>
     <button type="button" data-action="restore">Restore tabs</button>
     <button class="workspace-icon-button" type="button" data-action="dismiss-restore" aria-label="Dismiss session restore" title="Dismiss">
@@ -75,6 +84,7 @@
     <div id="workspace-stage" data-stage class="workspace-stage" role="tabpanel" aria-label="Active web page">
       <section data-empty class="workspace-empty" aria-label="New tab">
         <div class="workspace-newtab-content">
+          <div class="workspace-newtab-logo" aria-hidden="true"><Logo /></div>
           <h1 class="workspace-wordmark">Nebula</h1>
           <form data-newtab-form class="workspace-newtab-search" role="search" aria-label="New tab search">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4" /></svg>
@@ -87,7 +97,7 @@
           <div data-shortcuts class="workspace-shortcuts" aria-label="Site shortcuts"></div>
           <p class="workspace-newtab-note">Your space to explore. Your bookmarks stay on this device.</p>
         </div>
-        <a class="workspace-customize" href="../settings/appearance/">
+        <a class="workspace-customize" href={`/${locale}/settings/appearance/`}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15l-1 6Z" /></svg>
           Customize Nebula
         </a>
@@ -101,16 +111,19 @@
         </button>
       </div>
       <label class="workspace-sr" for="workspace-filter">Filter saved pages</label>
-      <input id="workspace-filter" data-filter type="search" placeholder="Search saved pages" />
+      <span class="workspace-filter-wrap">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4" /></svg>
+        <input id="workspace-filter" data-filter type="search" placeholder="Search saved pages" />
+      </span>
       <ul data-library-items></ul>
       <details class="workspace-library-options">
         <summary>History &amp; saved data</summary>
         <label class="workspace-preference"><input data-save-visits type="checkbox" /> Save history &amp; sessions on this device</label>
         <p class="workspace-help">Off by default. Turning this off deletes saved history and sessions, not bookmarks or website cookies. It does not provide anonymity.</p>
         <div class="workspace-library-actions">
-          <button type="button" data-action="export">Export bookmarks</button>
-          <label class="workspace-import">Import bookmarks<input data-import type="file" accept="application/json,.json" /></label>
-          <button type="button" data-action="clear-history">Clear saved history</button>
+          <button type="button" data-action="export"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14" /></svg>Export bookmarks</button>
+          <label class="workspace-import"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4m0 0 4 4m-4-4L8 8M5 20h14" /></svg>Import bookmarks<input data-import type="file" accept="application/json,.json" /></label>
+          <button type="button" data-action="clear-history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V5h6v2m-8 0 1 13h8l1-13M10 11v5m4-5v5" /></svg>Clear saved history</button>
         </div>
       </details>
     </aside>
@@ -185,6 +198,12 @@
   nebula-browser .workspace-app { display: grid; flex: 0 0 32px; place-items: center; width: 32px; height: 32px; margin-bottom: 4px; border-radius: 8px; color: var(--workspace-accent); }
   nebula-browser .workspace-app:hover { background: var(--workspace-hover); }
   nebula-browser .workspace-app svg { width: 23px; height: 23px; }
+  nebula-browser .workspace-logo { display: block; color: var(--workspace-accent); }
+  nebula-browser .workspace-logo svg { width: 100%; height: 100%; fill: currentColor; stroke: none; }
+  nebula-browser .workspace-app-logo { width: 23px; height: 23px; }
+  nebula-browser .workspace-newtab-logo { width: 72px; height: 72px; margin-bottom: 20px; color: var(--workspace-accent); }
+  nebula-browser .workspace-newtab-logo svg { width: 100%; height: 100%; fill: currentColor; stroke: none; }
+  nebula-browser .workspace-tab-error { color: #e37455; }
   nebula-browser [data-tabs] { display: flex; align-items: flex-end; flex: 0 1 auto; gap: 4px; min-width: 0; max-width: calc(100% - 100px); overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--workspace-border) transparent; }
   nebula-browser [data-tabs]::-webkit-scrollbar { height: 3px; }
   nebula-browser [data-tabs]::-webkit-scrollbar-track { background: transparent; }
@@ -227,7 +246,8 @@
   nebula-browser .workspace-menu[open] > summary { background: var(--workspace-hover); }
   nebula-browser .workspace-menu nav { position: absolute; top: calc(100% + 8px); right: 0; z-index: 5; width: 232px; padding: 8px; border: 1px solid var(--workspace-border); border-radius: 12px; background: var(--workspace-toolbar); box-shadow: 0 8px 24px #0004; }
   nebula-browser .workspace-menu nav p { margin: 8px 12px; padding-bottom: 12px; border-bottom: 1px solid var(--workspace-border); color: var(--workspace-muted); font-size: 12px; }
-  nebula-browser .workspace-menu nav a, nebula-browser .workspace-menu nav button { display: flex; justify-content: space-between; width: 100%; padding: 9px 12px; border-radius: 6px; }
+  nebula-browser .workspace-menu nav a, nebula-browser .workspace-menu nav button { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 12px; border-radius: 6px; }
+  nebula-browser .workspace-menu nav a > span { margin-left: auto; }
   nebula-browser .workspace-menu nav a:hover, nebula-browser .workspace-menu nav button:hover { background: var(--workspace-hover); }
 
   nebula-browser .workspace-bookmarks-bar { display: flex; flex: 0 0 32px; align-items: center; gap: 8px; min-width: 0; padding: 0 12px 4px; border-bottom: 1px solid var(--workspace-border); background: var(--workspace-toolbar); }
@@ -270,7 +290,9 @@
   nebula-browser [data-library] { display: flex; flex: 0 0 320px; flex-direction: column; gap: 16px; width: 320px; max-width: 100%; overflow-y: auto; padding: 16px; border-left: 1px solid var(--workspace-border); background: var(--workspace-surface); scrollbar-width: thin; }
   nebula-browser .workspace-library-heading { display: flex; align-items: center; justify-content: space-between; }
   nebula-browser h2 { margin: 0; font-size: 16px; font-weight: 500; }
-  nebula-browser [data-filter] { flex: 0 0 36px; width: 100%; height: 36px; padding: 8px 12px; border: 1px solid transparent; border-radius: 20px; background: var(--workspace-toolbar); font-size: 12px; }
+  nebula-browser .workspace-filter-wrap { position: relative; display: block; flex: 0 0 auto; }
+  nebula-browser .workspace-filter-wrap > svg { position: absolute; left: 11px; top: 50%; width: 16px; height: 16px; transform: translateY(-50%); color: var(--workspace-muted); pointer-events: none; }
+  nebula-browser [data-filter] { width: 100%; height: 36px; padding: 8px 12px 8px 34px; border: 1px solid transparent; border-radius: 20px; background: var(--workspace-toolbar); font-size: 12px; }
   nebula-browser [data-filter]:focus { border-color: var(--workspace-accent); outline: 0; }
   nebula-browser [data-library-items] { flex: 1; margin: 0; padding: 0; list-style: none; }
   nebula-browser [data-library-items] li { display: flex; align-items: center; gap: 4px; min-width: 0; margin: 2px 0; }
@@ -335,5 +357,7 @@
 
   @media (prefers-reduced-motion: no-preference) {
     nebula-browser button, nebula-browser a { transition: background-color 120ms ease, color 120ms ease; }
+    nebula-browser .workspace-tab-loading { animation: workspace-tab-spin 1s linear infinite; transform-origin: center; }
+    @keyframes workspace-tab-spin { to { transform: rotate(360deg); } }
   }
 </style>

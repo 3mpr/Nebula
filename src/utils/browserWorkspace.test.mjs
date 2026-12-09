@@ -209,6 +209,49 @@ test("the AI partner link opens its destination in a proxied Nebula browser fram
     }
 });
 
+test("the AI chat destination opens in a plain first-party tab without proxying Nebula itself", async () => {
+    for (const lang of ["en_US", "jp"]) {
+        const app = await fixture(null, { url: `https://nebula.example/${lang}/browser/?url=${encodeURIComponent(`/${lang}/ai/`)}` });
+        try {
+            assert.deepEqual(app.state.navigations, []);
+            assert.equal(app.state.frames.length, 0);
+            const iframe = app.query("iframe");
+            assert.ok(iframe);
+            assert.equal(iframe.getAttribute("src"), `https://nebula.example/${lang}/ai/`);
+            assert.equal(app.query("[data-address]").value, `https://nebula.example/${lang}/ai/`);
+            assert.equal(app.query('[role="tab"]').getAttribute("aria-label"), "AI chat");
+            assert.equal(app.query("[data-empty]").hidden, true);
+            assert.equal(app.query('[data-action="back"]').disabled, false);
+            assert.match(app.query("[data-site-icon] path")?.getAttribute("d") ?? "", /M7 11V8/);
+        } finally { app.close(); }
+    }
+    const app = await fixture();
+    try {
+        app.query('[data-action="open-app"]').click();
+        await settle();
+        assert.deepEqual(app.state.navigations, []);
+        assert.equal(app.state.frames.length, 0);
+        assert.equal(app.query("iframe").getAttribute("src"), "https://nebula.example/en_US/ai/");
+    } finally { app.close(); }
+});
+
+test("own Nebula sections are never proxied into a frame", async () => {
+    for (const path of ["/en_US/games/", "/en_US/catalog/?page=1", "/en_US/browser/", "/jp/settings/pr/"]) {
+        const app = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent(`https://nebula.example${path}`)}` });
+        try {
+            assert.deepEqual(app.state.navigations, []);
+            assert.equal(app.state.frames.length, 0);
+            assert.equal(app.query("iframe"), null);
+        } finally { app.close(); }
+    }
+    const app = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent("/en_US/evil/")}` });
+    try {
+        assert.deepEqual(app.state.navigations, []);
+        assert.equal(app.query("iframe"), null);
+        assert.match(app.query("[data-status]").textContent, /browser link is invalid/);
+    } finally { app.close(); }
+});
+
 test("explicit browser links reject searches, executable URLs, and embedded credentials", async () => {
     for (const destination of ["", "search terms", "example.com", "//example.com", "javascript:alert(1)", "data:text/html,hello", "file:///etc/hosts", "https://user:secret@example.com/", "https://example.com/" + "x".repeat(4096)]) {
         const app = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent(destination)}` });

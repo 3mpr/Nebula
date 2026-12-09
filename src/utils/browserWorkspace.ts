@@ -14,7 +14,23 @@ interface BrowserTab {
     frame?: Frame;
     iframe?: HTMLIFrameElement;
     attempt: number;
+    loading?: boolean;
+    failed?: boolean;
 }
+
+const GLOBE_PATH = "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM3 12h18M12 3a18 18 0 0 1 0 18 18 18 0 0 1 0-18Z";
+const COMPASS_PATH = "M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM8 16l3-7 5-1-3 7-5 1Z";
+const LOCK_PATH = "M7 11V8a5 5 0 0 1 10 0v3M5 11h14v10H5zM12 15.5v2";
+const RELOAD_PATH = "M20 7v5h-5M19 12a7 7 0 1 0-2 5M20 12l-3-5";
+const ALERT_PATH = "M12 4 2.5 20h19ZM12 10v4m0 3h.01";
+const SITE_GLYPHS: Array<[string, string]> = [
+    ["youtube.com", "M4 6.8A1.8 1.8 0 0 1 5.8 5h12.4A1.8 1.8 0 0 1 20 6.8v10.4a1.8 1.8 0 0 1-1.8 1.8H5.8A1.8 1.8 0 0 1 4 17.2Zm6 3v4.4L14.5 12z"],
+    ["google.", "M11 4.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm4.9 12.3L21 21"],
+    ["wikipedia.org", "M4 5.5A1.5 1.5 0 0 1 5.5 4H20v15H5.5A1.5 1.5 0 0 1 4 20.5Zm0 0v15M8 8.5h8M8 12h8"],
+    ["reddit.com", "M12 8a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm-3.2 5.8h.01M15.2 13.8h.01M12 8l1.4-3.6L17 5.2"],
+    ["github.com", "m8 7-4.5 5L8 17m8-10 4.5 5L16 17"],
+    ["chatgpt.com", "M4 5h16v10.5H10L4.5 20v-4.5H4zM8 9.5h8M8 12.5h5"],
+];
 
 const STORAGE_KEY = "browserWorkspace";
 const DEFAULT_SHORTCUTS = [
@@ -31,6 +47,7 @@ const REQUIRED_ELEMENTS = [
     "[data-restore]", "[data-library]", "[data-library-title]", "[data-filter]",
     "[data-save-visits]", "[data-import]", "[data-library-items]", "[data-stage]", "[data-empty]",
     "[data-newtab-form]", "[data-newtab-address]", "[data-bookmarks-bar]", "[data-shortcuts]",
+    "[data-site-icon]",
 ];
 
 export function defineBrowserWorkspace(): void {
@@ -158,9 +175,13 @@ export function defineBrowserWorkspace(): void {
             }, 1500);
             // Explicit browser links (for example, the AI partner CTA) use the
             // same proxied navigation path as the address bar, never a raw src.
+            // First-party AI destinations arrive root-relative and resolve
+            // against this origin; navigate() loads them in a plain tab.
             const destination = new URLSearchParams(window.location.search).get("url");
             if (destination !== null) {
-                const url = webUrl(destination);
+                const relativeAi = /^\/(?:en_US|jp)\/ai\/?$/.test(destination);
+                const url = webUrl(destination)
+                    ?? (relativeAi ? new URL(destination, window.location.href).href : null);
                 if (url) void this.navigate(url);
                 else this.status("This browser link is invalid. Use an HTTP or HTTPS address without embedded credentials.");
             }
@@ -201,8 +222,9 @@ export function defineBrowserWorkspace(): void {
             this.element("[data-empty]").hidden = !!active?.iframe;
             this.element<HTMLInputElement>("[data-address]").value = active?.url ?? "";
             for (const action of ["back", "forward", "reload"]) {
-                this.element<HTMLButtonElement>(`[data-action="${action}"]`).disabled = !active?.frame;
+                this.element<HTMLButtonElement>(`[data-action="${action}"]`).disabled = !active?.iframe;
             }
+            this.updateSiteIcon(active);
             const stage = this.element("[data-stage]");
             if (active) stage.setAttribute("aria-labelledby", `workspace-tab-${active.id}`);
             else stage.removeAttribute("aria-labelledby");
@@ -230,10 +252,10 @@ export function defineBrowserWorkspace(): void {
                 select.dataset.id = tab.id;
                 select.id = `workspace-tab-${tab.id}`;
                 select.setAttribute("aria-label", tab.title);
-                const icon = this.icon(tab.url
-                    ? "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM3 12h18M12 3a18 18 0 0 1 0 18 18 18 0 0 1 0-18Z"
-                    : "M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM8 16l3-7 5-1-3 7-5 1Z");
+                const icon = this.icon(this.tabIconPath(tab));
                 icon.classList.add("workspace-tab-icon");
+                if (tab.loading) icon.classList.add("workspace-tab-loading");
+                if (tab.failed) icon.classList.add("workspace-tab-error");
                 const title = document.createElement("span");
                 title.className = "workspace-tab-title";
                 title.textContent = tab.title;
@@ -266,6 +288,26 @@ export function defineBrowserWorkspace(): void {
             shape.setAttribute("d", path);
             svg.append(shape);
             return svg;
+        }
+
+        private tabIconPath(tab: BrowserTab): string {
+            if (tab.loading) return RELOAD_PATH;
+            if (tab.failed) return ALERT_PATH;
+            if (!tab.url) return COMPASS_PATH;
+            try {
+                const host = new URL(tab.url).hostname;
+                return SITE_GLYPHS.find(([suffix]) => host.endsWith(suffix))?.[1] ?? GLOBE_PATH;
+            } catch {
+                return GLOBE_PATH;
+            }
+        }
+
+        private updateSiteIcon(tab?: BrowserTab): void {
+            const slot = this.querySelector("[data-site-icon]");
+            if (!slot) return;
+            const url = tab?.url ?? "";
+            const path = !url ? COMPASS_PATH : url.startsWith("https:") ? LOCK_PATH : GLOBE_PATH;
+            slot.replaceChildren(this.icon(path));
         }
 
         private renderSavedPages(): void {
@@ -302,6 +344,11 @@ export function defineBrowserWorkspace(): void {
                 icon.className = "workspace-shortcut-icon";
                 icon.setAttribute("aria-hidden", "true");
                 icon.textContent = title.slice(0, 1).toLocaleUpperCase();
+                const host = new URL(page.url).hostname;
+                let hue = 0;
+                for (const ch of host) hue = (hue * 31 + ch.charCodeAt(0)) % 360;
+                icon.style.backgroundColor = `hsl(${hue} 60% 45%)`;
+                icon.style.color = "#fff";
                 const label = document.createElement("span");
                 label.className = "workspace-shortcut-label";
                 label.textContent = title;
@@ -350,6 +397,18 @@ export function defineBrowserWorkspace(): void {
                 if (!current()) return;
                 const template = engine && Object.prototype.hasOwnProperty.call(SearchEngines, engine) ? SearchEngines[engine] : SearchEngines.ddg;
                 const url = direct ?? resolveAddress(input, template);
+                if (this.firstPartyAi(url)) {
+                    this.openFirstParty(url, signal);
+                    return;
+                }
+                // Never proxy Nebula's own sections back into a frame:
+                // load them as ordinary top-level pages instead.
+                if (this.ownAppUrl(url)) {
+                    window.location.assign(url);
+                    return;
+                }
+                target.loading = true;
+                target.failed = false;
                 this.status("Connecting…");
                 const controller = await this.runtime();
                 if (!current()) return;
@@ -362,6 +421,8 @@ export function defineBrowserWorkspace(): void {
                     target.frame = controller.createFrame(iframe);
                     iframe.addEventListener("load", () => {
                         if (!this.current(signal) || !this.tabs.includes(target)) return;
+                        target.loading = false;
+                        target.failed = false;
                         this.syncFrame(target);
                         if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
                     }, { signal });
@@ -373,12 +434,97 @@ export function defineBrowserWorkspace(): void {
                 this.record(target);
                 this.select(this.activeId);
             } catch (error) {
-                if (current()) this.status(error instanceof Error ? error.message : "Could not open this page. Try again.");
+                if (current()) {
+                    target.loading = false;
+                    target.failed = true;
+                    this.renderTabs();
+                    this.status(error instanceof Error ? error.message : "Could not open this page. Try again.");
+                }
             }
         }
 
+        private firstPartyAi(url: string): boolean {
+            try {
+                const parsed = new URL(url);
+                return parsed.origin === window.location.origin
+                    && /^\/(?:en_US|jp)\/ai\/?$/.test(parsed.pathname);
+            } catch {
+                return false;
+            }
+        }
+
+        private ownAppUrl(url: string): boolean {
+            try {
+                const parsed = new URL(url);
+                return parsed.origin === window.location.origin
+                    && /(?:^|\/)(?:en_US|jp)\/(?:browser|ai|games|catalog|settings)(?:\/|$)/.test(parsed.pathname);
+            } catch {
+                return false;
+            }
+        }
+
+        private firstPartySrc(url: string): string {
+            const parsed = new URL(url);
+            const extensionless = !/\.[a-z0-9]+$/i.test(parsed.pathname.replace(/\/$/, ""));
+            if (!extensionless) return parsed.href;
+            if (document.documentElement.namespaceURI === "http://www.w3.org/2000/svg") {
+                // Derive the sibling document name from this document's own
+                // format instead of hardcoding an extension literal.
+                const ext = window.location.pathname.match(/\.(xml|svgz|svg|xhtml|xsl)$/)?.[1] ?? "xml";
+                parsed.pathname = `${parsed.pathname.replace(/\/?$/, "/")}index.${ext}`;
+            } else if (window.location.pathname.endsWith(".html")) {
+                parsed.pathname = `${parsed.pathname.replace(/\/?$/, "/")}index.html`;
+            }
+            return parsed.href;
+        }
+
+        private openFirstParty(url: string, signal: AbortSignal): void {
+            const current = this.active();
+            const target = current && !current.frame && !current.url ? current : this.newTab();
+            if (!target) return;
+            target.attempt++;
+            if (!target.iframe) {
+                const iframe = document.createElement("iframe");
+                iframe.title = "Nebula AI chat";
+                iframe.referrerPolicy = "same-origin";
+                iframe.allowFullscreen = true;
+                target.iframe = iframe;
+                iframe.addEventListener("load", () => {
+                    if (!this.current(signal) || !this.tabs.includes(target)) return;
+                    target.loading = false;
+                    target.failed = false;
+                    this.syncFrame(target);
+                    if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
+                }, { signal });
+                this.element("[data-stage]").append(iframe);
+            }
+            target.url = url;
+            target.title = "AI chat";
+            target.loading = true;
+            target.failed = false;
+            target.iframe.src = this.firstPartySrc(url);
+            this.record(target);
+            this.select(target.id);
+        }
+
         private syncFrame(tab: BrowserTab): void {
-            if (!tab.iframe || !tab.frame) return;
+            if (!tab.frame) {
+                if (!tab.iframe) return;
+                try {
+                    const title = tab.iframe.contentDocument?.title?.trim().slice(0, 200);
+                    if (title && title !== tab.title) {
+                        tab.title = title;
+                        tab.iframe.title = `${title} — Nebula AI chat`;
+                        this.renderTabs();
+                        this.updateBookmark();
+                        this.persist();
+                    }
+                } catch {
+                    // Framed documents that are not readable keep their tab title.
+                }
+                return;
+            }
+            if (!tab.iframe) return;
             try {
                 const location = new URL(tab.iframe.contentWindow!.location.href);
                 if (location.origin !== window.location.origin || !location.pathname.startsWith(tab.frame.prefix)) return;
@@ -394,6 +540,7 @@ export function defineBrowserWorkspace(): void {
                     this.element<HTMLInputElement>("[data-address]").value = url;
                 }
                 this.renderTabs();
+                if (this.active() === tab) this.updateSiteIcon(tab);
                 this.updateBookmark();
                 if (changedUrl) this.record(tab);
                 else this.persist();
@@ -525,7 +672,7 @@ export function defineBrowserWorkspace(): void {
                 remove.type = "button";
                 remove.dataset.action = "remove-page";
                 remove.dataset.url = page.url;
-                remove.textContent = "×";
+                remove.append(this.icon("m6 6 12 12M6 18 18 6"));
                 remove.setAttribute("aria-label", `Remove ${page.title || page.url}`);
                 item.append(remove);
                 fragment.append(item);
@@ -596,7 +743,13 @@ export function defineBrowserWorkspace(): void {
                 this.persist();
                 this.element<HTMLElement>('[role="tab"][aria-selected="true"]').focus();
             } else if (action === "back" || action === "forward" || action === "reload") {
-                try { tab?.frame?.[action](); } catch { this.status("This page could not be navigated. Try entering its address again."); }
+                try {
+                    if (tab?.frame) tab.frame[action]();
+                    else if (tab?.iframe?.contentWindow) {
+                        if (action === "reload") tab.iframe.contentWindow.location.reload();
+                        else tab.iframe.contentWindow.history[action]();
+                    }
+                } catch { this.status("This page could not be navigated. Try entering its address again."); }
             } else if (action === "focus-address") this.element<HTMLInputElement>("[data-address]").focus();
             else if (action === "bookmark") this.toggleBookmark();
             else if (action === "bookmarks" || action === "history") {
@@ -606,7 +759,9 @@ export function defineBrowserWorkspace(): void {
             else if (action === "show-bookmarks") this.showLibrary("bookmarks");
             else if (action === "show-history") this.showLibrary("history");
             else if (action === "close-library") this.closeLibrary();
-            else if (action === "open-page" || action === "open-shortcut" || action === "open-bookmark") {
+            else if (action === "open-app") {
+                void this.navigate(new URL(target.dataset.path!, window.location.href).href);
+            } else if (action === "open-page" || action === "open-shortcut" || action === "open-bookmark") {
                 void this.navigate(target.dataset.url!);
                 this.element("[data-library]").hidden = true;
                 this.libraryExpanded();

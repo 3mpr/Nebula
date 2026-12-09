@@ -2,6 +2,7 @@
 import { Icon } from "astro-icon/components";
 import { getLangFromUrl, useTranslations } from "../i18n/utils";
 import HeaderButton from "./HeaderButton.astro";
+import { appBrowserUrl, browserDestUrl } from "../utils/browserLink";
 const lang = getLangFromUrl(Astro.url);
 const t = useTranslations(lang);
 import { MARKETPLACE_ENABLED } from "astro:env/client";
@@ -17,7 +18,7 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
   <HeaderButton text="Browser" route={`/${lang}/browser/`}>
     <Icon name="ph:browser" class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color" />
   </HeaderButton>
-  <HeaderButton text="AI Chat" route={`/${lang}/ai/`}>
+  <HeaderButton text="AI Chat" route={appBrowserUrl(lang, '/ai/')} reload>
     <Icon name="ph:chat-circle-dots" class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color" />
   </HeaderButton>
   <HeaderButton text={t("header.games")} route={`/${lang}/games/`}>
@@ -43,7 +44,7 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
         />
     </HeaderButton>
   }
-  <HeaderButton text={t("header.morelinks")} route="https://discord.gg/g6aHY2Ufhx">
+  <HeaderButton text={t("header.morelinks")} route={browserDestUrl(lang, "https://discord.gg/g6aHY2Ufhx")} target="_blank" rel="noopener noreferrer" reload>
     <Icon
       name="ph:link-bold"
       class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color md:h-6 md:w-6"

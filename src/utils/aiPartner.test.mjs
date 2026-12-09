@@ -29,9 +29,11 @@ test("AI chat advertises the partnership with a browser-routed link and private 
     assert.match(markup, /Nebula does not save your chats; API providers may retain requests/);
 });
 
-test("AI chat is reachable from desktop and mobile navigation", async () => {
+test("AI chat is reachable from desktop and mobile navigation through the browser", async () => {
     for (const file of ["Header.astro", "MobileNavigation.astro"]) {
         const markup = await readFile(new URL(`../components/${file}`, import.meta.url), "utf8");
-        assert.match(markup, /text="AI Chat" route=\{`\/\$\{lang\}\/ai\/`\}/);
+        assert.match(markup, /text="AI Chat" route=\{appBrowserUrl\(lang, '\/ai\/'\)\} reload/);
     }
+    const home = await readFile(new URL("../pages/[lang]/index.astro", import.meta.url), "utf8");
+    assert.match(home, /href=\{appBrowserUrl\(lang, '\/ai\/'\)\} data-astro-reload/);
 });

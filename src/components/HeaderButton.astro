@@ -1,11 +1,14 @@
 ---
-const { text, route } = Astro.props;
+const { text, route, target, rel, reload } = Astro.props;
 const currentPath = Astro.url.pathname.replace(/\/+$/, "") || "/";
 let isCurrent = false;
 
 try {
   const destination = new URL(route, Astro.url);
-  isCurrent = destination.origin === Astro.url.origin &&
+  // Workspace deep links (?url=…) point at the browser page but must not
+  // mark it current from unrelated sections.
+  isCurrent = !destination.searchParams.has("url") &&
+    destination.origin === Astro.url.origin &&
     (destination.pathname.replace(/\/+$/, "") || "/") === currentPath;
 } catch {
   // Keep malformed or external destinations as ordinary links.
@@ -18,6 +21,9 @@ try {
     isCurrent && "is-current",
   ]}
   href={route}
+  target={target}
+  rel={rel}
+  data-astro-reload={reload || undefined}
   aria-current={isCurrent ? "page" : undefined}
 >
   <slot />

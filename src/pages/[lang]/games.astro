@@ -1,7 +1,18 @@
 ---
 import Layout from "@layouts/Layout.astro";
 import { STATIC_PATHS } from "../../i18n/utils";
+import { SPACE_ORIGIN } from "astro:env/client";
+import { gamesBrowserUrl } from "../../utils/space-origin";
 export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: { ...params } }));
+
+const lang = Astro.params.lang ?? "en_US";
+let gamesHref: string | null = null;
+let configError: string | null = null;
+try {
+    gamesHref = gamesBrowserUrl(lang, SPACE_ORIGIN || "");
+} catch (error) {
+    configError = error instanceof Error ? error.message : "Configure services.space_origin with an HTTP(S) Space origin.";
+}
 ---
 
 <Layout title="Chango Games">
@@ -13,42 +24,32 @@ export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: 
             </div>
             <span class="hidden rounded-full border border-border-color bg-input px-3 py-1 text-xs text-text-color/65 sm:inline-flex sm:items-center sm:gap-2"><span class="h-1.5 w-1.5 rounded-full bg-navbar-text-color" aria-hidden="true"></span>Ready to play</span>
         </div>
-        <div class="relative min-h-0 flex-1 p-2 sm:p-4">
-            <p id="space-config-error" role="alert" hidden class="absolute inset-x-4 top-8 z-10 mx-auto max-w-xl rounded-2xl border border-input-border-color bg-navbar-color px-5 py-4 text-center text-sm leading-6 shadow-xl shadow-black/20"></p>
-            <div class="h-full overflow-hidden rounded-2xl border border-border-color bg-input shadow-2xl shadow-black/20">
-                <iframe id="chango" title="Chango Games" class="h-full w-full" src="/loading"></iframe>
+        <div class="relative flex min-h-0 flex-1 items-center justify-center p-6">
+            <div class="w-full max-w-md text-center">
+                {configError ? (
+                    <p id="space-config-error" role="alert" class="rounded-2xl border border-input-border-color bg-navbar-color px-5 py-4 text-sm leading-6 shadow-xl shadow-black/20">{configError}</p>
+                ) : (
+                    <>
+                        <h2 class="text-xl font-semibold">Games open in the Nebula browser</h2>
+                        <p class="mt-3 text-sm leading-6 text-text-color/70">Play Space games in a Nebula browser tab, with the address bar, tabs, bookmarks, and history.</p>
+                        <a id="games-browser-link" href={gamesHref} data-astro-reload class="mt-6 inline-flex items-center justify-center rounded-full bg-navbar-text-color px-6 py-3 text-sm font-semibold text-primary transition hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-navbar-text-color">Open games in Nebula browser</a>
+                    </>
+                )}
             </div>
         </div>
     </main>
 </Layout>
 <script>
     import { EventHandler } from "@utils/events";
-    import { Elements } from "@utils/index";
-    import { SPACE_ORIGIN } from "astro:env/client";
-    import { spaceGamesUrl, waitForProxyController } from "@utils/proxyContext";
-    
-    const init = async () => {
-        const el = Elements.select([
-            { type: 'id', val: 'chango' }
-        ]);
-        const chango = Elements.exists<HTMLIFrameElement>(await el.next());
-        try {
-            const url = spaceGamesUrl(SPACE_ORIGIN || "");
-            const controller = await waitForProxyController(window);
-            await controller.wait();
-            const frame = controller.createFrame(chango);
-            frame.go(url);
-        } catch (error) {
-            chango.hidden = true;
-            const message = document.getElementById("space-config-error")!;
-            message.hidden = false;
-            message.textContent = error instanceof Error ? error.message : "Configure services.space_origin with an HTTP(S) Space origin.";
-        }
+
+    const openGames = () => {
+        const link = document.getElementById("games-browser-link") as HTMLAnchorElement | null;
+        if (link) window.location.replace(link.href);
     };
 
     new EventHandler({
         events: {
-            "astro:page-load": init
+            "astro:page-load": openGames
         },
         logging: false
     })

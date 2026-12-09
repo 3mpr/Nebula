@@ -1,6 +1,7 @@
 import { installScramjetProxyContext } from './proxyContext-generated/proxy-context-host.js';
 import adapterSource from './proxyContext-generated/proxy-context-adapter.js?raw';
 export { spaceGamesUrl } from './space-origin.ts';
+export { gamesBrowserUrl } from './space-origin.ts';
 export { waitForProxyController } from './proxyContext-ready';
 
 export function installProxyContext(controller: unknown): () => void {
