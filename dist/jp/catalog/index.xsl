@@ -166,7 +166,7 @@ try {
   var b = d.querySelector("body");
 
   function loadModules() {
-    var mods = [{"src":"../../_astro/Loader.astro_astro_type_script_index_0_lang.BwckHVVA.js","co":false},{"src":"../../_astro/ClientRouter.astro_astro_type_script_index_0_lang.Wy4CtXGu.js","co":false},{"src":"../../_astro/Layout.astro_astro_type_script_index_0_lang.sVfaabrj.js","co":false},{"src":"../../_astro/MobileNavigation.astro_astro_type_script_index_0_lang.B-0FxDcu.js","co":false},{"src":"../../_astro/index.astro_astro_type_script_index_0_lang.D9FAf1uS.js","co":false}];
+    var mods = [{"src":"../../_astro/Loader.astro_astro_type_script_index_0_lang.BwckHVVA.js","co":false},{"src":"../../_astro/ClientRouter.astro_astro_type_script_index_0_lang.Wy4CtXGu.js","co":false},{"src":"../../_astro/Layout.astro_astro_type_script_index_0_lang.sVfaabrj.js","co":false},{"src":"../../_astro/MobileNavigation.astro_astro_type_script_index_0_lang.B-0FxDcu.js","co":false},{"src":"../../_astro/index.astro_astro_type_script_index_0_lang.TTA87ebw.js","co":false}];
     var remaining = mods.length;
     mods.forEach(function(m) {
       var s = d.createElementNS(ns, "script");
