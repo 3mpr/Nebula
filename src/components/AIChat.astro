@@ -73,7 +73,11 @@ const { lang } = Astro.props;
             <p class="ai-status" data-status role="status" aria-live="polite" aria-atomic="true">Ready when you are. Add an API key and choose a model.</p>
             <form class="ai-composer" data-composer>
                 <label for="ai-message" class="ai-message-label">Message</label>
-                <textarea id="ai-message" data-message rows="3" maxlength="32000" placeholder="Ask a question, write something, or explore an idea…" required aria-describedby="ai-message-hint"></textarea>
+                <div class="ai-attachments" data-attachments hidden>
+                    <span class="ai-attachment-label">Shared tab image</span>
+                    <span class="ai-attachment-thumbs" data-attachment-thumbs></span>
+                </div>
+                <textarea id="ai-message" data-message rows="3" maxlength="32000" placeholder="Ask a question, write something, or explore an idea…" aria-describedby="ai-message-hint"></textarea>
                 <div class="ai-composer-footer">
                     <small id="ai-message-hint">Superfission does not save your chats; API providers may retain requests. Stop ends the wait, but the provider may still finish processing. AI responses can be inaccurate.</small>
                     <div class="ai-composer-actions">
@@ -141,6 +145,13 @@ const { lang } = Astro.props;
     .ai-status { font-size: 13px; min-height: 24px; padding: 16px 0; overflow-wrap: anywhere; }
     .ai-status[data-error="true"] { border-left: 3px solid var(--navbar-link-color); padding-left: 12px; }
     .ai-composer { border-top: 1px solid var(--border-color); padding-top: 16px; }
+    .ai-attachments { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+    .ai-attachments[hidden] { display: none; }
+    .ai-attachment-label { font-size: 12px; font-weight: 600; }
+    .ai-attachment-thumbs { display: inline-flex; flex-wrap: wrap; gap: 10px; }
+    .ai-attachment { display: inline-flex; align-items: center; gap: 6px; }
+    .ai-attachment-thumb { height: 56px; width: auto; max-width: 160px; border-radius: 8px; border: 1px solid var(--border-color); object-fit: cover; }
+    .ai-attachment-remove { min-height: 32px; }
     .ai-message-label { display: block; margin-bottom: 8px; font-size: 13px; }
     textarea { display: block; resize: vertical; min-height: 88px; max-height: 240px; }
     .ai-composer-footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 12px; }

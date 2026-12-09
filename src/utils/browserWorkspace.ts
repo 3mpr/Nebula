@@ -7,6 +7,7 @@ import {
     type BrowserData, type SavedPage,
 } from "./browserData";
 import { spaceGamesUrl } from "./space-origin";
+import { captureTabImage } from "./tabCapture";
 import { SPACE_ORIGIN } from "astro:env/client";
 
 interface BrowserTab {
@@ -1069,6 +1070,46 @@ export function defineBrowserWorkspace(): void {
             await scripting.insertCssIntoDocument(target.doc, cssTexts);
         }
 
+        private async shareTabToAi(): Promise<void> {
+            const signal = this.events?.signal;
+            const tab = this.active();
+            if (!signal || !this.current(signal)) return;
+            if (!tab?.iframe) {
+                this.status("Open a web page tab first, then share it to AI chat.");
+                return;
+            }
+            this.status("Capturing this tab for AI chat…");
+            let dataUrl: string;
+            try {
+                dataUrl = await captureTabImage();
+            } catch (error) {
+                console.error("[share-to-ai] capture failed:", error);
+                if (this.current(signal)) {
+                    this.status(error instanceof Error ? error.message : "Could not capture this tab. Try again.");
+                }
+                return;
+            }
+            if (!this.current(signal)) return;
+            let target = this.tabs.find((item) => item.panel);
+            if (target) {
+                this.select(target.id);
+            } else {
+                this.openInternal(this.internalUrl("ai"), signal, "ai");
+                target = this.active();
+            }
+            const host = target?.panel?.firstElementChild as
+                | (HTMLElement & { __sfPendingImages?: string[] })
+                | null
+                | undefined;
+            if (!target?.panel || !host) {
+                this.status("AI chat is not available right now.");
+                return;
+            }
+            host.__sfPendingImages = [...(host.__sfPendingImages ?? []), dataUrl];
+            host.dispatchEvent(new CustomEvent("sf:ai-attach-image", { detail: { dataUrl }, bubbles: true }));
+            this.status("Tab captured and attached in AI chat. Add a message and press Send.");
+        }
+
         private applyExtensionContentScripts(tab: BrowserTab): void {
             try {
                 if (!tab.frame || !tab.iframe) return;
@@ -1287,6 +1328,7 @@ export function defineBrowserWorkspace(): void {
             } else if (action === "focus-address") this.element<HTMLInputElement>("[data-address]").focus();
             else if (action === "bookmark") this.toggleBookmark();
             else if (action === "open-extensions") void this.navigate("sf://extensions");
+            else if (action === "share-to-ai") void this.shareTabToAi();
             else if (action === "bookmarks" || action === "history") {
                 if (!this.element("[data-library]").hidden && this.library === action) this.closeLibrary();
                 else this.showLibrary(action);

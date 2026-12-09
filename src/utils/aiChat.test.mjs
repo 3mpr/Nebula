@@ -233,6 +233,37 @@ test('chat sends only a trimmed model, role/content messages, and stream:false',
 	});
 });
 
+test('chat sends validated image parts and rejects malformed image data', async () => {
+	const { api, calls } = fixture(async () => chatResponse('Seen.'));
+	const result = await api.requestAIChat(connection, [
+		{
+			role: 'user',
+			content: [
+				{ type: 'text', text: 'What is this?' },
+				{ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AAAA' } }
+			]
+		}
+	]);
+	assert.equal(result, 'Seen.');
+	assert.deepEqual(JSON.parse(calls[0].init.body).messages, [
+		{
+			role: 'user',
+			content: [
+				{ type: 'text', text: 'What is this?' },
+				{ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AAAA' } }
+			]
+		}
+	]);
+	for (const bad of [
+		[{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://evil.example/x.png' } }] }],
+		[{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' } }] }],
+		[{ role: 'user', content: [{ type: 'bogus', text: 'x' }] }]
+	]) {
+		await assert.rejects(api.requestAIChat(connection, bad), safeError(/user or assistant messages/));
+	}
+	assert.equal(calls.length, 1);
+});
+
 test('invalid models and message shapes/limits never reach the proxy', async () => {
 	const { api, calls } = fixture();
 	for (const model of [undefined, null, 1, '', ' ', '\ntest', 'x'.repeat(257)]) {

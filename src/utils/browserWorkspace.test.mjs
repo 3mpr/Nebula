@@ -49,6 +49,7 @@ async function fixture(initial = null, options = {}) {
             SettingsVals: { proxy: { searchEngine: "searchEngine" } },
         },
         "./proxyContext-ready": { waitForProxyController: async () => runtime },
+        "./tabCapture": { captureTabImage: async () => "data:image/jpeg;base64,AAAA" },
         "./space-origin": { spaceGamesUrl },
         "astro:env/client": { SPACE_ORIGIN: "" },
         "./browserData": {
@@ -282,6 +283,19 @@ test("sf:// addresses open internal pages in plain tabs and games proxied", asyn
         await app.go("sf://evil/");
         assert.match(app.query("[data-status]").textContent, /Unknown Superfission address/);
         assert.equal(app.state.frames.length, 0);
+    } finally { app.close(); }
+});
+
+test("sharing a tab attaches its capture to the AI panel", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://example.com/");
+        await app.click("share-to-ai");
+        await settle();
+        assert.ok(app.query(".workspace-ai-panel"));
+        const host = app.query(".workspace-ai-panel > *");
+        assert.deepEqual(JSON.parse(JSON.stringify(host.__sfPendingImages)), ["data:image/jpeg;base64,AAAA"]);
+        assert.equal(app.query("[data-address]").value, "sf://ai");
     } finally { app.close(); }
 });
 

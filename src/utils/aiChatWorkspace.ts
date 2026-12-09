@@ -16,6 +16,7 @@ export function defineAIChat(): void {
         private operation?: PendingOperation;
         private connection?: AIConnection;
         private messages: AIMessage[] = [];
+        private pendingImages: string[] = [];
 
         private element<T extends HTMLElement>(selector: string): T {
             return this.querySelector<T>(selector)!;
@@ -36,6 +37,13 @@ export function defineAIChat(): void {
                 if (target.dataset.action === "load-models") void this.loadModels();
                 else if (target.dataset.action === "new-chat") this.newChat();
                 else if (target.dataset.action === "stop") this.stop();
+                else if (target.dataset.action === "remove-image") {
+                    const index = Number(target.dataset.index);
+                    if (Number.isFinite(index)) {
+                        this.pendingImages.splice(index, 1);
+                        this.renderAttachments();
+                    }
+                }
             }, { signal });
             this.element<HTMLFormElement>("[data-composer]").addEventListener("submit", (event) => {
                 event.preventDefault();
@@ -54,6 +62,23 @@ export function defineAIChat(): void {
             this.element<HTMLTextAreaElement>("[data-message]").addEventListener("input", (event) => {
                 (event.target as HTMLTextAreaElement).setCustomValidity("");
             }, { signal });
+            // The browser workspace attaches captured tab images here
+            // (property queue before connect, event afterwards).
+            const queued = (this as unknown as { __sfPendingImages?: unknown }).__sfPendingImages;
+            if (Array.isArray(queued)) {
+                for (const value of queued) {
+                    if (typeof value === "string" && value.startsWith("data:image/")) this.pendingImages.push(value);
+                }
+                delete (this as unknown as { __sfPendingImages?: unknown }).__sfPendingImages;
+            }
+            this.addEventListener("sf:ai-attach-image", (event) => {
+                const dataUrl = (event as CustomEvent<{ dataUrl?: unknown }>).detail?.dataUrl;
+                if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/")) return;
+                this.pendingImages.push(dataUrl);
+                this.renderAttachments();
+                this.status("Tab image attached. Add a message and press Send.");
+            }, { signal });
+            this.renderAttachments();
             // Full-document navigation can put this page in the back/forward
             // cache without disconnecting its custom element. Do not revive a
             // previous page's credentials or conversation when it is restored.
@@ -70,6 +95,7 @@ export function defineAIChat(): void {
             this.cancelOperation();
             this.connection = undefined;
             this.messages = [];
+            this.pendingImages = [];
             const key = this.element<HTMLInputElement>("[data-api-key]");
             key.value = "";
             key.defaultValue = "";
@@ -79,6 +105,7 @@ export function defineAIChat(): void {
             draft.setCustomValidity("");
             this.element("[data-models]").replaceChildren();
             this.renderMessages();
+            this.renderAttachments();
             this.status("Chat cleared. Your API key has been removed.");
         }
 
@@ -205,7 +232,8 @@ export function defineAIChat(): void {
             const input = this.element<HTMLTextAreaElement>("[data-message]");
             const draft = input.value;
             const content = draft.trim();
-            input.setCustomValidity(content ? "" : "Enter a message before sending.");
+            const hasImages = this.pendingImages.length > 0;
+            input.setCustomValidity(content || hasImages ? "" : "Enter a message before sending.");
             if (!input.reportValidity()) {
                 this.status("Enter a message before sending.", true);
                 return;
@@ -214,12 +242,20 @@ export function defineAIChat(): void {
             const operation = this.begin("chat", connection);
             this.status("Waiting for a response through Wisp…");
             try {
-                const history: AIMessage[] = [...this.messages.map((message) => ({ ...message })), { role: "user", content }];
+                const userContent: AIMessage["content"] = hasImages
+                    ? [
+                        { type: "text", text: content || "What is in this shared tab?" },
+                        ...this.pendingImages.map((url) => ({ type: "image_url" as const, image_url: { url } })),
+                    ]
+                    : content;
+                const history: AIMessage[] = [...this.messages.map((message) => ({ ...message })), { role: "user", content: userContent }];
                 const response = await requestAIChat(connection, history, operation.controller.signal);
                 if (!this.current(operation)) return;
                 // Only commit complete pairs. Failed or stopped drafts stay retryable, without duplicate turns.
                 const firstNewMessage = this.messages.length;
-                this.messages.push({ role: "user", content }, { role: "assistant", content: response });
+                this.messages.push({ role: "user", content: userContent }, { role: "assistant", content: response });
+                this.pendingImages = [];
+                this.renderAttachments();
                 if (input.value === draft) input.value = "";
                 this.renderMessages(firstNewMessage);
                 this.status("Response received. Ready for your next message.");
@@ -242,10 +278,12 @@ export function defineAIChat(): void {
         private newChat(): void {
             this.cancelOperation();
             this.messages = [];
+            this.pendingImages = [];
             const input = this.element<HTMLTextAreaElement>("[data-message]");
             input.value = "";
             input.setCustomValidity("");
             this.renderMessages();
+            this.renderAttachments();
             this.status("New chat ready. Previous messages cleared.");
             input.focus();
         }
@@ -266,6 +304,29 @@ export function defineAIChat(): void {
             status.dataset.error = String(error);
         }
 
+        private renderAttachments(): void {
+            const box = this.querySelector("[data-attachments]");
+            const thumbs = this.querySelector("[data-attachment-thumbs]");
+            if (!box || !thumbs) return;
+            box.hidden = this.pendingImages.length === 0;
+            thumbs.replaceChildren(...this.pendingImages.map((url, index) => {
+                const wrap = document.createElement("span");
+                wrap.className = "ai-attachment";
+                const img = document.createElement("img");
+                img.src = url;
+                img.alt = "Shared tab image";
+                img.className = "ai-attachment-thumb";
+                const remove = document.createElement("button");
+                remove.type = "button";
+                remove.className = "ai-button ai-secondary ai-attachment-remove";
+                remove.dataset.action = "remove-image";
+                remove.dataset.index = String(index);
+                remove.textContent = "Remove";
+                wrap.append(img, remove);
+                return wrap;
+            }));
+        }
+
         private renderMessages(start = 0): void {
             const thread = this.element("[data-thread]");
             // Completed turns are immutable. Keep their nodes (and any text
@@ -282,7 +343,9 @@ export function defineAIChat(): void {
                 label.textContent = message.role === "user" ? "You" : "Assistant";
                 const content = document.createElement("p");
                 content.className = "ai-message-content";
-                content.textContent = message.content;
+                content.textContent = typeof message.content === "string"
+                    ? message.content
+                    : message.content.filter((part) => part.type === "text").map((part) => part.text).join(" ") || "[Shared tab image]";
                 item.append(label, content);
                 additions.append(item);
             }

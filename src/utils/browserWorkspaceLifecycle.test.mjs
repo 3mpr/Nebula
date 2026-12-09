@@ -66,6 +66,7 @@ async function fixture(options = {}) {
             SettingsVals: { proxy: { searchEngine: "searchEngine" } },
         },
         "./proxyContext-ready": { waitForProxyController: async () => runtime },
+        "./tabCapture": { captureTabImage: async () => "data:image/jpeg;base64,AAAA" },
         "./space-origin": { spaceGamesUrl },
         "astro:env/client": { SPACE_ORIGIN: "" },
         "./browserData": browserData,

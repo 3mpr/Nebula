@@ -7,10 +7,18 @@ export type AIConnection = {
 	model: string;
 };
 
+export type AIMessagePart =
+	| { type: 'text'; text: string }
+	| { type: 'image_url'; image_url: { url: string } };
+
 export type AIMessage = {
 	role: 'user' | 'assistant';
-	content: string;
+	content: string | AIMessagePart[];
 };
+
+const MAX_IMAGE_DATA_URL_LENGTH = 6_000_000;
+const MAX_IMAGES_PER_MESSAGE = 4;
+const IMAGE_DATA_URL = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
 
 export class AIChatError extends Error {
 	constructor(message: string) {
@@ -160,22 +168,53 @@ function validateMessages(messages: AIMessage[]): AIMessage[] {
 	let totalLength = 0;
 	const validated: AIMessage[] = [];
 	for (const message of messages) {
-		if (
-			!isRecord(message) ||
-			(message.role !== 'user' && message.role !== 'assistant') ||
-			typeof message.content !== 'string' ||
-			!message.content.trim() ||
-			message.content.length > MAX_MESSAGE_LENGTH
-		) {
+		if (!isRecord(message) || (message.role !== 'user' && message.role !== 'assistant')) {
 			throw new AIChatError(ERRORS.messages);
 		}
-		totalLength += message.content.length;
+		let content: AIMessage['content'];
+		let textLength = 0;
+		if (typeof message.content === 'string') {
+			if (!message.content.trim() || message.content.length > MAX_MESSAGE_LENGTH) {
+				throw new AIChatError(ERRORS.messages);
+			}
+			content = message.content;
+			textLength = message.content.length;
+		} else if (Array.isArray(message.content)) {
+			const parts: AIMessagePart[] = [];
+			let images = 0;
+			for (const part of message.content) {
+				if (!isRecord(part)) throw new AIChatError(ERRORS.messages);
+				if (part.type === 'text' && typeof part.text === 'string') {
+					if (part.text.length > MAX_MESSAGE_LENGTH) throw new AIChatError(ERRORS.messages);
+					parts.push({ type: 'text', text: part.text });
+					textLength += part.text.length;
+				} else if (
+					part.type === 'image_url' &&
+					isRecord(part.image_url) &&
+					typeof part.image_url.url === 'string' &&
+					part.image_url.url.length <= MAX_IMAGE_DATA_URL_LENGTH &&
+					IMAGE_DATA_URL.test(part.image_url.url)
+				) {
+					parts.push({ type: 'image_url', image_url: { url: part.image_url.url } });
+					images += 1;
+				} else {
+					throw new AIChatError(ERRORS.messages);
+				}
+			}
+			if (parts.length === 0 || images > MAX_IMAGES_PER_MESSAGE || (textLength === 0 && images === 0)) {
+				throw new AIChatError(ERRORS.messages);
+			}
+			content = parts;
+		} else {
+			throw new AIChatError(ERRORS.messages);
+		}
+		totalLength += textLength;
 		if (totalLength > MAX_CONVERSATION_LENGTH) {
 			throw new AIChatError(ERRORS.messages);
 		}
 		// Never forward arbitrary properties such as tools, a second key, or
 		// provider-specific instructions supplied on a message object.
-		validated.push({ role: message.role, content: message.content });
+		validated.push({ role: message.role, content });
 	}
 	return validated;
 }

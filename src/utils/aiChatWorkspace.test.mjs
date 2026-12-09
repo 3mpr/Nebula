@@ -322,6 +322,25 @@ test("manual-model sends include only successful history and render both roles l
     } finally { app.close(); }
 });
 
+test("a shared tab image attaches to the next message with a preview", async () => {
+    const app = await fixture();
+    try {
+        await app.configure();
+        app.root.dispatchEvent(new app.window.CustomEvent("sf:ai-attach-image", { detail: { dataUrl: "data:image/jpeg;base64,AAAA" } }));
+        await settle();
+        assert.equal(app.query("[data-attachments]").hidden, false);
+        assert.ok(app.query("[data-attachment-thumbs] img"));
+        await app.send("What is in this tab?");
+        const sent = app.state.chats[0].messages.at(-1);
+        assert.deepEqual(JSON.parse(JSON.stringify(sent.content)), [
+            { type: "text", text: "What is in this tab?" },
+            { type: "image_url", image_url: { url: "data:image/jpeg;base64,AAAA" } },
+        ]);
+        assert.equal(app.query("[data-attachments]").hidden, true);
+        assert.deepEqual(contents(app), ["What is in this tab?", "Example response"]);
+    } finally { app.close(); }
+});
+
 test("duplicate sends are blocked and stopped drafts retry without a duplicate turn", async () => {
     const old = deferred();
     const next = deferred();
