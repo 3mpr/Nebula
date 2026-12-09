@@ -217,6 +217,16 @@ export function defineBrowserWorkspace(): void {
             return tab;
         }
 
+        private scrollSelectedTabIntoView(): void {
+            const root = this.element("[data-tabs]");
+            const selected = root.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+            if (!selected) return;
+            const strip = root.getBoundingClientRect();
+            const tab = selected.getBoundingClientRect();
+            if (tab.right > strip.right) root.scrollLeft += tab.right - strip.right;
+            else if (tab.left < strip.left) root.scrollLeft -= strip.left - tab.left;
+        }
+
         private select(id: string): void {
             this.activeId = id;
             const active = this.active();
@@ -231,6 +241,7 @@ export function defineBrowserWorkspace(): void {
             if (active) stage.setAttribute("aria-labelledby", `workspace-tab-${active.id}`);
             else stage.removeAttribute("aria-labelledby");
             this.renderTabs();
+            this.scrollSelectedTabIntoView();
             this.updateBookmark();
         }
 
