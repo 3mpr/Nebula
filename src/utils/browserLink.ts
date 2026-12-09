@@ -5,10 +5,16 @@ export function browserDestUrl(lang: string, href: string): string {
 	return `/${locale}/browser/?url=${encodeURIComponent(href)}`;
 }
 
-// First-party app sections (currently only the AI chat page) also open in the
-// workspace, as a root-relative destination the workspace resolves against
-// its own origin and loads in a plain same-origin tab — never proxied.
-// No origin is baked in, so static/SVG hosting keeps working.
+// Internal Superfission pages have sf:// addresses inside the workspace:
+// sf://ai, sf://games, sf://catalog, sf://settings, … Deep links carry the
+// sf:// destination in ?url= and the workspace resolves it package-relative.
+export function sfDestUrl(lang: string, route: string): string {
+	const locale = lang === 'jp' ? 'jp' : 'en_US';
+	return `/${locale}/browser/?url=${encodeURIComponent(`sf://${route}`)}`;
+}
+
+// First-party app sections also open in the workspace as root-relative
+// destinations resolved against the workspace document — never proxied.
 export function appBrowserUrl(lang: string, path: string): string {
 	if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) {
 		throw new Error('App destinations must be root-relative paths.');

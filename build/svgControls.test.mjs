@@ -10,6 +10,7 @@ import playformCompress from '@playform/compress';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import ts from 'typescript';
 import * as browserData from '../src/utils/browserData.ts';
+import { spaceGamesUrl } from '../src/utils/space-origin.ts';
 import { nebulaScrub } from './scrub.ts';
 import { emitStaticRouteFormats, STATIC_FORMATS } from './staticFormats.ts';
 import { buildLocalizedStaticSvg, emitLocalizedRouteSvgs, rehostStaticHtmlFiles } from './svgHost.ts';
@@ -180,6 +181,8 @@ async function startWorkspace(xml, route) {
 			SettingsVals: { proxy: { searchEngine: 'searchEngine' } }
 		},
 		'./proxyContext-ready': { waitForProxyController: async () => runtime },
+		'./space-origin': { spaceGamesUrl },
+		'astro:env/client': { SPACE_ORIGIN: '' },
 		'./browserData': browserData
 	};
 	const context = dom.getInternalVMContext();

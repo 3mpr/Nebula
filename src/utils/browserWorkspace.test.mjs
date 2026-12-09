@@ -6,6 +6,7 @@ import ts from "typescript";
 import { JSDOM } from "jsdom";
 import * as browserData from "./browserData.ts";
 import { partnerBrowserUrl } from "./aiPartner.ts";
+import { spaceGamesUrl } from "./space-origin.ts";
 
 const source = await readFile(new URL("./browserWorkspace.ts", import.meta.url), "utf8");
 const markup = (await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8")).split("<script>")[0];
@@ -48,6 +49,8 @@ async function fixture(initial = null, options = {}) {
             SettingsVals: { proxy: { searchEngine: "searchEngine" } },
         },
         "./proxyContext-ready": { waitForProxyController: async () => runtime },
+        "./space-origin": { spaceGamesUrl },
+        "astro:env/client": { SPACE_ORIGIN: "" },
         "./browserData": {
             ...browserData,
             savedPages(value, limit) {
@@ -217,8 +220,8 @@ test("the AI chat destination opens in a plain first-party tab without proxying 
             assert.equal(app.state.frames.length, 0);
             const iframe = app.query("iframe");
             assert.ok(iframe);
-            assert.equal(iframe.getAttribute("src"), `https://nebula.example/${lang}/ai/`);
-            assert.equal(app.query("[data-address]").value, `https://nebula.example/${lang}/ai/`);
+            assert.equal(iframe.getAttribute("src"), `https://nebula.example/${lang}/ai/#nebula-embed`);
+            assert.equal(app.query("[data-address]").value, "sf://ai");
             assert.equal(app.query('[role="tab"]').getAttribute("aria-label"), "AI chat");
             assert.equal(app.query("[data-empty]").hidden, true);
             assert.equal(app.query('[data-action="back"]').disabled, false);
@@ -231,7 +234,7 @@ test("the AI chat destination opens in a plain first-party tab without proxying 
         await settle();
         assert.deepEqual(app.state.navigations, []);
         assert.equal(app.state.frames.length, 0);
-        assert.equal(app.query("iframe").getAttribute("src"), "https://nebula.example/en_US/ai/");
+        assert.equal(app.query("iframe").getAttribute("src"), "https://nebula.example/en_US/ai/#nebula-embed");
     } finally { app.close(); }
 });
 
@@ -240,21 +243,56 @@ test("AI destinations keep the package prefix on CDN-hosted builds", async () =>
     try {
         assert.deepEqual(app.state.navigations, []);
         assert.equal(app.state.frames.length, 0);
-        assert.equal(app.query("iframe").getAttribute("src"), "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/en_US/ai/");
+        assert.equal(app.query("iframe").getAttribute("src"), "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/en_US/ai/#nebula-embed");
     } finally { app.close(); }
     const crossLocale = await fixture(null, { url: "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/en_US/browser/index.xml?url=%2Fjp%2Fai%2F" });
     try {
-        assert.equal(crossLocale.query("iframe").getAttribute("src"), "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/jp/ai/");
+        assert.equal(crossLocale.query("iframe").getAttribute("src"), "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/jp/ai/#nebula-embed");
     } finally { crossLocale.close(); }
 });
 
+test("sf:// addresses open internal pages in plain tabs and games proxied", async () => {
+    const ai = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent("sf://ai")}` });
+    try {
+        assert.deepEqual(ai.state.navigations, []);
+        assert.equal(ai.state.frames.length, 0);
+        assert.equal(ai.query("iframe").getAttribute("src"), "https://nebula.example/en_US/ai/#nebula-embed");
+        assert.equal(ai.query("[data-address]").value, "sf://ai");
+    } finally { ai.close(); }
+    const games = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent("sf://games")}` });
+    try {
+        assert.deepEqual(games.state.navigations, ["https://gointospace.app/?view=games"]);
+        assert.equal(games.state.frames.length, 1);
+        assert.equal(games.query("[data-address]").value, "sf://games");
+    } finally { games.close(); }
+    const app = await fixture();
+    try {
+        await app.go("sf://catalog");
+        assert.deepEqual(app.state.navigations, []);
+        assert.equal(app.state.frames.length, 0);
+        assert.equal(app.query("iframe").getAttribute("src"), "https://nebula.example/en_US/catalog/?page=1#nebula-embed");
+        assert.equal(app.query("[data-address]").value, "sf://catalog");
+        await app.go("sf://evil/");
+        assert.match(app.query("[data-status]").textContent, /Unknown Superfission address/);
+        assert.equal(app.state.frames.length, 0);
+    } finally { app.close(); }
+});
+
 test("own Nebula sections are never proxied into a frame", async () => {
-    for (const path of ["/en_US/games/", "/en_US/catalog/?page=1", "/en_US/browser/", "/jp/settings/pr/"]) {
+    for (const path of ["/en_US/games/", "/en_US/browser/"]) {
         const app = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent(`https://nebula.example${path}`)}` });
         try {
             assert.deepEqual(app.state.navigations, []);
             assert.equal(app.state.frames.length, 0);
             assert.equal(app.query("iframe"), null);
+        } finally { app.close(); }
+    }
+    for (const path of ["/en_US/catalog/?page=1", "/jp/settings/pr/", "/en_US/ai/"]) {
+        const app = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent(`https://nebula.example${path}`)}` });
+        try {
+            assert.deepEqual(app.state.navigations, []);
+            assert.equal(app.state.frames.length, 0);
+            assert.match(app.query("iframe").getAttribute("src"), /#nebula-embed$/);
         } finally { app.close(); }
     }
     const app = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent("/en_US/evil/")}` });

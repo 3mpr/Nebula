@@ -6,6 +6,8 @@ import {
     MAX_BOOKMARKS, MAX_HISTORY, MAX_TABS, readBrowserData, resolveAddress, savedPages, webUrl,
     type BrowserData, type SavedPage,
 } from "./browserData";
+import { spaceGamesUrl } from "./space-origin";
+import { SPACE_ORIGIN } from "astro:env/client";
 
 interface BrowserTab {
     id: string;
@@ -16,7 +18,23 @@ interface BrowserTab {
     attempt: number;
     loading?: boolean;
     failed?: boolean;
+    sfRoute?: string;
 }
+
+// Internal Superfission addresses: sf://ai, sf://games, sf://catalog, …
+// Keys are canonical route keys under /<locale>/ ("" is the locale home).
+const SF_ROUTES: Record<string, string> = {
+    "": "", home: "", ai: "ai", games: "games", catalog: "catalog",
+    settings: "settings/appearance", appearance: "settings/appearance",
+    connection: "settings/pr", proxy: "settings/pr", tab: "settings/tab",
+    misc: "settings/misc", credits: "settings/credits", browser: "browser",
+};
+const SF_TITLES: Record<string, string> = {
+    "": "Superfission home", ai: "AI chat", games: "Games", catalog: "Catalog",
+    "settings/appearance": "Appearance", "settings/pr": "Connection settings",
+    "settings/tab": "Tab settings", "settings/misc": "Miscellaneous",
+    "settings/credits": "Credits", browser: "Browser",
+};
 
 const GLOBE_PATH = "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM3 12h18M12 3a18 18 0 0 1 0 18 18 18 0 0 1 0-18Z";
 const COMPASS_PATH = "M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM8 16l3-7 5-1-3 7-5 1Z";
@@ -178,7 +196,9 @@ export function defineBrowserWorkspace(): void {
             // First-party AI destinations arrive root-relative and resolve
             // against this origin; navigate() loads them in a plain tab.
             const destination = new URLSearchParams(window.location.search).get("url");
-            if (destination !== null) {
+            if (destination !== null && /^sf:\/\//i.test(destination.trim())) {
+                void this.navigate(destination);
+            } else if (destination !== null) {
                 const relativeAi = /^\/(?:en_US|jp)\/ai\/?$/.test(destination);
                 // Resolve against this document (not the origin root) so
                 // package prefixes such as a jsDelivr /gh/…/dist/ base survive.
@@ -232,7 +252,7 @@ export function defineBrowserWorkspace(): void {
             const active = this.active();
             for (const tab of this.tabs) if (tab.iframe) tab.iframe.hidden = tab !== active;
             this.element("[data-empty]").hidden = !!active?.iframe;
-            this.element<HTMLInputElement>("[data-address]").value = active?.url ?? "";
+            this.element<HTMLInputElement>("[data-address]").value = active ? (this.sfDisplay(active) ?? active.url) : "";
             for (const action of ["back", "forward", "reload"]) {
                 this.element<HTMLButtonElement>(`[data-action="${action}"]`).disabled = !active?.iframe;
             }
@@ -404,17 +424,29 @@ export function defineBrowserWorkspace(): void {
             const attempt = ++target.attempt;
             const current = () => this.current(signal) && target.attempt === attempt && this.tabs.includes(target);
             try {
-                // Explicit web URLs do not depend on the search-engine preference.
-                const direct = webUrl(input.trim());
-                const engine = direct ? null : await defaultStore.getVal(SettingsVals.proxy.searchEngine).catch(() => null);
-                if (!current()) return;
-                const template = engine && Object.prototype.hasOwnProperty.call(SearchEngines, engine) ? SearchEngines[engine] : SearchEngines.ddg;
-                const url = direct ?? resolveAddress(input, template);
-                if (this.firstPartyAi(url)) {
-                    this.openFirstParty(url, signal);
+                const sf = this.parseSf(input);
+                if (sf === null) {
+                    this.status("Unknown Superfission address. Try sf://ai, sf://games, sf://catalog, or sf://settings.");
                     return;
                 }
-                // Never proxy Nebula's own sections back into a frame:
+                // Explicit web URLs do not depend on the search-engine preference.
+                const direct = sf === "games"
+                    ? spaceGamesUrl(SPACE_ORIGIN || "")
+                    : sf !== undefined ? null : webUrl(input.trim());
+                const engine = direct || sf !== undefined ? null : await defaultStore.getVal(SettingsVals.proxy.searchEngine).catch(() => null);
+                if (!current()) return;
+                const template = engine && Object.prototype.hasOwnProperty.call(SearchEngines, engine) ? SearchEngines[engine] : SearchEngines.ddg;
+                const url = direct ?? (sf !== undefined ? this.internalUrl(sf) : resolveAddress(input, template));
+                if (sf !== undefined && sf !== "games") {
+                    this.openInternal(url, signal, sf);
+                    return;
+                }
+                target.sfRoute = sf === "games" ? "games" : undefined;
+                if (this.firstPartyInternal(url)) {
+                    this.openInternal(url, signal);
+                    return;
+                }
+                // Never proxy Superfission's own sections back into a frame:
                 // load them as ordinary top-level pages instead.
                 if (this.ownAppUrl(url)) {
                     window.location.assign(url);
@@ -456,11 +488,59 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
-        private firstPartyAi(url: string): boolean {
+        private parseSf(value: string): string | null | undefined {
+            const trimmed = value.trim();
+            if (!/^sf:\/\//i.test(trimmed)) return undefined;
+            try {
+                const parsed = new URL(trimmed);
+                if (parsed.protocol !== "sf:" || parsed.username || parsed.password) return null;
+                const key = `${parsed.hostname}${parsed.pathname}`.replace(/\/+$/, "").toLowerCase();
+                return Object.prototype.hasOwnProperty.call(SF_ROUTES, key) ? SF_ROUTES[key] : null;
+            } catch {
+                return null;
+            }
+        }
+
+        private internalUrl(route: string): string {
+            const locale = /(?:^|\/)(en_US|jp)(?:\/|$)/.test(window.location.pathname)
+                ? window.location.pathname.match(/(?:^|\/)(en_US|jp)(?:\/|$)/)?.[1]
+                : "en_US";
+            const resolved = new URL(`../../${locale}/${route ? `${route}/` : ""}`, window.location.href);
+            if (route === "catalog") resolved.search = "?page=1";
+            return resolved.href;
+        }
+
+        private routeKeyForUrl(value: string): string | null {
+            try {
+                const parsed = new URL(value);
+                if (parsed.origin !== window.location.origin) return null;
+                const segments = parsed.pathname.split("/").filter(Boolean);
+                const localeIndex = segments.findIndex((s) => s === "en_US" || s === "jp");
+                if (localeIndex < 0) return null;
+                const rest = segments.slice(localeIndex + 1).join("/")
+                    .replace(/\/index\.[a-z0-9]+$/i, "");
+                return Object.prototype.hasOwnProperty.call(SF_ROUTES, rest) ? rest : null;
+            } catch {
+                return null;
+            }
+        }
+
+        private sfDisplay(tab: BrowserTab): string | null {
+            if (tab.sfRoute) return `sf://${tab.sfRoute}`;
+            if (tab.frame) return null;
+            const route = this.routeKeyForUrl(tab.url);
+            if (route === null) return null;
+            const display: Record<string, string> = {
+                "": "home", "settings/appearance": "settings", "settings/pr": "connection",
+            };
+            return `sf://${display[route] ?? route}`;
+        }
+
+        private firstPartyInternal(url: string): boolean {
             try {
                 const parsed = new URL(url);
                 return parsed.origin === window.location.origin
-                    && /(?:^|\/)(?:en_US|jp)\/ai\/?$/.test(parsed.pathname);
+                    && /(?:^|\/)(?:en_US|jp)(?:\/(?:ai|catalog|settings\/(?:appearance|pr|tab|misc|credits)))?\/?$/.test(parsed.pathname);
             } catch {
                 return false;
             }
@@ -479,26 +559,29 @@ export function defineBrowserWorkspace(): void {
         private firstPartySrc(url: string): string {
             const parsed = new URL(url);
             const extensionless = !/\.[a-z0-9]+$/i.test(parsed.pathname.replace(/\/$/, ""));
-            if (!extensionless) return parsed.href;
-            if (document.documentElement.namespaceURI === "http://www.w3.org/2000/svg") {
+            if (extensionless && document.documentElement.namespaceURI === "http://www.w3.org/2000/svg") {
                 // Derive the sibling document name from this document's own
                 // format instead of hardcoding an extension literal.
                 const ext = window.location.pathname.match(/\.(xml|svgz|svg|xhtml|xsl)$/)?.[1] ?? "xml";
                 parsed.pathname = `${parsed.pathname.replace(/\/?$/, "/")}index.${ext}`;
-            } else if (window.location.pathname.endsWith(".html")) {
+            } else if (extensionless && window.location.pathname.endsWith(".html")) {
                 parsed.pathname = `${parsed.pathname.replace(/\/?$/, "/")}index.html`;
             }
+            // The hash marks the framed page as embedded so its layout can
+            // drop the top bar; it is never sent to the server.
+            parsed.hash = "nebula-embed";
             return parsed.href;
         }
 
-        private openFirstParty(url: string, signal: AbortSignal): void {
+        private openInternal(url: string, signal: AbortSignal, route?: string): void {
             const current = this.active();
             const target = current && !current.frame && !current.url ? current : this.newTab();
             if (!target) return;
             target.attempt++;
+            const title = SF_TITLES[route ?? this.routeKeyForUrl(url) ?? ""] ?? "Superfission";
             if (!target.iframe) {
                 const iframe = document.createElement("iframe");
-                iframe.title = "Nebula AI chat";
+                iframe.title = title;
                 iframe.referrerPolicy = "same-origin";
                 iframe.allowFullscreen = true;
                 target.iframe = iframe;
@@ -512,7 +595,8 @@ export function defineBrowserWorkspace(): void {
                 this.element("[data-stage]").append(iframe);
             }
             target.url = url;
-            target.title = "AI chat";
+            target.title = title;
+            target.sfRoute = undefined;
             target.loading = true;
             target.failed = false;
             target.iframe.src = this.firstPartySrc(url);
@@ -527,7 +611,7 @@ export function defineBrowserWorkspace(): void {
                     const title = tab.iframe.contentDocument?.title?.trim().slice(0, 200);
                     if (title && title !== tab.title) {
                         tab.title = title;
-                        tab.iframe.title = `${title} — Nebula AI chat`;
+                        tab.iframe.title = `${title} — Superfission`;
                         this.renderTabs();
                         this.updateBookmark();
                         this.persist();
@@ -546,11 +630,12 @@ export function defineBrowserWorkspace(): void {
                 const title = tab.iframe.contentDocument?.title?.trim().slice(0, 200) || new URL(url).hostname;
                 if (url === tab.url && title === tab.title) return;
                 const changedUrl = url !== tab.url;
+                if (changedUrl) tab.sfRoute = undefined;
                 tab.url = url;
                 tab.title = title;
                 tab.iframe.title = `${title} — proxied web page`;
                 if (this.active() === tab && document.activeElement !== this.element("[data-address]")) {
-                    this.element<HTMLInputElement>("[data-address]").value = url;
+                    this.element<HTMLInputElement>("[data-address]").value = this.sfDisplay(tab) ?? url;
                 }
                 this.renderTabs();
                 if (this.active() === tab) this.updateSiteIcon(tab);
@@ -773,7 +858,7 @@ export function defineBrowserWorkspace(): void {
             else if (action === "show-history") this.showLibrary("history");
             else if (action === "close-library") this.closeLibrary();
             else if (action === "open-app") {
-                void this.navigate(new URL(target.dataset.path!, window.location.href).href);
+                void this.navigate(target.dataset.sf ? `sf://${target.dataset.sf}` : new URL(target.dataset.path!, window.location.href).href);
             } else if (action === "open-page" || action === "open-shortcut" || action === "open-bookmark") {
                 void this.navigate(target.dataset.url!);
                 this.element("[data-library]").hidden = true;

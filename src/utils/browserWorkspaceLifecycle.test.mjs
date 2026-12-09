@@ -5,6 +5,7 @@ import test from "node:test";
 import ts from "typescript";
 import { JSDOM, VirtualConsole } from "jsdom";
 import * as browserData from "./browserData.ts";
+import { spaceGamesUrl } from "./space-origin.ts";
 
 const source = await readFile(new URL("./browserWorkspace.ts", import.meta.url), "utf8");
 const component = await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8");
@@ -65,6 +66,8 @@ async function fixture(options = {}) {
             SettingsVals: { proxy: { searchEngine: "searchEngine" } },
         },
         "./proxyContext-ready": { waitForProxyController: async () => runtime },
+        "./space-origin": { spaceGamesUrl },
+        "astro:env/client": { SPACE_ORIGIN: "" },
         "./browserData": browserData,
     };
     const makeRoot = () => {

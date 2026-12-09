@@ -36,6 +36,10 @@ const lang = getLangFromUrl(Astro.url);
         obfuscatePlaceholders: false,
       };
     </script>
+    {/* Pages embedded in a Superfission browser tab drop their top bar. */}
+    <script is:inline>
+      try { if (location.hash.includes('nebula-embed')) document.documentElement.classList.add('nebula-embedded'); } catch {}
+    </script>
     <Analytics />
     <link
       rel="stylesheet"
@@ -46,13 +50,13 @@ const lang = getLangFromUrl(Astro.url);
     <script is:inline defer src="/ob-fonts.js"></script>
     <SEO
         title={title}
-        titleTemplate={SEOConfig.enabled && Host === SEOConfig.domain  ? 'Nebula | %s': '%s'}
-        titleDefault={SEOConfig.enabled && Host === SEOConfig.domain ? 'Nebula': ''}
+        titleTemplate={SEOConfig.enabled && Host === SEOConfig.domain  ? 'Superfission | %s': '%s'}
+        titleDefault={SEOConfig.enabled && Host === SEOConfig.domain ? 'Superfission': ''}
         description={SEOConfig.enabled && Host === SEOConfig.domain ? description ? description : 'A stunning and sleek web proxy with support for hundreds of popular sites.' : ''}
         charset="UTF-8"
         openGraph={{
             basic: {
-                title: SEOConfig.enabled && Host === SEOConfig.domain ? 'Nebula' :'',
+                title: SEOConfig.enabled && Host === SEOConfig.domain ? 'Superfission' :'',
                 type: 'website',
                 url: SEOConfig.enabled && Host === SEOConfig.domain ? 'https://nebulaservices.org' : '',
                 image: SEOConfig.enabled && Host === SEOConfig.domain ? image ? image : '/logo.png': ''
@@ -63,10 +67,10 @@ const lang = getLangFromUrl(Astro.url);
         }}
         twitter={{
             card: "summary_large_image",
-            title: SEOConfig.enabled && Host === SEOConfig.domain ? 'Nebula' : '',
+            title: SEOConfig.enabled && Host === SEOConfig.domain ? 'Superfission' : '',
             description: SEOConfig.enabled && Host === SEOConfig.domain ? description ? description : 'A stunning and sleek web proxy with support for hundreds of popular sites.' : '',
             image: SEOConfig.enabled && Host === SEOConfig.domain ? image ? image : '/logo.png': '',
-            imageAlt: image ? 'Catalog image' : `${SEOConfig.enabled && Host === SEOConfig.domain && "Nebula services's"} logo`
+            imageAlt: image ? 'Catalog image' : `${SEOConfig.enabled && Host === SEOConfig.domain && "Superfission"} logo`
         }}
         extend={{
             link: [
@@ -80,7 +84,7 @@ const lang = getLangFromUrl(Astro.url);
                 { name: 'theme-color', content: '#191724' },
                 { name: 'mobile-web-app-capable', content: 'yes' },
                 { name: 'apple-mobile-web-app-capable', content: 'yes' },
-                { name: 'apple-mobile-web-app-title', content: 'Nebula' },
+                { name: 'apple-mobile-web-app-title', content: 'Superfission' },
                 { name: 'generator', content: `${Astro.generator}` }
             ]
         }}
@@ -156,6 +160,17 @@ const lang = getLangFromUrl(Astro.url);
         color: var(--background-primary);
         background: var(--navbar-text-color);
       }
+
+      .nebula-embedded #navbar,
+      .nebula-embedded #mobilenavwrapper { display: none !important; }
+
+      .nebula-embedded [class~="top-16"] { top: 0 !important; }
+
+      .nebula-embedded [class~="mt-16"] { margin-top: 0 !important; height: 100% !important; }
+
+      .nebula-embedded .ai-chat { height: 100dvh !important; }
+
+      .nebula-embedded .ai-conversation { height: max(640px, calc(100dvh - 164px)) !important; }
 
       #navbar {
         background: color-mix(in srgb, var(--navbar-color) 92%, transparent);
