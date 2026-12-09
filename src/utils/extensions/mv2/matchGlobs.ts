@@ -5,21 +5,29 @@
  * ends, '*' matches zero or more arbitrary characters (including '/',
  * ':', '?' and '#'), and every other character — including regex
  * metacharacters such as '.', '?', '+' or '(' — matches only itself.
+ * Matching uses the shared linear glob matcher from matchPattern.ts.
  *
  * Scheme and host are case-insensitive: before matching, the scheme +
  * host portion of both the pattern and the URL (everything up to the
- * first '/' after the host) is lowercased. The path, query, and fragment
- * remain case-sensitive. A string without a '://' separator treats the
- * segment before its first '/' as the host portion; a string with no
- * '/' at all is lowercased in full.
+ * first '/', '?' or '#' after the host) is lowercased. The path, query,
+ * and fragment remain case-sensitive. A string without a '://' separator
+ * treats the segment before its first '/' as the host portion; a string
+ * with no '/', '?' or '#' at all consists solely of a scheme + host
+ * portion and is lowercased in full.
+ *
+ * The test URL is canonicalized with `new URL(url).href` when parseable
+ * (the pattern is matched as authored): a bare host gains a trailing
+ * '/', a default port is dropped, and characters such as spaces are
+ * percent-encoded. Unparseable URLs are matched as authored.
  *
  * Invalid patterns and URLs — non-strings, empty strings, and strings
  * containing whitespace, control characters, or backslashes (the same
- * characters rejected by matchPattern) — simply do not match. Nothing
- * in this module throws.
+ * characters rejected by matchPattern; checked against the pattern as
+ * authored and against the canonicalized test URL) — simply do not
+ * match. Nothing in this module throws.
  */
 
-import { matchPattern } from '../matchPattern';
+import { globPathMatch, matchPattern } from '../matchPattern';
 
 /** The URL-rule fields of a content-script declaration. */
 export interface ContentScriptUrlSpec {
@@ -45,9 +53,11 @@ function hasInvalidChars(value: string): boolean {
 }
 
 /**
- * Lowercases the scheme + host portion: everything before the first '/'
- * that follows the host. The path (starting at that '/') is preserved
- * exactly, so path matching stays case-sensitive.
+ * Lowercases the scheme + host portion: everything before the first
+ * '/', '?' or '#' that follows the host. The remainder (path, query,
+ * fragment) is preserved exactly, so path matching stays
+ * case-sensitive. When no such delimiter exists the whole string is
+ * the scheme + host portion.
  */
 function normalizeSchemeAndHost(value: string): string {
 	const separator = value.indexOf('://');
@@ -63,15 +73,23 @@ function normalizeSchemeAndHost(value: string): string {
 			hostStart = separator + 3;
 		}
 	}
-	const pathStart = value.indexOf('/', hostStart);
-	if (pathStart === -1) {
-		return value.toLowerCase();
+	let end = value.length;
+	for (const delimiter of ['/', '?', '#']) {
+		const index = value.indexOf(delimiter, hostStart);
+		if (index !== -1 && index < end) {
+			end = index;
+		}
 	}
-	return value.slice(0, pathStart).toLowerCase() + value.slice(pathStart);
+	return value.slice(0, end).toLowerCase() + value.slice(end);
 }
 
-function escapeRegExpChar(ch: string): string {
-	return /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+/** Canonicalizes via the URL parser when parseable; otherwise authored. */
+function canonicalizeUrl(value: string): string {
+	try {
+		return new URL(value).href;
+	} catch {
+		return value;
+	}
 }
 
 /**
@@ -87,17 +105,16 @@ export function globMatch(pattern: string, url: string): boolean {
 		if (pattern.length === 0 || url.length === 0) {
 			return false;
 		}
-		if (hasInvalidChars(pattern) || hasInvalidChars(url)) {
+		if (hasInvalidChars(pattern)) {
+			return false;
+		}
+		const canonicalUrl = canonicalizeUrl(url);
+		if (hasInvalidChars(canonicalUrl)) {
 			return false;
 		}
 		const normalizedPattern = normalizeSchemeAndHost(pattern);
-		const normalizedUrl = normalizeSchemeAndHost(url);
-		let source = '^';
-		for (const ch of normalizedPattern) {
-			source += ch === '*' ? '[\\s\\S]*' : escapeRegExpChar(ch);
-		}
-		source += '$';
-		return new RegExp(source).test(normalizedUrl);
+		const normalizedUrl = normalizeSchemeAndHost(canonicalUrl);
+		return globPathMatch(normalizedPattern, normalizedUrl);
 	} catch {
 		return false;
 	}

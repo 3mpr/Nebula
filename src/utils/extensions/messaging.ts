@@ -16,7 +16,16 @@ export type ExtMessageKind =
     | "action"
     | "alarms"
     | "scripting"
+    | "permissions"
+    | "open-options-page"
     | "ready";
+
+export interface ExtMessageSender {
+    id?: string;
+    url?: string;
+    frameId?: number;
+    tab?: unknown;
+}
 
 export interface ExtMessage {
     ns: typeof EXT_MESSAGE_NS;
@@ -24,6 +33,7 @@ export interface ExtMessage {
     kind: ExtMessageKind;
     id: string;
     payload?: unknown;
+    sender?: ExtMessageSender;
 }
 
 export interface ExtResponse extends ExtMessage {
@@ -41,6 +51,8 @@ const EXT_MESSAGE_KINDS: ReadonlySet<string> = new Set<string>([
     "action",
     "alarms",
     "scripting",
+    "permissions",
+    "open-options-page",
     "ready"
 ]);
 
@@ -84,7 +96,12 @@ export function isExtMessage(data: unknown): data is ExtMessage {
     );
 }
 
-export function makeExtMessage(extId: string, kind: ExtMessageKind, payload?: unknown): ExtMessage {
+export function makeExtMessage(
+    extId: string,
+    kind: ExtMessageKind,
+    payload?: unknown,
+    sender?: ExtMessageSender
+): ExtMessage {
     const message: ExtMessage = {
         ns: EXT_MESSAGE_NS,
         extId,
@@ -92,6 +109,7 @@ export function makeExtMessage(extId: string, kind: ExtMessageKind, payload?: un
         id: randomId()
     };
     if (payload !== undefined) message.payload = payload;
+    if (sender !== undefined) message.sender = sender;
     return message;
 }
 
@@ -113,6 +131,7 @@ export function extMessageResponse(
         responseFor: msg.id,
         ok
     };
+    if (msg.sender !== undefined) response.sender = msg.sender;
     if (ok) {
         if (payloadOrError !== undefined) response.payload = payloadOrError;
     } else {

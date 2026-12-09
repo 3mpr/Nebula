@@ -1,37 +1,95 @@
 /**
  * Source to prepend to an MV2 background page script running inside a
- * sandboxed iframe (window realm). It installs `globalThis.chrome` and
- * forwards API calls to the host page over `postMessage` using the envelope
+ * sandboxed iframe (window realm). It installs `globalThis.chrome` (aliased
+ * as `globalThis.browser`) and forwards API calls to the host page over
+ * `postMessage` using the envelope
  * `{ ns: 'superfission-ext', extId, kind, id, payload }`, mirroring the MV3
  * service-worker shim in `../backgroundShim.ts`. Because the iframe has an
  * opaque origin, outgoing messages are posted to `window.parent` with
  * targetOrigin `'*'`, and incoming messages are only accepted from
- * `window.parent` with `ns === 'superfission-ext'`.
+ * `window.parent`. The envelope `ns` is tolerated when missing (the host
+ * may omit it); a present-but-different `ns` is dropped.
  *
  * MV2 differences from the worker shim: `browserAction`, `pageAction`, and
  * `action` all map to host kind `action` with passthrough ops
  * (`browserAction.setTitle`, `pageAction.show`, `action.enable`, ...);
- * `tabs.executeScript` / `tabs.insertCSS` are the legacy forms translated
- * to kind `scripting`; `runtime.connect` returns a local Port and incoming
- * `port-connect` / `port-message` / `port-disconnect` kinds drive
- * `runtime.onConnect` and Port listeners; `chrome.webRequest` listeners
- * register locally but never fire (a warning is logged once).
+ * `tabs.executeScript` / `tabs.insertCSS` / `tabs.removeCSS` are the legacy
+ * forms translated to kind `scripting`; `runtime.connect` posts
+ * `port-connect` to the host and queues outbound port messages until the
+ * host's `port-connected` reply binds the peer (mirroring the MV3 shim);
+ * `chrome.webRequest` listeners register locally but never fire (a warning
+ * is logged once). Window `error` / `unhandledrejection` events are
+ * reported to the host as `{ kind: '__error', message }` envelopes.
+ *
+ * The factory embeds the extension manifest (returned, cloned, by
+ * `runtime.getManifest()`), an i18n catalog (`{ messages, uiLanguage }`,
+ * also tolerating a bare messages dict or locale-keyed catalogs), and a
+ * resources map (`Record<path, text>`) used by `runtime.getURL()` (blob:
+ * URLs for known resources) and the `fetch` wrapper (serving
+ * `chrome-extension://<id>/...` and relative resource paths).
  */
-export function backgroundPageShimSource(extId: string): string {
+
+export interface ExtensionI18nMessage {
+    message: string;
+    placeholders?: Record<string, { content: string }>;
+}
+
+export interface ExtensionI18n {
+    messages?: Record<string, ExtensionI18nMessage | string>;
+    uiLanguage?: string;
+    [key: string]: unknown;
+}
+
+export type ExtensionResources = Record<string, string>;
+
+function jsonForEmbed(value: unknown, fallback: string): string {
+    try {
+        const json = JSON.stringify(value);
+        if (json === undefined) return fallback;
+        return json.replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
+    } catch {
+        return fallback;
+    }
+}
+
+export function backgroundPageShimSource(
+    extId: string,
+    manifest?: unknown,
+    i18n?: ExtensionI18n | Record<string, unknown> | null,
+    resources?: Record<string, string> | null
+): string {
     const source = `(function () {
   'use strict';
   var EXT_ID = __SUPERFISSION_EXT_ID_JSON__;
+  var MANIFEST = __SUPERFISSION_MANIFEST_JSON__;
+  var I18N_DATA = __SUPERFISSION_I18N_JSON__;
+  var RESOURCE_RAW = __SUPERFISSION_RESOURCES_JSON__;
   var NS = 'superfission-ext';
   var counter = 0;
   var pending = {};
-  var ports = {};
-  var portCounter = 0;
 
   function hasOwn(obj, key) {
     return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
   }
   function isObject(value) {
     return !!value && typeof value === 'object';
+  }
+  function deepClone(value) {
+    if (value === undefined) return undefined;
+    try {
+      return JSON.parse(JSON.stringify(value));
+    } catch (err) {
+      try {
+        if (typeof structuredClone === 'function') return structuredClone(value);
+      } catch (err2) {}
+      return value;
+    }
+  }
+  var lastErrorValue = undefined;
+  var runtimeObjectRef = null;
+  function setLastError(value) {
+    lastErrorValue = value;
+    if (runtimeObjectRef) runtimeObjectRef.lastError = value;
   }
   function getWindowObject() {
     try {
@@ -62,6 +120,442 @@ export function backgroundPageShimSource(extId: string): string {
     }
     throw new Error('postMessage is not available');
   }
+
+  function detectPlatformInfo() {
+    var ua = '';
+    var platform = '';
+    try {
+      if (typeof navigator !== 'undefined' && navigator) {
+        ua = String(navigator.userAgent || '');
+        platform = String(navigator.platform || '');
+      }
+    } catch (err) {}
+    var haystack = platform + ' ' + ua;
+    var os = 'linux';
+    if (/Android/i.test(haystack)) os = 'android';
+    else if (/iPhone|iPad|iPod/i.test(haystack)) os = 'ios';
+    else if (/Win/i.test(haystack)) os = 'win';
+    else if (/Mac|Darwin/i.test(haystack)) os = 'mac';
+    else if (/CrOS/i.test(haystack)) os = 'chromeos';
+    else if (/Linux|X11/i.test(haystack)) os = 'linux';
+    var arch = 'x86-64';
+    if (/arm|aarch64/i.test(haystack)) arch = 'arm';
+    else if (/x86_64|x64|amd64|Win64/i.test(haystack)) arch = 'x86-64';
+    else if (/i386|i686/i.test(haystack)) arch = 'x86-32';
+    return { os: os, arch: arch };
+  }
+  function safeDecodePath(text) {
+    try {
+      return decodeURIComponent(text);
+    } catch (err) {
+      return text;
+    }
+  }
+  function normalizeResourcePath(path) {
+    var text = safeDecodePath(String(path === null || path === undefined ? '' : path));
+    text = text.split(/[?#]/)[0];
+    var parts = text.replace(/\\\\/g, '/').split('/');
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i];
+      if (part === '' || part === '.') continue;
+      if (part === '..') {
+        if (out.length) out.pop();
+        continue;
+      }
+      out.push(part);
+    }
+    return out.join('/');
+  }
+  var RESOURCE_MAP = {};
+  if (isObject(RESOURCE_RAW)) {
+    Object.keys(RESOURCE_RAW).forEach(function (key) {
+      var value = RESOURCE_RAW[key];
+      if (typeof value !== 'string') return;
+      var normalized = normalizeResourcePath(key);
+      if (normalized) RESOURCE_MAP[normalized] = value;
+      var stripped = String(key).replace(/\\/+/, '');
+      if (stripped) RESOURCE_MAP[stripped] = value;
+    });
+  }
+  function isUrlResourceValue(value) {
+    return (
+      typeof value === 'string' &&
+      (value.indexOf('blob:') === 0 ||
+        value.indexOf('data:') === 0 ||
+        value.indexOf('http://') === 0 ||
+        value.indexOf('https://') === 0)
+    );
+  }
+  function lookupResource(path) {
+    var normalized = normalizeResourcePath(path);
+    if (normalized && hasOwn(RESOURCE_MAP, normalized)) return RESOURCE_MAP[normalized];
+    var stripped = String(path || '').replace(/^\\/+/, '');
+    if (stripped && hasOwn(RESOURCE_MAP, stripped)) return RESOURCE_MAP[stripped];
+    return null;
+  }
+  function resourceForUrl(urlString) {
+    var text = String(urlString || '');
+    var prefix = 'chrome-extension://' + EXT_ID + '/';
+    if (text.indexOf(prefix) === 0) {
+      var extPath = normalizeResourcePath(text.slice(prefix.length));
+      var extText = lookupResource(extPath);
+      return { kind: extText !== null ? 'resource' : 'missing-extension', text: extText, path: extPath };
+    }
+    if (text.indexOf('chrome-extension://') === 0) return { kind: 'native', text: null, path: null };
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(text) || text.indexOf('//') === 0) {
+      return { kind: 'native', text: null, path: null };
+    }
+    if (text === '') return { kind: 'native', text: null, path: null };
+    var relPart = text.split(/[?#]/)[0];
+    if (relPart === '') return { kind: 'native', text: null, path: null };
+    var resolved = normalizeResourcePath(relPart);
+    var relText = lookupResource(resolved);
+    return { kind: relText !== null ? 'resource' : 'missing-relative', text: relText, path: resolved };
+  }
+  function mimeForPath(path) {
+    var lower = String(path || '').toLowerCase().split(/[?#]/)[0];
+    if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html; charset=utf-8';
+    if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'text/javascript; charset=utf-8';
+    if (lower.endsWith('.css')) return 'text/css; charset=utf-8';
+    if (lower.endsWith('.json') || lower.endsWith('.webmanifest')) return 'application/json; charset=utf-8';
+    if (lower.endsWith('.svg')) return 'image/svg+xml';
+    if (lower.endsWith('.png')) return 'image/png';
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+    if (lower.endsWith('.gif')) return 'image/gif';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.ico')) return 'image/x-icon';
+    if (lower.endsWith('.txt') || lower.endsWith('.md')) return 'text/plain; charset=utf-8';
+    if (lower.endsWith('.xml')) return 'application/xml; charset=utf-8';
+    if (lower.endsWith('.wasm')) return 'application/wasm';
+    return 'text/plain; charset=utf-8';
+  }
+  var blobUrlCache = {};
+  function blobUrlForResource(path, text) {
+    var key = normalizeResourcePath(path);
+    if (hasOwn(blobUrlCache, key)) return blobUrlCache[key];
+    var url = null;
+    try {
+      if (
+        typeof Blob !== 'undefined' &&
+        typeof URL !== 'undefined' &&
+        URL &&
+        typeof URL.createObjectURL === 'function'
+      ) {
+        url = URL.createObjectURL(new Blob([text], { type: mimeForPath(key) }));
+      }
+    } catch (err) {}
+    if (url) blobUrlCache[key] = url;
+    return url;
+  }
+  function makeResourceResponse(text, path) {
+    var mime = mimeForPath(path);
+    try {
+      if (typeof Response !== 'undefined' && Response) {
+        return new Response(text, { status: 200, headers: { 'Content-Type': mime } });
+      }
+    } catch (err) {}
+    var body = String(text);
+    return {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      url: '',
+      headers: {
+        get: function (name) {
+          return String(name).toLowerCase() === 'content-type' ? mime : null;
+        }
+      },
+      text: function () {
+        return Promise.resolve(body);
+      },
+      json: function () {
+        try {
+          return Promise.resolve(JSON.parse(body));
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      },
+      blob: function () {
+        try {
+          return Promise.resolve(new Blob([body], { type: mime }));
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      },
+      arrayBuffer: function () {
+        return Promise.resolve(new TextEncoder().encode(body).buffer);
+      },
+      clone: function () {
+        return makeResourceResponse(body, path);
+      }
+    };
+  }
+  var nativeFetch = typeof fetch === 'function' ? fetch : null;
+  function shimFetch(input, init) {
+    var urlString = '';
+    try {
+      if (typeof input === 'string') urlString = input;
+      else if (input && typeof input.url === 'string') urlString = input.url;
+      else if (input && typeof input.href === 'string') urlString = input.href;
+      else if (input !== null && input !== undefined) urlString = String(input);
+    } catch (err) {}
+    var info = resourceForUrl(urlString);
+    if (info.kind === 'resource') {
+      if (isUrlResourceValue(info.text)) {
+        if (nativeFetch) {
+          try {
+            return init !== undefined ? nativeFetch(info.text, init) : nativeFetch(info.text);
+          } catch (err) {
+            return Promise.reject(err);
+          }
+        }
+        return Promise.reject(new TypeError('Failed to fetch'));
+      }
+      return Promise.resolve(makeResourceResponse(info.text, info.path));
+    }
+    if (info.kind === 'missing-extension' || info.kind === 'missing-relative') {
+      try {
+        return Promise.resolve(new Response('Not Found', { status: 404, statusText: 'Not Found' }));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+    if (nativeFetch) {
+      try {
+        return nativeFetch.apply(null, arguments);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+    return Promise.reject(new TypeError('Failed to fetch'));
+  }
+  if (nativeFetch || Object.keys(RESOURCE_MAP).length > 0) {
+    try {
+      globalThis.fetch = shimFetch;
+    } catch (err) {}
+    try {
+      var winForFetch = getWindowObject();
+      if (winForFetch && winForFetch !== globalThis) winForFetch.fetch = shimFetch;
+    } catch (err) {}
+  }
+  try {
+    var xhrCtor =
+      typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest
+        ? XMLHttpRequest
+        : getWindowObject() && getWindowObject().XMLHttpRequest
+          ? getWindowObject().XMLHttpRequest
+          : null;
+    if (
+      xhrCtor &&
+      xhrCtor.prototype &&
+      typeof xhrCtor.prototype.open === 'function' &&
+      !xhrCtor.prototype.open.__superfissionWrapped
+    ) {
+      var nativeXhrOpen = xhrCtor.prototype.open;
+      var wrappedXhrOpen = function (method, url) {
+        var xhrArgs = Array.prototype.slice.call(arguments);
+        try {
+          var xhrUrl = null;
+          if (typeof url === 'string') xhrUrl = url;
+          else if (url && typeof url.toString === 'function') xhrUrl = url.toString();
+          if (xhrUrl !== null) {
+            var resolvedXhr = resourceForUrl(xhrUrl);
+            try {
+              this.__superfissionResolvedUrl =
+                resolvedXhr.kind === 'resource'
+                  ? isUrlResourceValue(resolvedXhr.text)
+                    ? resolvedXhr.text
+                    : blobUrlForResource(resolvedXhr.path, resolvedXhr.text) ||
+                      'chrome-extension://' + EXT_ID + '/' + resolvedXhr.path
+                  : resolvedXhr.path
+                    ? 'chrome-extension://' + EXT_ID + '/' + resolvedXhr.path
+                    : xhrUrl;
+            } catch (err2) {}
+            if (resolvedXhr.kind === 'resource') {
+              xhrArgs[1] = isUrlResourceValue(resolvedXhr.text)
+                ? resolvedXhr.text
+                : blobUrlForResource(resolvedXhr.path, resolvedXhr.text) || xhrArgs[1];
+            } else if (
+              resolvedXhr.kind === 'missing-extension' ||
+              resolvedXhr.kind === 'missing-relative'
+            ) {
+              xhrArgs[1] = 'chrome-extension://' + EXT_ID + '/' + resolvedXhr.path;
+            }
+          }
+        } catch (err) {}
+        return nativeXhrOpen.apply(this, xhrArgs);
+      };
+      wrappedXhrOpen.__superfissionWrapped = true;
+      xhrCtor.prototype.open = wrappedXhrOpen;
+    }
+  } catch (err) {}
+
+  function isMessagesDict(obj) {
+    if (!isObject(obj)) return false;
+    var keys = Object.keys(obj);
+    if (!keys.length) return false;
+    for (var i = 0; i < keys.length; i++) {
+      var value = obj[keys[i]];
+      if (typeof value !== 'string' && !(isObject(value) && typeof value.message === 'string')) return false;
+    }
+    return true;
+  }
+  function pickLocaleMessages(container, lang) {
+    if (!isObject(container)) return null;
+    var variants = [lang, String(lang).replace('-', '_'), String(lang).replace('_', '-')];
+    for (var i = 0; i < variants.length; i++) {
+      var candidate = container[variants[i]];
+      if (isMessagesDict(candidate)) return candidate;
+    }
+    return null;
+  }
+  function extractI18nData(data) {
+    if (typeof data === 'function') return { messages: {}, uiLanguage: 'en', fn: data };
+    if (!isObject(data)) return { messages: {}, uiLanguage: 'en', fn: null };
+    var lang = 'en';
+    var langKeys = ['uiLanguage', 'ui_language', 'locale', 'language', 'lang'];
+    for (var i = 0; i < langKeys.length; i++) {
+      var value = data[langKeys[i]];
+      if (typeof value === 'string' && value) {
+        lang = value;
+        break;
+      }
+    }
+    var messages = null;
+    if (isObject(data.messages)) messages = data.messages;
+    else if (isObject(data.catalog)) messages = data.catalog;
+    else if (isObject(data.definitions)) messages = data.definitions;
+    if (messages) {
+      var picked = pickLocaleMessages(messages, lang);
+      return { messages: picked || messages, uiLanguage: lang, fn: null };
+    }
+    var pickedDirect = pickLocaleMessages(data, lang);
+    if (pickedDirect) return { messages: pickedDirect, uiLanguage: lang, fn: null };
+    if (isMessagesDict(data)) return { messages: data, uiLanguage: lang, fn: null };
+    return { messages: {}, uiLanguage: lang, fn: null };
+  }
+  var I18N_EXTRACTED = extractI18nData(I18N_DATA);
+  var I18N_MESSAGES = I18N_EXTRACTED.messages || {};
+  var UI_LANGUAGE = I18N_EXTRACTED.uiLanguage || 'en';
+  var I18N_CUSTOM_FN = I18N_EXTRACTED.fn || null;
+  function lookupI18nMessage(name) {
+    if (hasOwn(I18N_MESSAGES, name)) return I18N_MESSAGES[name];
+    var wanted = String(name === null || name === undefined ? '' : name).toLowerCase();
+    var keys = Object.keys(I18N_MESSAGES);
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i].toLowerCase() === wanted) return I18N_MESSAGES[keys[i]];
+    }
+    return undefined;
+  }
+  function expandI18nTemplate(template, placeholders, substitutions) {
+    var subs = substitutions;
+    function expandNumeric(text) {
+      return String(text).replace(/[$]([$]|[1-9][0-9]*)/g, function (match, token) {
+        if (token === '$') return '$';
+        var index = parseInt(token, 10) - 1;
+        return index >= 0 && index < subs.length ? subs[index] : '';
+      });
+    }
+    return String(template).replace(
+      /[$]([$]|[@A-Za-z][A-Za-z0-9_@]*[$]|[1-9][0-9]*)/g,
+      function (match, token) {
+        if (token === '$') return '$';
+        if (token.charAt(token.length - 1) === '$') {
+          var placeholderName = token.slice(0, -1);
+          var content = null;
+          if (isObject(placeholders)) {
+            var keys = Object.keys(placeholders);
+            for (var i = 0; i < keys.length; i++) {
+              if (keys[i].toLowerCase() === placeholderName.toLowerCase()) {
+                var placeholder = placeholders[keys[i]];
+                if (typeof placeholder === 'string') content = placeholder;
+                else if (isObject(placeholder) && typeof placeholder.content === 'string') content = placeholder.content;
+                break;
+              }
+            }
+          }
+          if (content === null) return match;
+          return expandNumeric(content);
+        }
+        var numIndex = parseInt(token, 10) - 1;
+        return numIndex >= 0 && numIndex < subs.length ? subs[numIndex] : '';
+      }
+    );
+  }
+  function escapeI18nSub(value) {
+    return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+  function i18nGetMessage(name, substitutions, options) {
+    if (typeof name !== 'string') return undefined;
+    var opts = options;
+    var subsInput = substitutions;
+    if (
+      subsInput &&
+      !Array.isArray(subsInput) &&
+      typeof subsInput === 'object' &&
+      !opts &&
+      hasOwn(subsInput, 'escapeLt')
+    ) {
+      opts = subsInput;
+      subsInput = undefined;
+    }
+    if (I18N_CUSTOM_FN) {
+      try {
+        var custom = I18N_CUSTOM_FN(name, subsInput, opts);
+        return custom === null || custom === undefined ? '' : String(custom);
+      } catch (err) {
+        return '';
+      }
+    }
+    var predefined = {
+      '@@extension_id': EXT_ID,
+      '@@ui_locale': UI_LANGUAGE,
+      '@@bidi_dir': 'ltr',
+      '@@bidi_dir_lang': 'en'
+    };
+    var lowerName = name.toLowerCase();
+    if (hasOwn(predefined, lowerName)) return predefined[lowerName];
+    var definition = lookupI18nMessage(name);
+    var template = '';
+    var entryPlaceholders = null;
+    if (typeof definition === 'string') template = definition;
+    else if (isObject(definition) && typeof definition.message === 'string') {
+      template = definition.message;
+      entryPlaceholders = definition.placeholders || null;
+    } else {
+      return '';
+    }
+    var shouldEscape = !(opts && opts.escapeLt === false);
+    function normalizeSub(value) {
+      var text = value === null || value === undefined ? '' : String(value);
+      return shouldEscape ? escapeI18nSub(text) : text;
+    }
+    var subs = [];
+    if (Array.isArray(subsInput)) {
+      subs = subsInput.map(normalizeSub);
+    } else if (typeof subsInput === 'string' || typeof subsInput === 'number') {
+      subs = [normalizeSub(subsInput)];
+    }
+    var placeholderValues = {};
+    Object.keys(predefined).forEach(function (key) {
+      placeholderValues[key.toLowerCase()] = predefined[key];
+    });
+    if (isObject(entryPlaceholders)) {
+      Object.keys(entryPlaceholders).forEach(function (key) {
+        var placeholder = entryPlaceholders[key];
+        var content =
+          typeof placeholder === 'string'
+            ? placeholder
+            : isObject(placeholder) && typeof placeholder.content === 'string'
+              ? placeholder.content
+              : '';
+        placeholderValues[key.toLowerCase()] = expandI18nTemplate(content, null, subs);
+      });
+    }
+    return expandI18nTemplate(template, placeholderValues, subs);
+  }
+
   function createEvent() {
     var listeners = [];
     var event = {
@@ -85,7 +579,20 @@ export function backgroundPageShimSource(extId: string): string {
         } catch (err) {}
       }
     }
-    return { event: event, fire: fire };
+    function fireCollect() {
+      var args = Array.prototype.slice.call(arguments);
+      var snapshot = listeners.slice();
+      var results = [];
+      for (var i = 0; i < snapshot.length; i++) {
+        try {
+          results.push(snapshot[i].apply(undefined, args));
+        } catch (err) {
+          results.push(undefined);
+        }
+      }
+      return results;
+    }
+    return { event: event, fire: fire, fireCollect: fireCollect, listeners: listeners };
   }
   function takeCallback(args) {
     var copy = args.slice();
@@ -95,20 +602,66 @@ export function backgroundPageShimSource(extId: string): string {
   }
   function invoke(promise, callback) {
     if (typeof callback === 'function') {
+      try {
+        promise.catch(function () {});
+      } catch (err) {}
       promise.then(
         function (value) {
+          var previous = lastErrorValue;
+          setLastError(undefined);
           try {
             callback(value);
-          } catch (err) {}
+          } catch (err) {
+            try {
+              if (typeof console !== 'undefined' && console && console.error) console.error(err);
+            } catch (err2) {}
+          } finally {
+            setLastError(previous);
+          }
         },
-        function () {
+        function (err) {
+          var message =
+            err && err.message ? String(err.message) : typeof err === 'string' ? err : String(err);
+          var previous = lastErrorValue;
+          setLastError({ message: message });
           try {
-            callback();
-          } catch (err) {}
+            callback(undefined);
+          } catch (err2) {
+            try {
+              if (typeof console !== 'undefined' && console && console.error) console.error(err2);
+            } catch (err3) {}
+          } finally {
+            setLastError(previous);
+          }
         }
       );
+      return undefined;
     }
     return promise;
+  }
+  function dualMethod(result) {
+    return function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var value = result;
+      if (typeof result === 'function') {
+        try {
+          value = result.apply(null, split.args);
+        } catch (err) {
+          return invoke(Promise.reject(err), split.callback);
+        }
+      }
+      if (Array.isArray(value)) value = value.slice();
+      else if (isObject(value)) value = deepClone(value);
+      return invoke(Promise.resolve(value), split.callback);
+    };
+  }
+  function silentEvent() {
+    return createEvent().event;
+  }
+  function dualReject(error, callback) {
+    var err = error instanceof Error ? error : new Error(String(error));
+    var rejected = Promise.reject(err);
+    return invoke(rejected, callback);
   }
   function nextId() {
     counter += 1;
@@ -117,10 +670,24 @@ export function backgroundPageShimSource(extId: string): string {
   function request(kind, payload) {
     return new Promise(function (resolve, reject) {
       var id = nextId();
-      pending[id] = { resolve: resolve, reject: reject };
+      var entry = { resolve: resolve, reject: reject, timer: null };
+      pending[id] = entry;
+      try {
+        if (typeof setTimeout === 'function') {
+          entry.timer = setTimeout(function () {
+            if (pending[id] === entry) delete pending[id];
+            reject(new Error('Extension host did not respond'));
+          }, 30000);
+        }
+      } catch (err) {}
       try {
         postToHost({ ns: NS, extId: EXT_ID, kind: kind, id: id, payload: payload });
       } catch (err) {
+        if (entry.timer) {
+          try {
+            clearTimeout(entry.timer);
+          } catch (err2) {}
+        }
         delete pending[id];
         reject(err);
       }
@@ -164,6 +731,12 @@ export function backgroundPageShimSource(extId: string): string {
     }
     if (!entry) return false;
     delete pending[key];
+    if (entry.timer) {
+      try {
+        clearTimeout(entry.timer);
+      } catch (err) {}
+      entry.timer = null;
+    }
     var error = null;
     if (hasOwn(data, 'error') && data.error) error = data.error;
     else if (isObject(payload) && hasOwn(payload, 'error') && payload.error) error = payload.error;
@@ -182,7 +755,7 @@ export function backgroundPageShimSource(extId: string): string {
   function normalizeEventName(name) {
     var text = String(name === null || name === undefined ? '' : name);
     text = text.replace(/^on/i, '');
-    text = text.replace(/^(tabs?|alarm|runtime|action)[-_]/i, '');
+    text = text.replace(/^(tabs?|alarm|runtime|browseraction|pageaction|action)[-_]/i, '');
     return text.toLowerCase();
   }
   function voidValue() {
@@ -194,15 +767,27 @@ export function backgroundPageShimSource(extId: string): string {
   }
 
   var runtimeOnMessage = createEvent();
+  var runtimeOnMessageExternal = createEvent();
   var runtimeOnInstalled = createEvent();
   var runtimeOnStartup = createEvent();
+  var runtimeOnSuspend = createEvent();
   var runtimeOnConnect = createEvent();
+  var runtimeOnConnectExternal = createEvent();
+  var runtimeOnUpdateAvailable = createEvent();
+  var commandsOnCommand = createEvent();
   var tabsOnUpdated = createEvent();
   var tabsOnActivated = createEvent();
   var tabsOnCreated = createEvent();
   var tabsOnRemoved = createEvent();
+  var tabsOnHighlighted = createEvent();
+  var tabsOnReplaced = createEvent();
+  var tabsOnMoved = createEvent();
+  var tabsOnAttached = createEvent();
+  var tabsOnDetached = createEvent();
+  var tabsOnZoomChange = createEvent();
   var alarmsOnAlarm = createEvent();
   var storageChangedEvents = {};
+  var storageOnChangedTop = createEvent();
   var actionClickedEvents = {};
 
   var titleCache = {};
@@ -216,60 +801,8 @@ export function backgroundPageShimSource(extId: string): string {
     return hasOwn(cache, key) ? cache[key] : '';
   }
 
-  function nextPortId() {
-    portCounter += 1;
-    return 'port-' + portCounter;
-  }
-  class Port {
-    constructor(portId, name, sender) {
-      this.portId = portId;
-      this.id = portId;
-      this.name = typeof name === 'string' ? name : '';
-      this.sender = sender;
-      var messageEvent = createEvent();
-      var disconnectEvent = createEvent();
-      this._messageEvent = messageEvent;
-      this._disconnectEvent = disconnectEvent;
-      this.onMessage = messageEvent.event;
-      this.onDisconnect = disconnectEvent.event;
-      this._disconnected = false;
-    }
-    postMessage(message) {
-      if (this._disconnected) throw new Error('Port disconnected');
-      postToHost({
-        ns: NS,
-        extId: EXT_ID,
-        kind: 'port-message',
-        payload: { portId: this.portId, message: message }
-      });
-    }
-    disconnect() {
-      if (this._disconnected) return;
-      this._disconnected = true;
-      if (ports[this.portId] === this) delete ports[this.portId];
-      try {
-        postToHost({
-          ns: NS,
-          extId: EXT_ID,
-          kind: 'port-disconnect',
-          payload: { portId: this.portId }
-        });
-      } catch (err) {}
-      this._disconnectEvent.fire(this);
-    }
-  }
-
   function normalizeGetResult(raw, keysArg) {
-    var items = {};
-    var source = raw;
-    if (!isObject(source)) {
-      source = {};
-    } else if (hasOwn(source, 'items') && isObject(source.items)) {
-      source = source.items;
-    } else if (hasOwn(source, 'value') && isObject(source.value)) {
-      source = source.value;
-    }
-    items = source;
+    var items = isObject(raw) ? raw : {};
     var result = {};
     if (Array.isArray(keysArg)) {
       keysArg.forEach(function (key) {
@@ -295,7 +828,7 @@ export function backgroundPageShimSource(extId: string): string {
   function createStorageArea(area) {
     var changed = createEvent();
     storageChangedEvents[area] = changed;
-    return {
+    var storageArea = {
       get: function () {
         var split = takeCallback(Array.prototype.slice.call(arguments));
         var keysArg = split.args.length ? split.args[0] : undefined;
@@ -322,50 +855,541 @@ export function backgroundPageShimSource(extId: string): string {
         var promise = request('storage', { area: area, op: 'clear' }).then(voidValue);
         return invoke(promise, split.callback);
       },
+      getBytesInUse: dualMethod(0),
       onChanged: changed.event
     };
+    if (area === 'session') {
+      storageArea.setAccessLevel = dualMethod(undefined);
+    }
+    return storageArea;
   }
   var storage = {
     local: createStorageArea('local'),
     session: createStorageArea('session'),
-    sync: createStorageArea('sync')
+    sync: createStorageArea('sync'),
+    onChanged: storageOnChangedTop.event
   };
+
+  var portCounter = 0;
+  var portsById = {};
+  var portsByPeerId = {};
+  var sentPortIds = {};
+  var sentPortIdOrder = [];
+  var pendingPortMessages = {};
+
+  function nextPortId() {
+    portCounter += 1;
+    return 'port-' + portCounter;
+  }
+  function portKindCompact(kind) {
+    return String(kind || '').toLowerCase().replace(/[-_. ]/g, '');
+  }
+  function isPortKindCompact(compact) {
+    return compact === 'portconnect' || compact === 'portconnected' || compact === 'portmessage' || compact === 'portdisconnect' || compact === 'portdisconnected';
+  }
+  function portPayloadOf(data) {
+    var payload = hasOwn(data, 'payload') ? data.payload : undefined;
+    if (isObject(payload)) {
+      if (isObject(payload.payload) && typeof payload.kind === 'string' && isPortKindCompact(portKindCompact(payload.kind))) return payload.payload;
+      return payload;
+    }
+    var fallback = {};
+    var keys = ['portId', 'peerPortId', 'remotePortId', 'localPortId', 'targetPortId', 'name', 'message', 'msg', 'data', 'sender'];
+    for (var i = 0; i < keys.length; i++) {
+      if (hasOwn(data, keys[i])) fallback[keys[i]] = data[keys[i]];
+    }
+    return fallback;
+  }
+  function firstPortIdValue(payload, data, keys) {
+    var sources = [payload, data];
+    for (var s = 0; s < sources.length; s++) {
+      if (!isObject(sources[s])) continue;
+      for (var k = 0; k < keys.length; k++) {
+        var value = sources[s][keys[k]];
+        if (value !== null && value !== undefined && value !== '') return value;
+      }
+    }
+    return undefined;
+  }
+  function trackSentPortId(id) {
+    if (id === null || id === undefined || id === '') return;
+    var key = String(id);
+    if (sentPortIds[key]) return;
+    sentPortIds[key] = true;
+    sentPortIdOrder.push(key);
+    if (sentPortIdOrder.length > 512) {
+      var oldest = sentPortIdOrder.shift();
+      delete sentPortIds[oldest];
+    }
+  }
+  function postPortEnvelope(kind, payload, preferredId) {
+    var id = preferredId || nextId();
+    trackSentPortId(id);
+    try {
+      postToHost({ ns: NS, extId: EXT_ID, kind: kind, id: id, payload: payload });
+    } catch (err) {}
+    return id;
+  }
+  function portWirePayload(record, message, includeMessage) {
+    var peerId = record.remotePortId || record.portId;
+    var payload = { portId: peerId, peerPortId: peerId, localPortId: record.portId };
+    if (includeMessage) payload.message = message;
+    return payload;
+  }
+  function registerPortRecord(record) {
+    portsById[String(record.portId)] = record;
+    if (record.remotePortId !== null && record.remotePortId !== undefined) portsByPeerId[String(record.remotePortId)] = record;
+    if (record.hostPortId !== null && record.hostPortId !== undefined) portsByPeerId[String(record.hostPortId)] = record;
+  }
+  function unregisterPortRecord(record) {
+    if (portsById[String(record.portId)] === record) delete portsById[String(record.portId)];
+    var peerKeys = Object.keys(portsByPeerId);
+    for (var i = 0; i < peerKeys.length; i++) {
+      if (portsByPeerId[peerKeys[i]] === record) delete portsByPeerId[peerKeys[i]];
+    }
+    var pendingKeys = [record.portId, record.remotePortId, record.hostPortId];
+    for (var p = 0; p < pendingKeys.length; p++) {
+      if (pendingKeys[p] !== null && pendingKeys[p] !== undefined) delete pendingPortMessages[String(pendingKeys[p])];
+    }
+  }
+  function setPortSender(record, sender) {
+    if (sender === undefined || !record || !record.port) return;
+    record.sender = sender;
+    record.port.sender = sender;
+    if (sender && typeof sender === 'object' && sender.id) record.port.id = sender.id;
+  }
+  function findPortByConnectId(id) {
+    if (id === null || id === undefined || id === '') return null;
+    var keys = Object.keys(portsById);
+    for (var i = 0; i < keys.length; i++) {
+      var record = portsById[keys[i]];
+      if (record && !record.disconnected && record.connectId && String(record.connectId) === String(id)) return record;
+    }
+    return null;
+  }
+  function soleActivePort() {
+    var found = null;
+    var count = 0;
+    var seen = {};
+    var keys = Object.keys(portsById);
+    for (var i = 0; i < keys.length; i++) {
+      var record = portsById[keys[i]];
+      if (!record || record.disconnected || seen[String(record.portId)]) continue;
+      seen[String(record.portId)] = true;
+      count += 1;
+      found = record;
+    }
+    return count === 1 ? found : null;
+  }
+  function hasAnyPortKey(payload, data) {
+    var keys = ['portId', 'peerPortId', 'peerId', 'localPortId', 'remotePortId', 'serverPortId', 'sourcePortId', 'fromPortId', 'toPortId', 'destinationPortId', 'targetPortId', 'senderPortId'];
+    var sources = [payload, data];
+    for (var s = 0; s < sources.length; s++) {
+      if (!isObject(sources[s])) continue;
+      for (var k = 0; k < keys.length; k++) {
+        var value = sources[s][keys[k]];
+        if (value !== null && value !== undefined && value !== '') return true;
+      }
+    }
+    return false;
+  }
+  function findPortRecord(data, payload) {
+    var keys = ['portId', 'localPortId', 'targetPortId', 'destinationPortId', 'toPortId', 'peerPortId', 'peerId', 'remotePortId', 'serverPortId', 'sourcePortId', 'fromPortId', 'senderPortId'];
+    var sources = [payload, data];
+    for (var mapIndex = 0; mapIndex < 2; mapIndex++) {
+      var map = mapIndex === 0 ? portsById : portsByPeerId;
+      for (var k = 0; k < keys.length; k++) {
+        for (var s = 0; s < sources.length; s++) {
+          if (!isObject(sources[s])) continue;
+          var value = sources[s][keys[k]];
+          if (value === null || value === undefined || value === '') continue;
+          var record = map[String(value)];
+          if (record) return record;
+        }
+      }
+      if (isObject(payload) && payload.id !== null && payload.id !== undefined && payload.id !== '') {
+        var byId = map[String(payload.id)];
+        if (byId) return byId;
+      }
+    }
+    return null;
+  }
+  function sendPortMessage(record, message) {
+    postPortEnvelope('port-message', portWirePayload(record, message, true));
+  }
+  function flushPortQueue(record) {
+    if (!record.remotePortId || record.disconnected) return;
+    var queued = record.outboundQueue;
+    record.outboundQueue = [];
+    for (var i = 0; i < queued.length; i++) sendPortMessage(record, queued[i]);
+  }
+  function deliverPendingPortMessages(record) {
+    var keys = [record.portId, record.remotePortId, record.hostPortId];
+    var seen = {};
+    for (var k = 0; k < keys.length; k++) {
+      if (keys[k] === null || keys[k] === undefined) continue;
+      var key = String(keys[k]);
+      if (seen[key]) continue;
+      seen[key] = true;
+      var queued = pendingPortMessages[key];
+      if (!queued || !queued.length) continue;
+      delete pendingPortMessages[key];
+      for (var i = 0; i < queued.length; i++) {
+        if (record.disconnected) return;
+        if (queued[i].sender !== undefined) setPortSender(record, queued[i].sender);
+        record.onMessage.fire(queued[i].message, record.port);
+      }
+    }
+  }
+  function bindPortPeer(record, payload) {
+    if (!record || record.disconnected) return;
+    if (isObject(payload)) {
+      var candidates = ['peerPortId', 'peerId', 'remotePortId', 'serverPortId', 'otherPortId', 'fromPortId', 'sourcePortId', 'senderPortId', 'portId', 'toPortId', 'destinationPortId'];
+      var peer = undefined;
+      for (var i = 0; i < candidates.length; i++) {
+        var candidate = payload[candidates[i]];
+        if (candidate === null || candidate === undefined || candidate === '') continue;
+        if (String(candidate) === String(record.portId)) continue;
+        if (record.connectId && String(candidate) === String(record.connectId)) continue;
+        peer = candidate;
+        break;
+      }
+      if (peer !== undefined) {
+        record.remotePortId = peer;
+        record.peerBound = true;
+        record.port.peerPortId = peer;
+        portsByPeerId[String(peer)] = record;
+      }
+      var hostPortId = payload.portId;
+      if (
+        hostPortId !== null && hostPortId !== undefined && hostPortId !== '' &&
+        String(hostPortId) !== String(record.portId) &&
+        (peer === undefined || String(hostPortId) !== String(peer))
+      ) {
+        record.hostPortId = hostPortId;
+        portsByPeerId[String(hostPortId)] = record;
+      }
+      if (hasOwn(payload, 'sender') && payload.sender !== undefined) setPortSender(record, payload.sender);
+    }
+    flushPortQueue(record);
+    deliverPendingPortMessages(record);
+  }
+  function firePortDisconnect(record) {
+    if (record.disconnectFired) return;
+    record.disconnectFired = true;
+    record.onDisconnect.fire(record.port);
+  }
+  function disconnectPortRecord(record, notifyHost) {
+    if (!record || record.disconnected) return;
+    record.disconnected = true;
+    record.outboundQueue = [];
+    unregisterPortRecord(record);
+    firePortDisconnect(record);
+    if (notifyHost) postPortEnvelope('port-disconnect', portWirePayload(record, undefined, false));
+  }
+  function createPortRecord(portId, name, sender) {
+    var onMessage = createEvent();
+    var onDisconnect = createEvent();
+    var record = {
+      portId: portId,
+      remotePortId: null,
+      hostPortId: null,
+      connectId: null,
+      name: name,
+      sender: sender,
+      peerBound: false,
+      disconnected: false,
+      disconnectFired: false,
+      outboundQueue: [],
+      onMessage: onMessage,
+      onDisconnect: onDisconnect,
+      port: null
+    };
+    var port = {
+      id: sender && typeof sender === 'object' && sender.id ? sender.id : EXT_ID,
+      portId: portId,
+      localPortId: portId,
+      peerPortId: null,
+      name: name,
+      sender: sender,
+      onMessage: onMessage.event,
+      onDisconnect: onDisconnect.event,
+      postMessage: function (message) {
+        if (record.disconnected) {
+          var rejected = Promise.reject(new Error('Attempting to use a disconnected port object'));
+          rejected.catch(function () {});
+          return rejected;
+        }
+        if (record.peerBound && record.remotePortId) sendPortMessage(record, message);
+        else record.outboundQueue.push(message);
+        return Promise.resolve(undefined);
+      },
+      disconnect: function () {
+        disconnectPortRecord(record, true);
+      }
+    };
+    record.port = port;
+    return record;
+  }
+  function portMessageFrom(data, payload) {
+    if (isObject(payload) && hasOwn(payload, 'message')) return payload.message;
+    if (isObject(payload) && hasOwn(payload, 'msg')) return payload.msg;
+    if (isObject(payload) && hasOwn(payload, 'data')) return payload.data;
+    if (isObject(data) && hasOwn(data, 'message')) return data.message;
+    if (isObject(data) && hasOwn(data, 'msg')) return data.msg;
+    return undefined;
+  }
+  function portSenderFrom(data, payload) {
+    if (isObject(payload) && hasOwn(payload, 'sender')) return payload.sender;
+    if (isObject(data) && hasOwn(data, 'sender')) return data.sender;
+    return undefined;
+  }
+  function dispatchPortConnect(data) {
+    var payload = portPayloadOf(data);
+    var peerValue = firstPortIdValue(payload, null, ['peerPortId', 'peerId', 'remotePortId', 'serverPortId', 'fromPortId', 'sourcePortId', 'senderPortId', 'otherPortId']);
+    var sender = portSenderFrom(data, payload);
+    var correlated =
+      findPortByConnectId(data.responseFor) ||
+      findPortByConnectId(data.requestId) ||
+      findPortByConnectId(data.id);
+    var hasCorrelation =
+      (data.responseFor !== null && data.responseFor !== undefined) ||
+      (data.requestId !== null && data.requestId !== undefined);
+    if (correlated && (peerValue !== undefined || hasCorrelation)) {
+      bindPortPeer(correlated, payload);
+      return correlated;
+    }
+    var portId = firstPortIdValue(payload, data, ['portId', 'localPortId', 'targetPortId', 'destinationPortId', 'peerPortId']);
+    if (portId === undefined && payload.id !== null && payload.id !== undefined && payload.id !== '') portId = payload.id;
+    if (portId === undefined) return null;
+    var existingPrimary = portsById[String(portId)] || null;
+    if (existingPrimary && !existingPrimary.disconnected) {
+      if (peerValue !== undefined && String(peerValue) !== String(portId) && sender === undefined) bindPortPeer(existingPrimary, payload);
+      return existingPrimary;
+    }
+    if (data.id !== null && data.id !== undefined && sentPortIds[String(data.id)]) return existingPrimary;
+    var name = typeof payload.name === 'string' ? payload.name : '';
+    if (sender === undefined) sender = { id: EXT_ID };
+    var record = createPortRecord(portId, name, sender);
+    record.remotePortId = peerValue !== undefined ? peerValue : portId;
+    record.peerBound = true;
+    record.port.peerPortId = record.remotePortId;
+    registerPortRecord(record);
+    if (sender && typeof sender.id === 'string' && sender.id && sender.id !== EXT_ID) {
+      runtimeOnConnectExternal.fire(record.port);
+    } else {
+      runtimeOnConnect.fire(record.port);
+    }
+    deliverPendingPortMessages(record);
+    return record;
+  }
+  function dispatchPortConnected(data) {
+    var payload = portPayloadOf(data);
+    var record =
+      findPortByConnectId(data.responseFor) ||
+      findPortByConnectId(data.requestId) ||
+      findPortByConnectId(data.id) ||
+      findPortRecord(data, payload);
+    if (!record && !hasAnyPortKey(payload, data)) record = soleActivePort();
+    if (!record) return;
+    if (data.ok === false || (data.error !== null && data.error !== undefined)) {
+      disconnectPortRecord(record, false);
+      return;
+    }
+    bindPortPeer(record, payload);
+  }
+  function dispatchPortMessage(data) {
+    var payload = portPayloadOf(data);
+    var message = portMessageFrom(data, payload);
+    var record = findPortRecord(data, payload);
+    if (!record && !hasAnyPortKey(payload, data)) record = soleActivePort();
+    if (!record) {
+      var portId = firstPortIdValue(payload, data, ['portId', 'peerPortId', 'localPortId', 'targetPortId', 'destinationPortId']);
+      if (portId === undefined) return;
+      var key = String(portId);
+      if (!pendingPortMessages[key]) pendingPortMessages[key] = [];
+      pendingPortMessages[key].push({ message: message, sender: portSenderFrom(data, payload) });
+      return;
+    }
+    if (record.disconnected) return;
+    var sender = portSenderFrom(data, payload);
+    if (sender !== undefined) setPortSender(record, sender);
+    record.onMessage.fire(message, record.port);
+  }
+  function dispatchPortDisconnect(data) {
+    var payload = portPayloadOf(data);
+    var record = findPortRecord(data, payload);
+    if (!record && !hasAnyPortKey(payload, data)) record = soleActivePort();
+    if (!record) return;
+    disconnectPortRecord(record, false);
+  }
+  function dispatchPortKind(data, kind) {
+    var compact = String(kind || '').toLowerCase().replace(/[-_. ]/g, '');
+    if (compact === 'portconnect') {
+      dispatchPortConnect(data);
+      return true;
+    }
+    if (compact === 'portconnected') {
+      dispatchPortConnected(data);
+      return true;
+    }
+    if (compact === 'portmessage') {
+      if (data.id !== null && data.id !== undefined && sentPortIds[String(data.id)]) return true;
+      dispatchPortMessage(data);
+      return true;
+    }
+    if (compact === 'portdisconnect' || compact === 'portdisconnected') {
+      if (data.id !== null && data.id !== undefined && sentPortIds[String(data.id)]) return true;
+      dispatchPortDisconnect(data);
+      return true;
+    }
+    return false;
+  }
+  function dispatchPortReply(data) {
+    var payload = isObject(data) ? data.payload : undefined;
+    var nested = null;
+    if (isObject(payload) && typeof payload.kind === 'string') nested = payload;
+    else if (isObject(data) && isObject(data.result) && typeof data.result.kind === 'string') nested = data.result;
+    if (nested) {
+      var nestedCompact = portKindCompact(nested.kind);
+      if (!isPortKindCompact(nestedCompact)) return false;
+      var correlations = [data.responseFor, data.requestId, data.id];
+      var fromSent = false;
+      for (var i = 0; i < correlations.length; i++) {
+        if (correlations[i] !== null && correlations[i] !== undefined && sentPortIds[String(correlations[i])]) fromSent = true;
+      }
+      if ((nestedCompact === 'portmessage' || nestedCompact === 'portdisconnect' || nestedCompact === 'portdisconnected') && fromSent) return true;
+      var nestedPayload = isObject(nested.payload) ? nested.payload : {};
+      var synthetic = {
+        kind: nested.kind,
+        payload: nestedPayload,
+        responseFor: data.responseFor,
+        requestId: data.requestId,
+        id: data.id,
+        ok: data.ok,
+        error: data.error
+      };
+      if (isObject(nestedPayload) && hasOwn(nestedPayload, 'sender')) synthetic.sender = nestedPayload.sender;
+      dispatchPortKind(synthetic, nested.kind);
+      return true;
+    }
+    var byConnect = findPortByConnectId(
+      data.responseFor !== null && data.responseFor !== undefined
+        ? data.responseFor
+        : data.requestId !== null && data.requestId !== undefined
+          ? data.requestId
+          : data.id
+    );
+    if (
+      byConnect &&
+      isObject(payload) &&
+      (payload.portId !== undefined || payload.peerPortId !== undefined || payload.peerId !== undefined || payload.remotePortId !== undefined)
+    ) {
+      dispatchPortConnected(data);
+      return true;
+    }
+    return false;
+  }
+  function createOutboundPort(name, extra) {
+    var portId = nextPortId();
+    var connectId = nextId();
+    var record = createPortRecord(portId, name, undefined);
+    record.connectId = connectId;
+    registerPortRecord(record);
+    var payload = { name: name, portId: portId };
+    if (isObject(extra)) {
+      Object.keys(extra).forEach(function (key) {
+        payload[key] = extra[key];
+      });
+    }
+    postPortEnvelope('port-connect', payload, connectId);
+    return record.port;
+  }
+
+  function getURLString(path) {
+    var text = path === null || path === undefined ? '' : String(path);
+    while (text.charAt(0) === '/') text = text.slice(1);
+    var resourceText = lookupResource(text);
+    if (resourceText !== null) {
+      if (isUrlResourceValue(resourceText)) return resourceText;
+      var blobUrl = blobUrlForResource(text, resourceText);
+      if (blobUrl) return blobUrl;
+    }
+    return 'chrome-extension://' + EXT_ID + '/' + text;
+  }
 
   var runtime = {
     id: EXT_ID,
-    getURL: function (path) {
-      var text = path === null || path === undefined ? '' : String(path);
-      while (text.charAt(0) === '/') text = text.slice(1);
-      return 'chrome-extension://' + EXT_ID + '/' + text;
+    lastError: undefined,
+    getURL: getURLString,
+    getManifest: function () {
+      return deepClone(MANIFEST || {});
+    },
+    getBackgroundPage: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(null), split.callback);
+    },
+    openOptionsPage: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var promise = request('open-options-page', { op: 'openOptionsPage' }).then(voidValue);
+      return invoke(promise, split.callback);
+    },
+    reload: function () {
+      return undefined;
+    },
+    setUninstallURL: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(undefined), split.callback);
+    },
+    getPlatformInfo: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(detectPlatformInfo()), split.callback);
+    },
+    requestUpdateCheck: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve({ status: 'no_update' }), split.callback);
     },
     onMessage: runtimeOnMessage.event,
+    onMessageExternal: runtimeOnMessageExternal.event,
     onInstalled: runtimeOnInstalled.event,
     onStartup: runtimeOnStartup.event,
+    onSuspend: runtimeOnSuspend.event,
     onConnect: runtimeOnConnect.event,
+    onConnectExternal: runtimeOnConnectExternal.event,
+    onUpdateAvailable: runtimeOnUpdateAvailable.event,
+    connect: function () {
+      var args = Array.prototype.slice.call(arguments);
+      var first = args[0];
+      var second = args[1];
+      var name = '';
+      var targetExtId = null;
+      if (typeof first === 'string' && isObject(second)) {
+        targetExtId = first;
+        name = typeof second.name === 'string' ? second.name : '';
+      } else if (typeof first === 'string') {
+        name = first;
+      } else if (isObject(first)) {
+        name = typeof first.name === 'string' ? first.name : '';
+        if (typeof first.extensionId === 'string' && first.extensionId) targetExtId = first.extensionId;
+      } else if (isObject(second) && typeof second.name === 'string') {
+        name = second.name;
+      }
+      var extra = {};
+      if (targetExtId) {
+        extra.extensionId = targetExtId;
+        extra.targetExtensionId = targetExtId;
+      }
+      return createOutboundPort(name, extra);
+    },
     sendMessage: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
       var payload = { op: 'sendMessage', message: split.args[0] };
       if (isObject(split.args[1])) payload.options = split.args[1];
       var promise = request('runtime-message', payload).then(unwrapResponse);
       return invoke(promise, split.callback);
-    },
-    connect: function () {
-      var first = arguments[0];
-      var second = arguments[1];
-      var name = '';
-      if (typeof first === 'string' && !(isObject(second) && typeof second.name === 'string')) {
-        name = first;
-      } else if (isObject(first) && typeof first.name === 'string') {
-        name = first.name;
-      } else if (isObject(second) && typeof second.name === 'string') {
-        name = second.name;
-      }
-      var portId = nextPortId();
-      var port = new Port(portId, name, undefined);
-      ports[portId] = port;
-      return port;
     }
   };
+  runtimeObjectRef = runtime;
 
   function createActionNamespace(nsName) {
     var clicked = createEvent();
@@ -373,6 +1397,9 @@ export function backgroundPageShimSource(extId: string): string {
     var nsTitleCache = {};
     var nsPopupCache = {};
     var nsBadgeCache = {};
+    var nsBadgeBgCache = {};
+    var nsBadgeTextColorCache = {};
+    var nsShownCache = {};
     function detailsArg(split) {
       return isObject(split.args[0]) ? split.args[0] : {};
     }
@@ -380,7 +1407,7 @@ export function backgroundPageShimSource(extId: string): string {
       var promise = request('action', payload).then(voidValue);
       return invoke(promise, callback);
     }
-    function tabAction(opSuffix) {
+    function tabAction(opSuffix, after) {
       return function () {
         var split = takeCallback(Array.prototype.slice.call(arguments));
         var tabId = null;
@@ -391,6 +1418,7 @@ export function backgroundPageShimSource(extId: string): string {
           payload.tabId = tabId;
           payload.details = { tabId: tabId };
         }
+        if (after) after(tabId);
         return forward(payload, split.callback);
       };
     }
@@ -434,12 +1462,78 @@ export function backgroundPageShimSource(extId: string): string {
         var details = detailsArg(split);
         return invoke(Promise.resolve(cachedValue(nsBadgeCache, details)), split.callback);
       },
+      setBadgeBackgroundColor: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        var details = detailsArg(split);
+        nsBadgeBgCache[cacheKey(details)] =
+          details.color === null || details.color === undefined ? '' : details.color;
+        return forward({ op: nsName + '.setBadgeBackgroundColor', details: details }, split.callback);
+      },
+      getBadgeBackgroundColor: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        var details = detailsArg(split);
+        return invoke(Promise.resolve(cachedValue(nsBadgeBgCache, details)), split.callback);
+      },
+      setBadgeTextColor: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        var details = detailsArg(split);
+        nsBadgeTextColorCache[cacheKey(details)] =
+          details.color === null || details.color === undefined ? '' : details.color;
+        return forward({ op: nsName + '.setBadgeTextColor', details: details }, split.callback);
+      },
+      getBadgeTextColor: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        var details = detailsArg(split);
+        return invoke(Promise.resolve(cachedValue(nsBadgeTextColorCache, details)), split.callback);
+      },
+      openPopup: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        var details = isObject(split.args[0]) ? split.args[0] : {};
+        return forward({ op: nsName + '.openPopup', details: details }, split.callback);
+      },
+      isEnabled: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        var tabId = null;
+        var details = {};
+        if (typeof split.args[0] === 'number') {
+          tabId = split.args[0];
+          details = { tabId: tabId };
+        } else if (isObject(split.args[0])) {
+          details = split.args[0];
+          if (typeof details.tabId === 'number') tabId = details.tabId;
+        }
+        var payload = { op: nsName + '.isEnabled', details: details };
+        if (tabId !== null) payload.tabId = tabId;
+        var promise = request('action', payload).then(function (raw) {
+          if (typeof raw === 'boolean') return raw;
+          if (isObject(raw)) {
+            if (typeof raw.enabled === 'boolean') return raw.enabled;
+            if (typeof raw.isEnabled === 'boolean') return raw.isEnabled;
+            if (typeof raw.result === 'boolean') return raw.result;
+          }
+          return raw === undefined ? true : Boolean(raw);
+        });
+        return invoke(promise, split.callback);
+      },
       enable: tabAction('enable'),
       disable: tabAction('disable')
     };
     if (nsName === 'pageAction') {
-      namespace.show = tabAction('show');
-      namespace.hide = tabAction('hide');
+      namespace.show = tabAction('show', function (tabId) {
+        if (tabId !== null && tabId !== undefined) nsShownCache[String(tabId)] = true;
+      });
+      namespace.hide = tabAction('hide', function (tabId) {
+        if (tabId !== null && tabId !== undefined) nsShownCache[String(tabId)] = false;
+      });
+      namespace.isShown = function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        var tabId = null;
+        if (typeof split.args[0] === 'number') tabId = split.args[0];
+        else if (isObject(split.args[0]) && typeof split.args[0].tabId === 'number') tabId = split.args[0].tabId;
+        var shown =
+          tabId !== null && hasOwn(nsShownCache, String(tabId)) ? nsShownCache[String(tabId)] : false;
+        return invoke(Promise.resolve(shown), split.callback);
+      };
     }
     return namespace;
   }
@@ -477,6 +1571,12 @@ export function backgroundPageShimSource(extId: string): string {
       var promise = request('tabs', { op: 'get', tabId: split.args[0] });
       return invoke(promise, split.callback);
     },
+    getCurrent: dualMethod(null),
+    getAll: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var promise = request('tabs', { op: 'query', queryInfo: {} });
+      return invoke(promise, split.callback);
+    },
     create: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
       var createProperties = isObject(split.args[0]) ? split.args[0] : {};
@@ -495,6 +1595,27 @@ export function backgroundPageShimSource(extId: string): string {
       var promise = request('tabs', { op: 'remove', tabIds: tabIds, tabId: tabIds }).then(voidValue);
       return invoke(promise, split.callback);
     },
+    duplicate: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return dualReject(new Error('unsupported-api: tabs.duplicate'), split.callback);
+    },
+    discard: dualMethod(undefined),
+    move: dualMethod(undefined),
+    reload: dualMethod(undefined),
+    highlight: dualMethod(undefined),
+    captureVisibleTab: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return dualReject(new Error('unsupported-api: tabs.captureVisibleTab'), split.callback);
+    },
+    detectLanguage: dualMethod(''),
+    getZoom: dualMethod(1),
+    getZoomSettings: dualMethod(function () {
+      return { scope: 'per-origin', defaultZoomFactor: 1 };
+    }),
+    setZoom: dualMethod(undefined),
+    setZoomSettings: dualMethod(undefined),
+    goBack: dualMethod(undefined),
+    goForward: dualMethod(undefined),
     sendMessage: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
       var payload = { op: 'sendMessage', tabId: split.args[0], message: split.args[1] };
@@ -514,10 +1635,22 @@ export function backgroundPageShimSource(extId: string): string {
       var promise = request('scripting', { op: 'insertCSS', options: options }).then(voidValue);
       return invoke(promise, split.callback);
     },
+    removeCSS: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var options = legacyScriptOptions(split.args);
+      var promise = request('scripting', { op: 'removeCSS', options: options }).then(voidValue);
+      return invoke(promise, split.callback);
+    },
     onUpdated: tabsOnUpdated.event,
     onActivated: tabsOnActivated.event,
     onCreated: tabsOnCreated.event,
-    onRemoved: tabsOnRemoved.event
+    onRemoved: tabsOnRemoved.event,
+    onHighlighted: tabsOnHighlighted.event,
+    onReplaced: tabsOnReplaced.event,
+    onMoved: tabsOnMoved.event,
+    onAttached: tabsOnAttached.event,
+    onDetached: tabsOnDetached.event,
+    onZoomChange: tabsOnZoomChange.event
   };
 
   var alarms = {
@@ -576,24 +1709,551 @@ export function backgroundPageShimSource(extId: string): string {
       var options = isObject(split.args[0]) ? split.args[0] : {};
       var promise = request('scripting', { op: 'insertCSS', options: options }).then(voidValue);
       return invoke(promise, split.callback);
+    },
+    removeCSS: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var options = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('scripting', { op: 'removeCSS', options: options }).then(voidValue);
+      return invoke(promise, split.callback);
+    },
+    registerContentScripts: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var scripts = Array.isArray(split.args[0]) ? split.args[0] : [];
+      var options = isObject(split.args[1]) ? split.args[1] : {};
+      var promise = request('scripting', {
+        op: 'registerContentScripts',
+        scripts: scripts,
+        contentScripts: scripts,
+        options: options
+      }).then(voidValue);
+      return invoke(promise, split.callback);
+    },
+    unregisterContentScripts: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var options = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('scripting', {
+        op: 'unregisterContentScripts',
+        options: options,
+        ids: Array.isArray(options.ids) ? options.ids : undefined
+      }).then(voidValue);
+      return invoke(promise, split.callback);
+    },
+    getRegisteredContentScripts: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var options = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('scripting', {
+        op: 'getRegisteredContentScripts',
+        ids: split.args.length ? split.args[0] : undefined,
+        options: options
+      });
+      return invoke(promise, split.callback);
+    },
+    updateContentScripts: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var scripts = Array.isArray(split.args[0]) ? split.args[0] : [];
+      var promise = request('scripting', {
+        op: 'updateContentScripts',
+        scripts: scripts,
+        contentScripts: scripts,
+        options: scripts
+      }).then(voidValue);
+      return invoke(promise, split.callback);
     }
   };
 
   var i18n = {
-    getMessage: function () {
-      return '';
+    getMessage: function (name, substitutions, options) {
+      return i18nGetMessage(name, substitutions, options);
     },
     getUILanguage: function () {
-      return 'en';
+      return UI_LANGUAGE;
     },
     getAcceptLanguages: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(['en']), split.callback);
+      return invoke(Promise.resolve([UI_LANGUAGE]), split.callback);
     },
     detectLanguage: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve({ isReliable: false, languages: [] }), split.callback);
+      return invoke(
+        Promise.resolve({
+          isReliable: false,
+          languages: [{ language: UI_LANGUAGE, percentage: 100 }]
+        }),
+        split.callback
+      );
     }
+  };
+
+  var contextMenuItems = {};
+  var contextMenuOrder = [];
+  var contextMenuCounter = 0;
+  var contextMenus = {
+    create: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var props = isObject(split.args[0]) ? split.args[0] : {};
+      var id =
+        typeof props.id === 'string' && props.id ? props.id : 'menu-' + String(++contextMenuCounter);
+      var item = deepClone(props);
+      if (!isObject(item)) item = {};
+      item.id = id;
+      if (!hasOwn(contextMenuItems, id)) contextMenuOrder.push(id);
+      contextMenuItems[id] = item;
+      return invoke(Promise.resolve(id), split.callback);
+    },
+    update: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var id = split.args[0];
+      var props = isObject(split.args[1]) ? split.args[1] : {};
+      if (typeof id === 'string' && id) {
+        if (!hasOwn(contextMenuItems, id)) {
+          contextMenuOrder.push(id);
+          contextMenuItems[id] = { id: id };
+        }
+        Object.keys(props).forEach(function (key) {
+          contextMenuItems[id][key] = props[key];
+        });
+        contextMenuItems[id].id = id;
+      }
+      return invoke(Promise.resolve(undefined), split.callback);
+    },
+    remove: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var id = split.args[0];
+      if (typeof id === 'string' && hasOwn(contextMenuItems, id)) {
+        delete contextMenuItems[id];
+        contextMenuOrder = contextMenuOrder.filter(function (entry) {
+          return entry !== id;
+        });
+      }
+      return invoke(Promise.resolve(undefined), split.callback);
+    },
+    removeAll: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      contextMenuItems = {};
+      contextMenuOrder = [];
+      return invoke(Promise.resolve(undefined), split.callback);
+    },
+    refresh: dualMethod(undefined),
+    getAll: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var items = [];
+      contextMenuOrder.forEach(function (id) {
+        if (hasOwn(contextMenuItems, id)) items.push(deepClone(contextMenuItems[id]));
+      });
+      return invoke(Promise.resolve(items), split.callback);
+    },
+    onClicked: silentEvent(),
+    onShown: silentEvent()
+  };
+
+  var commandsList = null;
+  function buildCommandsList() {
+    var list = [];
+    var manifestObject = isObject(MANIFEST) ? MANIFEST : {};
+    var cmds = manifestObject.commands;
+    if (isObject(cmds)) {
+      Object.keys(cmds).forEach(function (name) {
+        var def = isObject(cmds[name]) ? cmds[name] : {};
+        var shortcut = '';
+        if (isObject(def.suggested_key) && typeof def.suggested_key.default === 'string') {
+          shortcut = def.suggested_key.default;
+        } else if (typeof def.suggested_key === 'string') {
+          shortcut = def.suggested_key;
+        } else if (typeof def.shortcut === 'string') {
+          shortcut = def.shortcut;
+        }
+        list.push({
+          name: name,
+          description: typeof def.description === 'string' ? def.description : '',
+          shortcut: shortcut
+        });
+      });
+    }
+    var hasAction = !!(manifestObject.action || manifestObject.browser_action || manifestObject.page_action);
+    var hasExecute = false;
+    for (var ci = 0; ci < list.length; ci++) {
+      if (list[ci].name === '_execute_action') hasExecute = true;
+    }
+    if (hasAction && !hasExecute) {
+      list.push({ name: '_execute_action', description: '', shortcut: '' });
+    }
+    return list;
+  }
+  function currentCommands() {
+    if (!commandsList) commandsList = buildCommandsList();
+    return commandsList;
+  }
+  var commands = {
+    onCommand: commandsOnCommand.event,
+    getAll: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(deepClone(currentCommands()) || []), split.callback);
+    },
+    update: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var update = isObject(split.args[0]) ? split.args[0] : {};
+      if (typeof update.name === 'string' && update.name) {
+        var list = currentCommands();
+        var found = null;
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].name === update.name) found = list[i];
+        }
+        if (!found) {
+          found = { name: update.name, description: '', shortcut: '' };
+          list.push(found);
+        }
+        if (hasOwn(update, 'shortcut')) found.shortcut = update.shortcut;
+        if (hasOwn(update, 'description')) found.description = update.description;
+      }
+      return invoke(Promise.resolve(undefined), split.callback);
+    },
+    reset: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var fresh = buildCommandsList();
+      var name = typeof split.args[0] === 'string' ? split.args[0] : null;
+      if (!name) {
+        commandsList = fresh;
+      } else {
+        var freshEntry = null;
+        for (var i = 0; i < fresh.length; i++) {
+          if (fresh[i].name === name) freshEntry = fresh[i];
+        }
+        var list = currentCommands();
+        for (var j = 0; j < list.length; j++) {
+          if (list[j].name === name && freshEntry) {
+            list[j].shortcut = freshEntry.shortcut;
+            list[j].description = freshEntry.description;
+          }
+        }
+      }
+      return invoke(Promise.resolve(undefined), split.callback);
+    }
+  };
+
+  var notificationCounter = 0;
+  var notifications = {
+    create: dualMethod(function () {
+      var args = Array.prototype.slice.call(arguments);
+      for (var i = 0; i < args.length; i++) {
+        if (typeof args[i] === 'string' && args[i]) return args[i];
+      }
+      notificationCounter += 1;
+      return 'notification-' + notificationCounter;
+    }),
+    update: dualMethod(true),
+    clear: dualMethod(true),
+    getAll: dualMethod({}),
+    getPermissionLevel: dualMethod('granted'),
+    setPermissionLevel: dualMethod(undefined),
+    onClicked: silentEvent(),
+    onClosed: silentEvent(),
+    onButtonClicked: silentEvent(),
+    onPermissionLevelChanged: silentEvent(),
+    onShowSettings: silentEvent()
+  };
+
+  var cookies = {
+    get: dualMethod(null),
+    getAll: dualMethod([]),
+    set: dualMethod(function (details) {
+      return isObject(details) ? details : null;
+    }),
+    remove: dualMethod(null),
+    getAllCookieStores: dualMethod([{ id: '0' }]),
+    onChanged: silentEvent()
+  };
+
+  var downloads = {
+    download: dualMethod(1),
+    search: dualMethod([]),
+    cancel: dualMethod(undefined),
+    erase: dualMethod(undefined),
+    removeFile: dualMethod(undefined),
+    pause: dualMethod(undefined),
+    resume: dualMethod(undefined),
+    show: dualMethod(undefined),
+    showDefaultFolder: dualMethod(undefined),
+    open: dualMethod(undefined),
+    setShelfEnabled: dualMethod(undefined),
+    setUiOptions: dualMethod(undefined),
+    getFileIcon: dualMethod(''),
+    onChanged: silentEvent(),
+    onCreated: silentEvent(),
+    onDetermined: silentEvent(),
+    onErased: silentEvent(),
+    onMoved: silentEvent(),
+    onStarted: silentEvent(),
+    onPaused: silentEvent(),
+    onResumed: silentEvent(),
+    onInterrupted: silentEvent(),
+    onCancelled: silentEvent(),
+    onCompleted: silentEvent()
+  };
+
+  var history = {
+    search: dualMethod([]),
+    getVisits: dualMethod([]),
+    addUrl: dualMethod(undefined),
+    deleteUrl: dualMethod(undefined),
+    deleteRange: dualMethod(undefined),
+    onVisited: silentEvent(),
+    onVisitRemoved: silentEvent()
+  };
+
+  var bookmarks = {
+    getTree: dualMethod([{ id: '0', title: '', children: [] }]),
+    getRecent: dualMethod([]),
+    get: dualMethod([]),
+    getChildren: dualMethod([]),
+    getSubTree: dualMethod([]),
+    search: dualMethod([]),
+    create: dualMethod(function (details) {
+      var props = isObject(details) ? details : {};
+      var result = {
+        id: '1',
+        parentId: typeof props.parentId === 'string' ? props.parentId : '0',
+        title: typeof props.title === 'string' ? props.title : '',
+        dateAdded: Date.now()
+      };
+      if (typeof props.url === 'string') result.url = props.url;
+      if (typeof props.index === 'number') result.index = props.index;
+      if (typeof props.type === 'string') result.type = props.type;
+      return result;
+    }),
+    update: dualMethod(undefined),
+    move: dualMethod(undefined),
+    remove: dualMethod(undefined),
+    removeTree: dualMethod(undefined),
+    onCreated: silentEvent(),
+    onRemoved: silentEvent(),
+    onChanged: silentEvent(),
+    onChildrenReordered: silentEvent(),
+    onImportBegan: silentEvent(),
+    onImportEnded: silentEvent()
+  };
+
+  var identity = {
+    getProfileUserInfo: dualMethod({ email: '', id: '', link: '' }),
+    getRedirectURL: function (path) {
+      var suffix = typeof path === 'string' ? path : '';
+      while (suffix.charAt(0) === '/') suffix = suffix.slice(1);
+      return 'https://' + EXT_ID + '.chromiumapp.org/' + suffix;
+    },
+    getAuthToken: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return dualReject(new Error('unsupported-api: identity.getAuthToken'), split.callback);
+    },
+    launchWebAuthFlow: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return dualReject(new Error('unsupported-api: identity.launchWebAuthFlow'), split.callback);
+    },
+    onSignInChanged: silentEvent()
+  };
+
+  var declarativeNetRequest = {
+    RuleActionType: {
+      BLOCK: 'block',
+      REDIRECT: 'redirect',
+      ALLOW: 'allow',
+      UPGRADE_SCHEME: 'upgradeScheme',
+      MODIFY_HEADERS: 'modifyHeaders',
+      ALLOW_ALL_REQUESTS: 'allowAllRequests'
+    },
+    HeaderOperation: {
+      APPEND: 'append',
+      SET: 'set',
+      REMOVE: 'remove',
+      REQUEST_HEADERS: 'requestHeaders',
+      RESPONSE_HEADERS: 'responseHeaders',
+      REQUEST: 'request',
+      RESPONSE: 'response'
+    },
+    ResourceType: {
+      MAIN_FRAME: 'main_frame',
+      SUB_FRAME: 'sub_frame',
+      STYLESHEET: 'stylesheet',
+      SCRIPT: 'script',
+      IMAGE: 'image',
+      FONT: 'font',
+      OBJECT: 'object',
+      XMLHTTPREQUEST: 'xmlhttprequest',
+      PING: 'ping',
+      CSP_REPORT: 'csp_report',
+      MEDIA: 'media',
+      WEBSOCKET: 'websocket',
+      WEBTRANSPORT: 'webtransport',
+      WEBBUNDLE: 'webbundle',
+      OTHER: 'other'
+    },
+    getEnabledRulesets: dualMethod([]),
+    updateEnabledRulesets: dualMethod(undefined),
+    getSessionRules: dualMethod([]),
+    updateSessionRules: dualMethod(undefined),
+    getDynamicRules: dualMethod([]),
+    updateDynamicRules: dualMethod(undefined),
+    updateStaticRules: dualMethod(undefined),
+    getRuleReferenceComments: dualMethod([]),
+    isRequestBlocked: dualMethod(false),
+    setExtensionActionOptions: dualMethod(undefined),
+    getMatchedRules: dualMethod({ rulesMatchedInfo: [] }),
+    isRequestMethodSupported: function (method) {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      if (split.callback) return invoke(Promise.resolve(true), split.callback);
+      return typeof method === 'string' && method.length > 0;
+    },
+    onRuleMatchedDebug: silentEvent()
+  };
+
+  function DeclarativePageStateMatcher(props) {
+    if (!(this instanceof DeclarativePageStateMatcher)) return new DeclarativePageStateMatcher(props);
+    var sourceProps = isObject(props) ? props : {};
+    Object.keys(sourceProps).forEach(function (key) {
+      this[key] = sourceProps[key];
+    }, this);
+  }
+  function DeclarativeShowPageAction() {}
+  function DeclarativeShowAction() {}
+  function DeclarativeSetIcon(props) {
+    if (!(this instanceof DeclarativeSetIcon)) return new DeclarativeSetIcon(props);
+    var sourceProps = isObject(props) ? props : {};
+    Object.keys(sourceProps).forEach(function (key) {
+      this[key] = sourceProps[key];
+    }, this);
+  }
+  function DeclarativeRequestContentScript(props) {
+    if (!(this instanceof DeclarativeRequestContentScript)) return new DeclarativeRequestContentScript(props);
+    var sourceProps = isObject(props) ? props : {};
+    Object.keys(sourceProps).forEach(function (key) {
+      this[key] = sourceProps[key];
+    }, this);
+  }
+  var declarativeContent = {
+    PageStateMatcher: DeclarativePageStateMatcher,
+    ShowPageAction: DeclarativeShowPageAction,
+    ShowAction: DeclarativeShowAction,
+    SetIcon: DeclarativeSetIcon,
+    RequestContentScript: DeclarativeRequestContentScript,
+    addRules: dualMethod(undefined),
+    removeRules: dualMethod(undefined),
+    getRules: dualMethod([]),
+    onPageChanged: silentEvent()
+  };
+
+  var sidePanel = {
+    setOptions: dualMethod(undefined),
+    getOptions: dualMethod({}),
+    setPanelBehavior: dualMethod(undefined),
+    getPanelBehavior: dualMethod({ openPanelOnActionClick: false }),
+    open: dualMethod(undefined),
+    onPositionChanged: silentEvent()
+  };
+
+  var omnibox = {
+    setDefaultSuggestion: dualMethod(undefined),
+    updateDefaultSuggestion: dualMethod(undefined),
+    onInputStarted: silentEvent(),
+    onInputChanged: silentEvent(),
+    onInputEntered: silentEvent(),
+    onInputCancelled: silentEvent(),
+    onSuggestionOpened: silentEvent()
+  };
+
+  function normalizePermissionBool(value) {
+    if (typeof value === 'boolean') return value;
+    if (isObject(value)) {
+      if (hasOwn(value, 'contains')) return !!value.contains;
+      if (hasOwn(value, 'granted')) return !!value.granted;
+      if (hasOwn(value, 'result')) return normalizePermissionBool(value.result);
+    }
+    return !!value;
+  }
+  function permissionsMethod(op) {
+    return function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var details = isObject(split.args[0]) ? split.args[0] : {};
+      var payload = {
+        op: op,
+        permissions: details.permissions,
+        origins: details.origins,
+        details: details
+      };
+      var promise = request('permissions', payload);
+      if (op === 'contains') {
+        promise = promise.then(
+          function (value) {
+            return normalizePermissionBool(value);
+          },
+          function () {
+            return false;
+          }
+        );
+      }
+      return invoke(promise, split.callback);
+    };
+  }
+  var permissions = {
+    contains: permissionsMethod('contains'),
+    getAll: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var promise = request('permissions', { op: 'getAll' });
+      return invoke(promise, split.callback);
+    },
+    request: permissionsMethod('request'),
+    remove: permissionsMethod('remove'),
+    onAdded: silentEvent(),
+    onRemoved: silentEvent()
+  };
+
+  function stubWindowObject(id) {
+    return {
+      id: typeof id === 'number' ? id : 1,
+      focused: true,
+      top: true,
+      type: 'normal',
+      incognito: false,
+      tabs: []
+    };
+  }
+  var windows = {
+    getAll: dualMethod([]),
+    get: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var id = typeof split.args[0] === 'number' ? split.args[0] : 1;
+      return invoke(Promise.resolve(stubWindowObject(id)), split.callback);
+    },
+    getCurrent: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(stubWindowObject(1)), split.callback);
+    },
+    getLastFocused: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(stubWindowObject(1)), split.callback);
+    },
+    create: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return dualReject(new Error('unsupported-api: windows.create'), split.callback);
+    },
+    update: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var id = typeof split.args[0] === 'number' ? split.args[0] : 1;
+      return invoke(Promise.resolve(stubWindowObject(id)), split.callback);
+    },
+    remove: dualMethod(undefined),
+    onCreated: silentEvent(),
+    onRemoved: silentEvent(),
+    onFocusChanged: silentEvent(),
+    onBoundsChanged: silentEvent()
+  };
+
+  var webNavigation = {
+    onBeforeNavigate: silentEvent(),
+    onCommitted: silentEvent(),
+    onCompleted: silentEvent(),
+    onHistoryStateUpdated: silentEvent(),
+    onReferenceFragmentUpdated: silentEvent(),
+    onErrorOccurred: silentEvent(),
+    getFrame: dualMethod(null),
+    getAllFrames: dualMethod([])
   };
 
   function createWebRequest() {
@@ -627,10 +2287,11 @@ export function backgroundPageShimSource(extId: string): string {
       onBeforeSendHeaders: createEventObject(),
       onSendHeaders: createEventObject(),
       onHeadersReceived: createEventObject(),
+      onBeforeRedirect: createEventObject(),
       onCompleted: createEventObject(),
       onErrorOccurred: createEventObject(),
       onAuthRequired: createEventObject(),
-      handlerBehaviorChanged: unsupported
+      handlerBehaviorChanged: dualMethod(undefined)
     };
     if (typeof Proxy === 'undefined') return target;
     var cache = {};
@@ -647,6 +2308,10 @@ export function backgroundPageShimSource(extId: string): string {
   }
   var webRequest = createWebRequest();
 
+  var extensionNamespace = {
+    getURL: getURLString
+  };
+
   var chromeObject = {
     runtime: runtime,
     storage: storage,
@@ -657,22 +2322,59 @@ export function backgroundPageShimSource(extId: string): string {
     alarms: alarms,
     scripting: scripting,
     i18n: i18n,
-    webRequest: webRequest
+    webRequest: webRequest,
+    extension: extensionNamespace,
+    contextMenus: contextMenus,
+    commands: commands,
+    notifications: notifications,
+    cookies: cookies,
+    downloads: downloads,
+    history: history,
+    bookmarks: bookmarks,
+    identity: identity,
+    declarativeNetRequest: declarativeNetRequest,
+    declarativeContent: declarativeContent,
+    sidePanel: sidePanel,
+    omnibox: omnibox,
+    permissions: permissions,
+    windows: windows,
+    webNavigation: webNavigation
   };
-  globalThis.chrome = chromeObject;
   try {
-    var winObject = getWindowObject();
-    if (winObject && winObject !== globalThis) winObject.chrome = chromeObject;
+    globalThis.chrome = chromeObject;
+  } catch (err) {}
+  try {
+    var winObjectForChrome = getWindowObject();
+    if (winObjectForChrome && winObjectForChrome !== globalThis) winObjectForChrome.chrome = chromeObject;
+  } catch (err) {}
+  try {
+    globalThis.browser = chromeObject;
+  } catch (err) {}
+  try {
+    var winObjectForBrowser = getWindowObject();
+    if (winObjectForBrowser && winObjectForBrowser !== globalThis) winObjectForBrowser.browser = chromeObject;
   } catch (err) {}
 
   function payloadOf(data) {
     return hasOwn(data, 'payload') ? data.payload : undefined;
   }
+  function isTabLike(value) {
+    if (!isObject(value)) return false;
+    return (
+      hasOwn(value, 'id') &&
+      (hasOwn(value, 'url') ||
+        hasOwn(value, 'title') ||
+        hasOwn(value, 'status') ||
+        hasOwn(value, 'index') ||
+        hasOwn(value, 'windowId') ||
+        hasOwn(value, 'pendingUrl'))
+    );
+  }
   function extractTab(payload, data) {
     if (isObject(payload) && hasOwn(payload, 'tab')) return payload.tab;
     if (isObject(data) && hasOwn(data, 'tab')) return data.tab;
-    if (isObject(payload) && hasOwn(payload, 'activeInfo')) return payload.activeInfo;
-    if (isObject(data) && hasOwn(data, 'activeInfo')) return data.activeInfo;
+    if (isTabLike(payload)) return payload;
+    if (isTabLike(data)) return data;
     if (isObject(payload) && hasOwn(payload, 'id') && !hasOwn(payload, 'name')) return payload;
     return undefined;
   }
@@ -685,11 +2387,16 @@ export function backgroundPageShimSource(extId: string): string {
     var sender = { id: EXT_ID };
     if (isObject(payload) && isObject(payload.sender)) sender = payload.sender;
     else if (isObject(data.sender)) sender = data.sender;
+    else if (isObject(payload) && typeof payload.sender === 'string' && payload.sender) sender = { id: payload.sender };
+    else if (typeof data.sender === 'string' && data.sender) sender = { id: data.sender };
     var requestId = null;
     if (hasOwn(data, 'id')) requestId = data.id;
     else if (isObject(payload) && hasOwn(payload, 'id')) requestId = payload.id;
     else if (isObject(payload) && hasOwn(payload, 'requestId')) requestId = payload.requestId;
+    var responded = false;
     function sendResponse(response) {
+      if (responded) return;
+      responded = true;
       try {
         postToHost({
           ns: NS,
@@ -701,17 +2408,167 @@ export function backgroundPageShimSource(extId: string): string {
         });
       } catch (err) {}
     }
-    runtimeOnMessage.fire(message, sender, sendResponse);
+    var isExternal =
+      sender &&
+      typeof sender.id === 'string' &&
+      sender.id !== '' &&
+      sender.id !== EXT_ID;
+    var target = isExternal ? runtimeOnMessageExternal : runtimeOnMessage;
+    if (!target.listeners.length) {
+      sendResponse(undefined);
+      return;
+    }
+    var results = target.fireCollect(message, sender, sendResponse);
+    var keepOpen = false;
+    var promises = [];
+    for (var i = 0; i < results.length; i++) {
+      var result = results[i];
+      if (result === true) keepOpen = true;
+      else if (result && typeof result.then === 'function') promises.push(result);
+    }
+    if (promises.length) {
+      var settled = 0;
+      function onSettle(value, isError) {
+        settled += 1;
+        if (!isError && value !== undefined) sendResponse(value);
+        if (settled >= promises.length && !keepOpen && !responded) sendResponse(undefined);
+      }
+      promises.forEach(function (promise) {
+        try {
+          promise.then(
+            function (value) {
+              onSettle(value, false);
+            },
+            function () {
+              onSettle(undefined, true);
+            }
+          );
+        } catch (err) {
+          onSettle(undefined, true);
+        }
+      });
+      return;
+    }
+    if (!keepOpen && !responded) sendResponse(undefined);
+  }
+  function firstTabField(payload, data, tab, keys) {
+    var sources = [payload, data, tab];
+    for (var s = 0; s < sources.length; s++) {
+      if (!isObject(sources[s])) continue;
+      for (var k = 0; k < keys.length; k++) {
+        if (sources[s][keys[k]] !== null && sources[s][keys[k]] !== undefined) return sources[s][keys[k]];
+      }
+    }
+    return undefined;
   }
   function dispatchTabsEvent(data) {
     var payload = payloadOf(data);
     var rawName = (isObject(payload) && payload.name) || data.name || data.type || '';
     var tab = extractTab(payload, data);
     var name = normalizeEventName(rawName);
-    if (name === 'updated') tabsOnUpdated.fire(tab);
-    else if (name === 'activated' || name === 'active') tabsOnActivated.fire(tab);
-    else if (name === 'created' || name === 'create') tabsOnCreated.fire(tab);
-    else if (name === 'removed' || name === 'remove') tabsOnRemoved.fire(tab);
+    var tabId = firstTabField(payload, data, tab, ['tabId']);
+    if (tabId === undefined && isObject(tab) && tab.id !== null && tab.id !== undefined) tabId = tab.id;
+    if (tabId === undefined && isObject(payload) && isObject(payload.activeInfo) && payload.activeInfo.tabId !== null && payload.activeInfo.tabId !== undefined) tabId = payload.activeInfo.tabId;
+    if (tabId === undefined && isObject(payload) && !hasOwn(payload, 'tab') && payload.id !== null && payload.id !== undefined) tabId = payload.id;
+    var windowId = firstTabField(payload, data, tab, ['windowId']);
+    if (windowId === undefined && isObject(tab) && tab.windowId !== null && tab.windowId !== undefined) windowId = tab.windowId;
+    if (name === 'updated') {
+      var changeInfo = {};
+      if (isObject(payload) && isObject(payload.changeInfo)) {
+        changeInfo = payload.changeInfo;
+      } else {
+        var changeKeys = ['status', 'url', 'title', 'favIconUrl', 'pinned', 'audible', 'mutedInfo', 'discarded', 'autoDiscardable', 'pendingUrl'];
+        var source = isObject(payload) ? payload : {};
+        for (var ci = 0; ci < changeKeys.length; ci++) {
+          if (hasOwn(source, changeKeys[ci])) changeInfo[changeKeys[ci]] = source[changeKeys[ci]];
+        }
+        if (isObject(payload) && isObject(payload.changes)) {
+          Object.keys(payload.changes).forEach(function (key) {
+            changeInfo[key] = payload.changes[key];
+          });
+        }
+      }
+      tabsOnUpdated.fire(tabId, changeInfo, tab);
+    } else if (name === 'activated' || name === 'active') {
+      var activeInfo;
+      if (isObject(payload) && isObject(payload.activeInfo)) activeInfo = payload.activeInfo;
+      else if (isObject(data) && isObject(data.activeInfo)) activeInfo = data.activeInfo;
+      else {
+        activeInfo = {};
+        if (tabId !== undefined) activeInfo.tabId = tabId;
+        if (windowId !== undefined) activeInfo.windowId = windowId;
+      }
+      tabsOnActivated.fire(activeInfo);
+    } else if (name === 'created' || name === 'create') {
+      tabsOnCreated.fire(tab);
+    } else if (name === 'removed' || name === 'remove') {
+      var removeInfo = {};
+      if (isObject(payload) && isObject(payload.removeInfo)) {
+        removeInfo = payload.removeInfo;
+      } else {
+        if (windowId !== undefined) removeInfo.windowId = windowId;
+        var closing = firstTabField(payload, data, tab, ['isWindowClosing']);
+        removeInfo.isWindowClosing = typeof closing === 'boolean' ? closing : false;
+      }
+      tabsOnRemoved.fire(tabId, removeInfo);
+    } else if (name === 'replaced') {
+      var addedTabId = firstTabField(payload, data, tab, ['addedTabId', 'newTabId', 'addedId']);
+      tabsOnReplaced.fire(tabId, addedTabId, tab);
+    } else if (name === 'highlighted') {
+      var highlightedInfo;
+      if (isObject(payload) && isObject(payload.highlightedInfo)) highlightedInfo = payload.highlightedInfo;
+      else if (isObject(payload) && Array.isArray(payload.tabIds)) {
+        highlightedInfo = { tabIds: payload.tabIds };
+        if (windowId !== undefined) highlightedInfo.windowId = windowId;
+      } else {
+        highlightedInfo = {};
+        if (tabId !== undefined) highlightedInfo.tabIds = [tabId];
+        if (windowId !== undefined) highlightedInfo.windowId = windowId;
+      }
+      tabsOnHighlighted.fire(highlightedInfo);
+    } else if (name === 'moved') {
+      var moveInfo;
+      if (isObject(payload) && isObject(payload.moveInfo)) moveInfo = payload.moveInfo;
+      else {
+        moveInfo = {};
+        if (windowId !== undefined) moveInfo.windowId = windowId;
+        var fromIndex = firstTabField(payload, data, tab, ['fromIndex']);
+        var toIndex = firstTabField(payload, data, tab, ['toIndex']);
+        if (fromIndex !== undefined) moveInfo.fromIndex = fromIndex;
+        if (toIndex !== undefined) moveInfo.toIndex = toIndex;
+      }
+      tabsOnMoved.fire(tabId, moveInfo);
+    } else if (name === 'attached') {
+      var attachInfo;
+      if (isObject(payload) && isObject(payload.attachInfo)) attachInfo = payload.attachInfo;
+      else {
+        attachInfo = {};
+        var newWindowId = firstTabField(payload, data, tab, ['newWindowId']);
+        if (newWindowId !== undefined) attachInfo.newWindowId = newWindowId;
+        else if (windowId !== undefined) attachInfo.newWindowId = windowId;
+        var newPosition = firstTabField(payload, data, tab, ['newPosition']);
+        if (newPosition !== undefined) attachInfo.newPosition = newPosition;
+      }
+      tabsOnAttached.fire(tabId, attachInfo);
+    } else if (name === 'detached') {
+      var detachedTabId = firstTabField(payload, data, tab, ['oldTabId']);
+      if (detachedTabId === undefined) detachedTabId = tabId;
+      var detachInfo;
+      if (isObject(payload) && isObject(payload.detachInfo)) detachInfo = payload.detachInfo;
+      else {
+        detachInfo = {};
+        var oldWindowId = firstTabField(payload, data, tab, ['oldWindowId']);
+        if (oldWindowId !== undefined) detachInfo.oldWindowId = oldWindowId;
+        var oldPosition = firstTabField(payload, data, tab, ['oldPosition']);
+        if (oldPosition !== undefined) detachInfo.oldPosition = oldPosition;
+      }
+      tabsOnDetached.fire(detachedTabId, detachInfo);
+    } else if (name === 'zoomchange' || name === 'zoom') {
+      var zoomSettings = {};
+      if (isObject(payload) && isObject(payload.zoomSettings)) zoomSettings = payload.zoomSettings;
+      else if (isObject(payload) && isObject(payload.zoomFactor !== undefined ? payload : null)) zoomSettings = payload;
+      tabsOnZoomChange.fire(tabId, zoomSettings);
+    }
   }
   function dispatchAlarmEvent(data) {
     var payload = payloadOf(data);
@@ -758,67 +2615,26 @@ export function backgroundPageShimSource(extId: string): string {
     var details = isObject(payload) && hasOwn(payload, 'details') ? payload.details : payload;
     if (name === 'installed') runtimeOnInstalled.fire(details);
     else if (name === 'startup') runtimeOnStartup.fire(details);
+    else if (name === 'suspend') runtimeOnSuspend.fire();
+    else if (name === 'updateavailable' || name === 'updateAvailable') runtimeOnUpdateAvailable.fire(details);
+    else if (name === 'command') {
+      var commandName = '';
+      if (isObject(payload)) {
+        if (typeof payload.command === 'string') commandName = payload.command;
+        else if (typeof payload.commandName === 'string') commandName = payload.commandName;
+        else if (isObject(payload.details) && typeof payload.details.command === 'string') commandName = payload.details.command;
+      }
+      commandsOnCommand.fire(commandName);
+    }
   }
   function dispatchStorageEvent(data) {
     var payload = payloadOf(data);
     if (!isObject(payload)) return;
     var area = typeof payload.area === 'string' ? payload.area : 'local';
+    var changes = isObject(payload.changes) ? payload.changes : {};
     var target = storageChangedEvents[area];
-    if (target) target.fire(isObject(payload.changes) ? payload.changes : {}, area);
-  }
-  function extractPortId(payload, data) {
-    if (isObject(payload)) {
-      if (payload.portId !== null && payload.portId !== undefined) return payload.portId;
-      if (payload.remotePortId !== null && payload.remotePortId !== undefined) return payload.remotePortId;
-      if (payload.remoteId !== null && payload.remoteId !== undefined) return payload.remoteId;
-      if (isObject(payload.port)) {
-        if (payload.port.portId !== null && payload.port.portId !== undefined) return payload.port.portId;
-        if (payload.port.id !== null && payload.port.id !== undefined) return payload.port.id;
-      }
-      if (payload.id !== null && payload.id !== undefined) return payload.id;
-    }
-    if (data.portId !== null && data.portId !== undefined) return data.portId;
-    return null;
-  }
-  function dispatchPortConnect(data) {
-    var payload = payloadOf(data);
-    var source = isObject(payload) ? payload : data;
-    var remoteId = extractPortId(payload, data);
-    var name = '';
-    if (typeof source.name === 'string') name = source.name;
-    else if (isObject(source.port) && typeof source.port.name === 'string') name = source.port.name;
-    var sender = { id: EXT_ID };
-    if (isObject(source.sender)) sender = source.sender;
-    else if (isObject(source.port) && isObject(source.port.sender)) sender = source.port.sender;
-    else if (isObject(data.sender)) sender = data.sender;
-    var port = new Port(remoteId !== null && remoteId !== undefined ? remoteId : nextPortId(), name, sender);
-    ports[port.portId] = port;
-    runtimeOnConnect.fire(port);
-  }
-  function dispatchPortMessage(data) {
-    var payload = payloadOf(data);
-    var portId = extractPortId(payload, data);
-    if (portId === null || portId === undefined) return;
-    var port = ports[portId];
-    if (!port || port._disconnected) return;
-    var message;
-    if (isObject(payload) && hasOwn(payload, 'message')) message = payload.message;
-    else if (hasOwn(data, 'message')) message = data.message;
-    else if (isObject(payload) && hasOwn(payload, 'msg')) message = payload.msg;
-    else message = payload;
-    port._messageEvent.fire(message, port);
-  }
-  function dispatchPortDisconnect(data) {
-    var payload = payloadOf(data);
-    var portId = extractPortId(payload, data);
-    if (portId === null || portId === undefined) return;
-    var port = ports[portId];
-    if (!port) return;
-    if (ports[portId] === port) delete ports[portId];
-    if (!port._disconnected) {
-      port._disconnected = true;
-      port._disconnectEvent.fire(port);
-    }
+    if (target) target.fire(changes, area);
+    storageOnChangedTop.fire(changes, area);
   }
   function handleHostMessage(event) {
     if (event && event.isTrusted === false) return;
@@ -836,23 +2652,14 @@ export function backgroundPageShimSource(extId: string): string {
     if (event && hasOwn(event, 'data') && event.data !== undefined) data = event.data;
     else data = event;
     if (!isObject(data)) return;
-    if (data.ns !== NS) return;
+    if (data.kind === '__error' || data.type === '__error') return;
+    if (hasOwn(data, 'ns') && data.ns !== null && data.ns !== undefined && data.ns !== NS) return;
     if (hasOwn(data, 'extId') && data.extId !== null && data.extId !== undefined && data.extId !== EXT_ID) return;
+    var kind = data.kind || data.type || '';
+    if (dispatchPortKind(data, kind)) return;
+    if (dispatchPortReply(data)) return;
     if (hasOwn(data, 'responseFor')) {
       resolvePending(data, true);
-      return;
-    }
-    var kind = data.kind || data.type || '';
-    if (kind === 'port-connect') {
-      dispatchPortConnect(data);
-      return;
-    }
-    if (kind === 'port-message') {
-      dispatchPortMessage(data);
-      return;
-    }
-    if (kind === 'port-disconnect') {
-      dispatchPortDisconnect(data);
       return;
     }
     if (kind === 'runtime-message') {
@@ -878,6 +2685,10 @@ export function backgroundPageShimSource(extId: string): string {
     }
     if (kind === 'storage-event' || kind === 'storage-changed') {
       dispatchStorageEvent(data);
+      return;
+    }
+    if (kind === 'command-event' || kind === 'commands-event') {
+      dispatchRuntimeEvent({ name: 'command', payload: payloadOf(data) });
       return;
     }
     if (resolvePending(data)) return;
@@ -925,6 +2736,95 @@ export function backgroundPageShimSource(extId: string): string {
     }
   }
   registerHostListener();
+
+  var reportingError = false;
+  function reportWindowError(message, stack) {
+    if (reportingError) return;
+    if (typeof message === 'string' && message.indexOf('__error') !== -1) return;
+    reportingError = true;
+    try {
+      postToHost({
+        ns: NS,
+        extId: EXT_ID,
+        kind: '__error',
+        message: message,
+        payload: {
+          message: message,
+          error: message,
+          stack: typeof stack === 'string' && stack ? stack : undefined
+        }
+      });
+    } catch (err) {}
+    reportingError = false;
+  }
+  function onWindowErrorEvent(event) {
+    if (reportingError) return;
+    var message = '';
+    var stack = '';
+    try {
+      if (event) {
+        if (typeof event.message === 'string' && event.message) message = event.message;
+        else if (event.error && typeof event.error.message === 'string' && event.error.message) message = event.error.message;
+        if (event.error && typeof event.error.stack === 'string') stack = event.error.stack;
+      }
+    } catch (err) {}
+    if (!message) message = 'Unknown error';
+    reportWindowError(String(message), String(stack || ''));
+  }
+  function onUnhandledRejectionEvent(event) {
+    if (reportingError) return;
+    var reason = event && typeof event === 'object' && 'reason' in event ? event.reason : event;
+    var message = '';
+    var stack = '';
+    try {
+      if (typeof reason === 'string' && reason) message = reason;
+      else if (reason && typeof reason.message === 'string' && reason.message) message = reason.message;
+      else if (reason !== null && reason !== undefined) message = String(reason);
+      if (reason && typeof reason.stack === 'string') stack = reason.stack;
+    } catch (err) {}
+    if (!message) message = 'Unhandled rejection';
+    reportWindowError(String(message), String(stack || ''));
+  }
+  function registerErrorReporter() {
+    var candidates = [];
+    var win = getWindowObject();
+    if (win) candidates.push(win);
+    if (typeof globalThis !== 'undefined' && globalThis !== win) candidates.push(globalThis);
+    for (var i = 0; i < candidates.length; i++) {
+      var candidate = candidates[i];
+      if (!candidate) continue;
+      if (typeof candidate.addEventListener === 'function') {
+        try {
+          candidate.addEventListener('error', onWindowErrorEvent);
+        } catch (err) {}
+        try {
+          candidate.addEventListener('unhandledrejection', onUnhandledRejectionEvent);
+        } catch (err) {}
+        return;
+      }
+    }
+    for (var j = 0; j < candidates.length; j++) {
+      var fallback = candidates[j];
+      if (!fallback) continue;
+      try {
+        fallback.onerror = onWindowErrorEvent;
+      } catch (err) {}
+      try {
+        fallback.onunhandledrejection = onUnhandledRejectionEvent;
+      } catch (err) {}
+      return;
+    }
+  }
+  registerErrorReporter();
 })();`;
-    return source.replace("__SUPERFISSION_EXT_ID_JSON__", () => JSON.stringify(extId));
+    return source
+        .replace("__SUPERFISSION_EXT_ID_JSON__", () => jsonForEmbed(extId ?? "", '""'))
+        .replace("__SUPERFISSION_MANIFEST_JSON__", () => jsonForEmbed(manifest ?? {}, "{}"))
+        .replace("__SUPERFISSION_I18N_JSON__", () =>
+            jsonForEmbed(
+                i18n ?? { messages: {}, uiLanguage: "en" },
+                '{"messages":{},"uiLanguage":"en"}'
+            )
+        )
+        .replace("__SUPERFISSION_RESOURCES_JSON__", () => jsonForEmbed(resources ?? {}, "{}"));
 }

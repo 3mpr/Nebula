@@ -5,10 +5,13 @@
  *   pattern := '<all_urls>' | scheme '://' host path
  *   scheme  := '*' | 'http' | 'https' | 'file' | 'ftp' | 'chrome-extension'
  *              | 'ws' | 'wss'
- *   host    := '*' | '*.' hostname | hostname | '<all_urls>'
+ *   host    := '*' | '*.' hostname | hostname
  *              (empty host is allowed only for the 'file' scheme, e.g.
  *              'file:///foo*'; an optional ':port' suffix — a port number or
- *              '*' — may follow a non-empty host)
+ *              '*' — may follow a non-empty host. The 'file' scheme's host
+ *              is ignored entirely: 'file://monkey/foo*' parses to
+ *              host '' and path '/foo*', and 'file://monkey*' (no slash)
+ *              parses to path '/monkey*'.)
  *   path    := '/' chars   ('*' is a glob matching zero or more characters)
  *
  * Semantics (following Chrome):
@@ -17,13 +20,20 @@
  *   It is normalized by parseMatchPattern to
  *   { scheme: '*', host: '<all_urls>', path: '/*' }, but matchPattern
  *   special-cases the literal pattern so it stays broader than the
- *   wildcard-scheme, wildcard-host pattern.
+ *   wildcard-scheme, wildcard-host pattern. '<all_urls>' in host position
+ *   (e.g. 'https://<all_urls>/*') is rejected.
  * - A '*.' host matches the host itself and any of its subdomains.
  * - The path glob is matched against the URL path plus query string;
- *   the fragment is ignored.
+ *   the fragment is ignored. Matching is tried against the raw path and
+ *   again against percent-decoded pattern/test paths, and a pattern
+ *   ending in '/*' also matches the bare prefix without the trailing
+ *   slash ('/foo/*' matches '/foo').
  * - Schemes and hosts are case-insensitive; paths are case-sensitive.
  * - A pattern port restricts the URL port (compared against the scheme's
  *   default port when the URL omits it); no pattern port means any port.
+ *   Ports are normalized numerically (0..65535, leading zeros stripped),
+ *   which deviates from Chromium's raw-string port comparison for
+ *   patterns such as ':080' — a documented, accepted deviation.
  *
  * Invalid patterns never throw: parseMatchPattern returns null and the
  * matchers return false.
@@ -57,19 +67,37 @@ const DEFAULT_PORTS: Record<string, string> = {
 
 /**
  * Whitespace (including Unicode whitespace), control characters, and
- * backslashes are not valid anywhere in a match pattern.
+ * backslashes are not valid in a match pattern. When `allowSpace` is set
+ * (the path portion only), a plain ASCII space is tolerated — Chromium
+ * accepts spaces in pattern paths — while other whitespace and all
+ * control characters remain rejected. The strict (scheme/host) form also
+ * rejects '<', '>' and '"'.
  */
-function hasInvalidPatternChars(value: string): boolean {
+function hasInvalidPatternChars(
+	value: string,
+	allowSpace = false
+): boolean {
 	for (const ch of value) {
+		if (allowSpace && ch === ' ') {
+			continue;
+		}
 		const code = ch.codePointAt(0) ?? 0;
 		if (code <= 0x20 || code === 0x7f || ch === '\\' || /\s/.test(ch)) {
+			return true;
+		}
+		if (!allowSpace && (ch === '<' || ch === '>' || ch === '"')) {
 			return true;
 		}
 	}
 	return false;
 }
 
-/** Returns the normalized port ('*' or digits), or null when invalid. */
+/**
+ * Returns the normalized port ('*' or digits), or null when invalid.
+ * Port 0 is valid (0..65535). Normalization is numeric: leading zeros
+ * are stripped ('080' -> '80'), a documented deviation from Chromium,
+ * which compares the authored port string.
+ */
 function normalizePort(rawPort: string): string | null {
 	if (rawPort === '*') {
 		return '*';
@@ -78,7 +106,7 @@ function normalizePort(rawPort: string): string | null {
 		return null;
 	}
 	const port = Number.parseInt(rawPort, 10);
-	if (port < 1 || port > 65535) {
+	if (port < 0 || port > 65535) {
 		return null;
 	}
 	return String(port);
@@ -127,34 +155,39 @@ function splitHostAndPort(
 /**
  * Validates and canonicalizes an exact hostname (no wildcards, no port).
  * Returns the normalized lowercase host, or null when invalid.
+ *
+ * Canonicalization goes through the WHATWG URL parser when parseable
+ * (after stripping ALL trailing dots), so shorthand IPv4 forms such as
+ * '127.1', '2130706433' and '0x7f.1' become '127.0.0.1', and non-ASCII
+ * hosts become punycode. Labels are then validated on the canonical
+ * form; unparseable hosts fall back to label validation of the raw
+ * (lowercased, dot-stripped) form, which rejects them.
  */
 function validateExactHostname(rawHost: string): string | null {
 	if (!rawHost) {
 		return null;
 	}
 	let host = rawHost.toLowerCase();
-	if (host.endsWith('.')) {
+	while (host.endsWith('.')) {
 		host = host.slice(0, -1);
 	}
 	if (!host || host.startsWith('.') || host.endsWith('.')) {
 		return null;
 	}
-	// Canonicalize non-ASCII hosts (IDNA) through the URL parser.
-	const hasNonAscii = [...host].some(
-		ch => (ch.codePointAt(0) ?? 0) > 0x7f
-	);
-	if (hasNonAscii) {
-		try {
-			host = new URL(`http://${host}/`).hostname.toLowerCase();
-		} catch {
-			return null;
+	try {
+		let canonical = new URL(`http://${host}/`).hostname.toLowerCase();
+		while (canonical.endsWith('.')) {
+			canonical = canonical.slice(0, -1);
 		}
-		if (host.endsWith('.')) {
-			host = host.slice(0, -1);
+		if (canonical) {
+			host = canonical;
 		}
-		if (!host) {
-			return null;
-		}
+	} catch {
+		// Fall through with the raw form; label validation below rejects
+		// hosts the URL parser refuses (e.g. 999.999.999.999).
+	}
+	if (!host || host.startsWith('.') || host.endsWith('.')) {
+		return null;
 	}
 	if (host.length > 253) {
 		return null;
@@ -192,25 +225,22 @@ function validateExactHostname(rawHost: string): string | null {
 /**
  * Validates and canonicalizes a full host component (wildcards and optional
  * port included). Returns the normalized host, or null when invalid.
+ * A host containing '<' or '>' (e.g. '<all_urls>' in host position) is
+ * always invalid.
  */
-function parseHost(rawHost: string, allowEmpty: boolean): string | null {
+function parseHost(rawHost: string): string | null {
 	if (rawHost === '') {
-		return allowEmpty ? '' : null;
+		return null;
 	}
-	if (rawHost === ALL_URLS) {
-		return ALL_URLS;
+	if (rawHost.includes('<') || rawHost.includes('>')) {
+		return null;
 	}
 	const split = splitHostAndPort(rawHost);
 	if (split === null || split.hostPart === '') {
 		return null;
 	}
 	let hostPart: string;
-	if (split.hostPart === ALL_URLS) {
-		if (split.port !== null) {
-			return null;
-		}
-		hostPart = ALL_URLS;
-	} else if (split.hostPart === '*') {
+	if (split.hostPart === '*') {
 		hostPart = '*';
 	} else if (split.hostPart.startsWith('*.')) {
 		const suffix = validateExactHostname(split.hostPart.slice(2));
@@ -237,8 +267,52 @@ function isValidPath(path: string): boolean {
 		return false;
 	}
 	// Fragments are not part of a match pattern path; whitespace, control
-	// characters, and backslashes have already been rejected globally.
+	// characters, and backslashes have already been rejected (a plain
+	// space is allowed in the path portion only).
 	return !path.includes('#');
+}
+
+/**
+ * Linear two-pointer wildcard matcher: '*' matches zero or more
+ * characters, every other character matches only itself. Uses the
+ * classic star-backtracking algorithm (worst case O(n*m), no regex,
+ * no exponential blowup). Anchored at both ends.
+ */
+export function globPathMatch(pattern: string, test: string): boolean {
+	try {
+		if (typeof pattern !== 'string' || typeof test !== 'string') {
+			return false;
+		}
+		let p = 0;
+		let t = 0;
+		let starIndex = -1;
+		let starTestIndex = 0;
+		while (t < test.length) {
+			if (
+				p < pattern.length &&
+				pattern.charAt(p) === test.charAt(t)
+			) {
+				p += 1;
+				t += 1;
+			} else if (p < pattern.length && pattern.charAt(p) === '*') {
+				starIndex = p;
+				p += 1;
+				starTestIndex = t;
+			} else if (starIndex !== -1) {
+				p = starIndex + 1;
+				starTestIndex += 1;
+				t = starTestIndex;
+			} else {
+				return false;
+			}
+		}
+		while (p < pattern.length && pattern.charAt(p) === '*') {
+			p += 1;
+		}
+		return p === pattern.length;
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -252,9 +326,6 @@ export function parseMatchPattern(
 		if (typeof pattern !== 'string' || pattern.length === 0) {
 			return null;
 		}
-		if (hasInvalidPatternChars(pattern)) {
-			return null;
-		}
 		if (pattern === ALL_URLS) {
 			return { scheme: '*', host: ALL_URLS, path: '/*' };
 		}
@@ -266,16 +337,45 @@ export function parseMatchPattern(
 		if (scheme !== '*' && !PERMITTED_SCHEMES.has(scheme)) {
 			return null;
 		}
-		const rest = pattern.slice(separator + 3);
-		const pathStart = rest.indexOf('/');
-		if (pathStart === -1) {
+		const restStart = separator + 3;
+		const rest = pattern.slice(restStart);
+		const firstSlash = rest.indexOf('/');
+
+		// The 'file' scheme ignores its host entirely: the path starts at
+		// the first '/' after 'file://', or is '/' + rest when there is
+		// no slash ('file://monkey*' -> '/monkey*', 'file://*' -> '/*').
+		if (scheme === 'file') {
+			const prefixEnd =
+				firstSlash === -1 ? restStart : restStart + firstSlash;
+			const path =
+				firstSlash === -1 ? `/${rest}` : rest.slice(firstSlash);
+			if (hasInvalidPatternChars(pattern.slice(0, prefixEnd))) {
+				return null;
+			}
+			if (hasInvalidPatternChars(pattern.slice(prefixEnd), true)) {
+				return null;
+			}
+			if (!isValidPath(path)) {
+				return null;
+			}
+			return { scheme, host: '', path };
+		}
+
+		if (firstSlash === -1) {
 			return null;
 		}
-		const path = rest.slice(pathStart);
+		const path = rest.slice(firstSlash);
+		const prefixEnd = restStart + firstSlash;
+		if (hasInvalidPatternChars(pattern.slice(0, prefixEnd))) {
+			return null;
+		}
+		if (hasInvalidPatternChars(pattern.slice(prefixEnd), true)) {
+			return null;
+		}
 		if (!isValidPath(path)) {
 			return null;
 		}
-		const host = parseHost(rest.slice(0, pathStart), scheme === 'file');
+		const host = parseHost(rest.slice(0, firstSlash));
 		if (host === null) {
 			return null;
 		}
@@ -294,6 +394,10 @@ function normalizeUrlHostname(hostname: string): string {
 }
 
 function matchesHost(parsed: ParsedMatchPattern, url: URL): boolean {
+	// The file scheme ignores host (and port) entirely.
+	if (parsed.scheme === 'file') {
+		return true;
+	}
 	const urlHost = normalizeUrlHostname(url.hostname);
 	const split = splitHostAndPort(parsed.host);
 	if (split === null) {
@@ -301,7 +405,7 @@ function matchesHost(parsed: ParsedMatchPattern, url: URL): boolean {
 	}
 	const { hostPart, port } = split;
 
-	if (parsed.scheme !== 'file' && port !== null && port !== '*') {
+	if (port !== null && port !== '*') {
 		const urlScheme = url.protocol.slice(0, -1).toLowerCase();
 		const effectivePort = url.port || DEFAULT_PORTS[urlScheme] || '';
 		if (effectivePort !== port) {
@@ -309,14 +413,7 @@ function matchesHost(parsed: ParsedMatchPattern, url: URL): boolean {
 		}
 	}
 
-	if (parsed.scheme === 'file') {
-		if (hostPart === '' || hostPart === '*' || hostPart === ALL_URLS) {
-			return true;
-		}
-		if (hostPart === 'localhost') {
-			return urlHost === '' || urlHost === 'localhost';
-		}
-	} else if (hostPart === '*' || hostPart === ALL_URLS) {
+	if (hostPart === '*' || hostPart === ALL_URLS) {
 		return urlHost.length > 0;
 	}
 
@@ -327,17 +424,49 @@ function matchesHost(parsed: ParsedMatchPattern, url: URL): boolean {
 	return urlHost === hostPart;
 }
 
-function escapeRegExpChar(ch: string): string {
-	return /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+/**
+ * Tolerant percent-decoding: decodeURIComponent is applied per
+ * '/'-separated component, and a component that fails to decode is
+ * left raw.
+ */
+function tolerantDecode(value: string): string {
+	return value
+		.split('/')
+		.map(segment => {
+			try {
+				return decodeURIComponent(segment);
+			} catch {
+				return segment;
+			}
+		})
+		.join('/');
 }
 
 function pathGlobMatches(patternPath: string, value: string): boolean {
-	let source = '^';
-	for (const ch of patternPath) {
-		source += ch === '*' ? '[\\s\\S]*' : escapeRegExpChar(ch);
+	if (globPathMatch(patternPath, value)) {
+		return true;
 	}
-	source += '$';
-	return new RegExp(source).test(value);
+	// Bare-prefix special case: '/foo/*' also matches '/foo'. Equality
+	// with the path-plus-query test string ensures a query-bearing
+	// test ('/foo?x=1') does not qualify.
+	if (
+		patternPath.endsWith('/*') &&
+		value === patternPath.slice(0, -2)
+	) {
+		return true;
+	}
+	const decodedPattern = tolerantDecode(patternPath);
+	const decodedValue = tolerantDecode(value);
+	if (globPathMatch(decodedPattern, decodedValue)) {
+		return true;
+	}
+	if (
+		decodedPattern.endsWith('/*') &&
+		decodedValue === decodedPattern.slice(0, -2)
+	) {
+		return true;
+	}
+	return false;
 }
 
 /**

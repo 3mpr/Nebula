@@ -152,29 +152,84 @@ test('empty or separator-only strings are invalid', () => {
 	}
 });
 
-test('extensionPageCsp returns the joined script-src tokens for MV3 extension_pages', () => {
+test('extensionPageCsp returns the joined, quoted script-src tokens for MV3 extension_pages', () => {
 	const manifest = {
 		content_security_policy: {
 			extension_pages: "script-src 'self' 'unsafe-eval'; object-src 'self'"
 		}
 	};
-	assert.equal(extensionPageCsp(manifest), 'self unsafe-eval');
+	assert.equal(extensionPageCsp(manifest), "'self' 'unsafe-eval'");
 });
 
-test('extensionPageCsp reads the MV2 string form', () => {
+test('extensionPageCsp reads the MV2 string form and re-quotes keywords only', () => {
 	const manifest = {
 		content_security_policy: "script-src 'self' blob:; object-src 'none'"
 	};
-	assert.equal(extensionPageCsp(manifest), 'self blob:');
+	assert.equal(extensionPageCsp(manifest), "'self' blob:");
+
+	// Nonce/hash tokens are quoted; URL/scheme tokens stay bare.
+	assert.equal(
+		extensionPageCsp({
+			content_security_policy: "script-src 'nonce-abc123' https: 'sha256-xyz='"
+		}),
+		"'nonce-abc123' https: 'sha256-xyz='"
+	);
 });
 
-test('extensionPageCsp joins merged duplicate script-src directives', () => {
+test('extensionPageCsp joins merged duplicate script-src directives with quoted tokens', () => {
 	const manifest = {
 		content_security_policy: {
 			extension_pages: "SCRIPT-SRC 'self'; script-src blob:"
 		}
 	};
-	assert.equal(extensionPageCsp(manifest), 'self blob:');
+	assert.equal(extensionPageCsp(manifest), "'self' blob:");
+});
+
+test("extensionPageCsp falls back default-src-only and script-src-elem, and empty script-src is 'none'", () => {
+	// No script-src: default-src is the fallback.
+	assert.equal(
+		extensionPageCsp({
+			content_security_policy: { extension_pages: "default-src 'self'" }
+		}),
+		"'self'"
+	);
+	assert.equal(
+		extensionPageCsp({
+			content_security_policy: { extension_pages: 'default-src blob:' }
+		}),
+		'blob:'
+	);
+	// script-src-elem sits between script-src and default-src.
+	assert.equal(
+		extensionPageCsp({
+			content_security_policy: {
+				extension_pages: "script-src-elem 'unsafe-inline'; default-src 'self'"
+			}
+		}),
+		"'unsafe-inline'"
+	);
+	// script-src itself wins over the fallbacks when present.
+	assert.equal(
+		extensionPageCsp({
+			content_security_policy: {
+				extension_pages: "script-src blob:; default-src 'self'"
+			}
+		}),
+		'blob:'
+	);
+	// A present-but-empty directive blocks everything.
+	assert.equal(
+		extensionPageCsp({
+			content_security_policy: { extension_pages: 'script-src;' }
+		}),
+		"'none'"
+	);
+	assert.equal(
+		extensionPageCsp({
+			content_security_policy: { extension_pages: "script-src; default-src 'self'" }
+		}),
+		"'none'"
+	);
 });
 
 test('extensionPageCsp ignores the MV3 sandbox policy', () => {
@@ -193,13 +248,14 @@ test('extensionPageCsp ignores the MV3 sandbox policy', () => {
 	);
 });
 
-test('extensionPageCsp is undefined without a script-src directive', () => {
+test('extensionPageCsp is undefined without any script/default directive', () => {
 	for (const manifest of [
 		{},
 		{ content_security_policy: "object-src 'self'" },
 		{ content_security_policy: { extension_pages: "object-src 'self'" } },
 		{ content_security_policy: { extension_pages: '' } },
-		{ content_security_policy: { extension_pages: 'script-src;' } },
+		// default-src fallback applied in the fallback test above; an
+		// empty script-src is "'none'", not undefined (also covered there).
 		{ content_security_policy: 42 },
 		{ content_security_policy: { extension_pages: 42 } }
 	]) {

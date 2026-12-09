@@ -43,6 +43,7 @@ const locale = lang === "jp" ? "jp" : "en_US";
     <button class="workspace-icon-button" type="button" data-action="bookmarks" aria-label="Bookmarks" title="Bookmarks" aria-controls="workspace-library" aria-expanded="false">
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2" /><path d="M14 4v16M7 8h4m-4 4h4" /></svg>
     </button>
+    <div data-ext-actions class="workspace-ext-actions" aria-label="Extension actions"></div>
     <button class="workspace-icon-button" type="button" data-action="open-extensions" aria-label="Extensions" title="Extensions">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h6c0-1.1.9-2 2-2s2 .9 2 2h6v4c-1.1 0-2 .9-2 2s.9 2 2 2v6h-6c0 1.1-.9 2-2 2s-2-.9-2-2H4v-4c1.1 0 2-.9 2-2s-.9-2-2-2V6z" /></svg>
     </button>
@@ -241,6 +242,9 @@ const locale = lang === "jp" ? "jp" : "en_US";
   nebula-browser .workspace-ext-popup-close svg { width: 14px; height: 14px; }
   nebula-browser .workspace-ext-popup-body { position: relative; flex: 1 1 auto; height: min(500px,calc(100dvh - 180px)); min-height: 120px; overflow: hidden; }
   nebula-browser .workspace-ext-popup-body iframe { position: relative; inset: auto; display: block; width: 100%; height: 100%; border: 0; background: var(--workspace-surface); }
+  nebula-browser .workspace-ext-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 2px; }
+  nebula-browser .workspace-ext-actions:empty { display: none; }
+  nebula-browser .workspace-ext-action { font-size: 12px; font-weight: 600; line-height: 1; }
   nebula-browser [data-address-form] { display: flex; flex: 1; align-items: center; gap: 2px; height: 36px; min-width: 0; margin: 0 4px; padding: 2px 4px; border: 2px solid transparent; border-radius: 24px; background: var(--workspace-input); }
   nebula-browser [data-address-form]:hover { background: color-mix(in srgb, var(--workspace-input) 94%, var(--workspace-text)); }
   nebula-browser [data-address-form]:focus-within { border-color: var(--workspace-accent); background: var(--workspace-input); }

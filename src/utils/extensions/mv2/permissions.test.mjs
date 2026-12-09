@@ -77,6 +77,31 @@ test('splitPermissions ignores non-strings and blank entries', () => {
 	}
 });
 
+test('splitPermissions treats bare wildcard-host and urn: entries as hosts', () => {
+	assert.deepEqual(
+		splitPermissions(['storage', '*.example.com/*', 'urn:*', 'urn:example:foo']),
+		{
+			api: ['storage'],
+			hosts: ['*.example.com/*', 'urn:*', 'urn:example:foo']
+		}
+	);
+});
+
+test('splitPermissions normalizes storage.session to storage (deduped)', () => {
+	assert.deepEqual(splitPermissions(['storage.session']), {
+		api: ['storage'],
+		hosts: []
+	});
+	assert.deepEqual(splitPermissions(['storage.session', 'storage', 'tabs', ' storage.session ']), {
+		api: ['storage', 'tabs'],
+		hosts: []
+	});
+	assert.deepEqual(
+		extractHostPermissions({ permissions: ['storage.session', 'https://a.example/*'] }),
+		{ api: ['storage'], hosts: ['https://a.example/*'] }
+	);
+});
+
 test('extractHostPermissions returns API permissions from permissions', () => {
 	assert.deepEqual(extractHostPermissions({ permissions: ['storage', 'tabs'] }), {
 		api: ['storage', 'tabs'],

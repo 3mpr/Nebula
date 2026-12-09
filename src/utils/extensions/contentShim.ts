@@ -26,15 +26,54 @@ export const EXT_MESSAGE_NS = "superfission-ext";
 
 export const EXT_CONTENT_SHIM_MARKER = "__superfissionExtShim";
 
-export function contentScriptShimSource(extId: string): string {
+export interface ContentShimI18nOptions {
+    messages?: Record<string, unknown>;
+    uiLanguage?: string;
+    [key: string]: unknown;
+}
+
+export interface ContentShimOptions {
+    manifest?: unknown;
+    i18n?: ContentShimI18nOptions;
+    resources?: Record<string, string>;
+    privileged?: boolean;
+}
+
+export type ContentShimSourceOptions = ContentShimOptions;
+
+function safeJsonForEmbed(value: unknown, fallback: string): string {
+    try {
+        const json = JSON.stringify(value);
+        if (json === undefined) return fallback;
+        return json
+            .replace(/</g, "\\u003c")
+            .replace(/>/g, "\\u003e")
+            .replace(/&/g, "\\u0026");
+    } catch {
+        return fallback;
+    }
+}
+
+export function contentScriptShimSource(extId: string, opts?: ContentShimOptions): string {
     const idJson = JSON.stringify(extId || "");
     const nsJson = JSON.stringify(EXT_MESSAGE_NS);
     const markerJson = JSON.stringify(EXT_CONTENT_SHIM_MARKER);
+    const manifestJson = safeJsonForEmbed(opts?.manifest ?? {}, "{}");
+    const i18nJson = safeJsonForEmbed(opts?.i18n ?? {}, "{}");
+    const resourcesJson = safeJsonForEmbed(opts?.resources ?? {}, "{}");
+    const privilegedJson = opts?.privileged ? "true" : "false";
     return `(function () {
   'use strict';
   var EXT_ID = ${idJson};
   var NS = ${nsJson};
   var MARKER = ${markerJson};
+  var OPTS = { manifest: ${manifestJson}, i18n: ${i18nJson}, resources: ${resourcesJson}, privileged: ${privilegedJson} };
+  var PRIVILEGED = !!(OPTS && OPTS.privileged);
+  var MANIFEST = OPTS && OPTS.manifest && typeof OPTS.manifest === 'object' && !Array.isArray(OPTS.manifest) ? OPTS.manifest : {};
+  var I18N_OPTS = OPTS && OPTS.i18n && typeof OPTS.i18n === 'object' && !Array.isArray(OPTS.i18n) ? OPTS.i18n : {};
+  var RESOURCES = OPTS && OPTS.resources && typeof OPTS.resources === 'object' && !Array.isArray(OPTS.resources) ? OPTS.resources : {};
+  var UI_LANGUAGE = (typeof I18N_OPTS.uiLanguage === 'string' && I18N_OPTS.uiLanguage) || (typeof I18N_OPTS.ui_language === 'string' && I18N_OPTS.ui_language) || (typeof I18N_OPTS.locale === 'string' && I18N_OPTS.locale) || (typeof I18N_OPTS.language === 'string' && I18N_OPTS.language) || 'en';
+  var runtimeRef = null;
   if (typeof window === 'undefined') return;
   try {
     if (window[MARKER] === EXT_ID) return;
@@ -43,6 +82,30 @@ export function contentScriptShimSource(extId: string): string {
   var pending = new Map();
   var pendingIncoming = new Map();
   var listeners = [];
+  var externalMessageListeners = [];
+  var storageTopListeners = [];
+  var storageAreaListeners = { local: [], session: [], sync: [] };
+  var tabsUpdatedListeners = [];
+  var tabsActivatedListeners = [];
+  var tabsCreatedListeners = [];
+  var tabsRemovedListeners = [];
+  var tabsHighlightedListeners = [];
+  var tabsMovedListeners = [];
+  var tabsAttachedListeners = [];
+  var tabsDetachedListeners = [];
+  var tabsReplacedListeners = [];
+  var tabsZoomChangeListeners = [];
+  var actionClickedListeners = [];
+  var alarmListeners = [];
+  var permissionsAddedListeners = [];
+  var permissionsRemovedListeners = [];
+  var contextMenuClickedListeners = [];
+  var contextMenuShownListeners = [];
+  var commandListeners = [];
+  var notificationClickedListeners = [];
+  var notificationClosedListeners = [];
+  var notificationButtonClickedListeners = [];
+  var notificationShowSettingsListeners = [];
   var portsById = new Map();
   var portsByPeerId = new Map();
   var connectListeners = [];
@@ -96,27 +159,68 @@ export function contentScriptShimSource(extId: string): string {
   function request(kind, payload) {
     var id = nextId();
     return new Promise(function (resolve, reject) {
-      pending.set(id, { resolve: resolve, reject: reject });
+      var timer = null;
+      try {
+        timer = setTimeout(function () {
+          if (pending.delete(id)) {
+            reject(new Error('Extension host request timed out after 30000ms (' + kind + ')'));
+          }
+        }, 30000);
+      } catch (e) {}
+      pending.set(id, { resolve: resolve, reject: reject, timer: timer });
       try {
         postToHost({ ns: NS, extId: EXT_ID, kind: kind, id: id, payload: payload });
       } catch (e) {
         pending.delete(id);
+        try { if (timer) clearTimeout(timer); } catch (err) {}
         reject(e instanceof Error ? e : toError(e));
       }
     });
   }
+  function setRuntimeLastError(err) {
+    try {
+      if (!runtimeRef) return;
+      runtimeRef.lastError = { message: err && err.message ? String(err.message) : String(err) };
+    } catch (e) {}
+  }
+  function clearRuntimeLastError() {
+    try {
+      if (runtimeRef) runtimeRef.lastError = undefined;
+    } catch (e) {}
+  }
   function withCallback(promise, callback) {
-    if (typeof callback === 'function') {
+    if (typeof callback !== 'function') return promise;
+    try {
       promise.then(
         function (value) {
+          clearRuntimeLastError();
           try {
             callback(value);
           } catch (e) {}
+          clearRuntimeLastError();
         },
-        function () {}
+        function (err) {
+          setRuntimeLastError(err);
+          try {
+            callback(undefined);
+          } catch (e) {}
+          clearRuntimeLastError();
+        }
       );
-    }
-    return promise;
+    } catch (e) {}
+    try {
+      if (promise && typeof promise.catch === 'function') promise.catch(function () {});
+    } catch (e) {}
+    return undefined;
+  }
+  function takeCallback(args) {
+    var copy = Array.prototype.slice.call(args || []);
+    var callback = null;
+    if (copy.length && typeof copy[copy.length - 1] === 'function') callback = copy.pop();
+    return { args: copy, callback: callback };
+  }
+  function dualReject(api, callback) {
+    return withCallback(Promise.reject(unsupportedError(api)), callback);
   }
   function isThenable(value) {
     return (
@@ -126,15 +230,26 @@ export function contentScriptShimSource(extId: string): string {
     );
   }
   function unsupportedEvent(api) {
+    var warned = false;
+    function warnOnce() {
+      if (warned) return;
+      warned = true;
+      try {
+        if (typeof console !== 'undefined' && console && typeof console.warn === 'function') {
+          console.warn('unsupported-api: ' + api + ' listener registered but will not fire in Superfission');
+        }
+      } catch (e) {}
+    }
     return {
       addListener: function () {
-        throw unsupportedError(api + '.addListener');
+        warnOnce();
       },
       removeListener: function () {
-        throw unsupportedError(api + '.removeListener');
+        warnOnce();
       },
       hasListener: function () {
-        throw unsupportedError(api + '.hasListener');
+        warnOnce();
+        return false;
       }
     };
   }
@@ -143,7 +258,8 @@ export function contentScriptShimSource(extId: string): string {
     var cache = {};
     methods.forEach(function (method) {
       target[method] = function () {
-        return Promise.reject(unsupportedError(api + '.' + method));
+        var split = takeCallback(arguments);
+        return dualReject(api + '.' + method, split.callback);
       };
     });
     events.forEach(function (eventName) {
@@ -160,15 +276,25 @@ export function contentScriptShimSource(extId: string): string {
         }
         if (!cache[prop]) {
           cache[prop] = function () {
-            return Promise.reject(unsupportedError(api + '.' + prop));
+            var split = takeCallback(arguments);
+            return dualReject(api + '.' + prop, split.callback);
           };
         }
         return cache[prop];
       }
     });
   }
+  function fireListeners(list, argsArray) {
+    var snapshot = (list || []).slice();
+    for (var i = 0; i < snapshot.length; i += 1) {
+      try {
+        snapshot[i].apply(undefined, argsArray || []);
+      } catch (e) {}
+    }
+  }
   function storageArea(area) {
-    return {
+    if (!storageAreaListeners[area]) storageAreaListeners[area] = [];
+    var areaObject = {
       get: function (keys, callback) {
         var cb = callback;
         var normalizedKeys = keys;
@@ -212,8 +338,20 @@ export function contentScriptShimSource(extId: string): string {
           }),
           callback
         );
+      },
+      onChanged: listenerRegistry(storageAreaListeners[area]),
+      getBytesInUse: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve(0), split.callback);
       }
     };
+    if (area === 'session') {
+      areaObject.setAccessLevel = function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve(undefined), split.callback);
+      };
+    }
+    return areaObject;
   }
   function listenerRegistry(list) {
     return {
@@ -254,9 +392,7 @@ export function contentScriptShimSource(extId: string): string {
   function postPortEnvelope(kind, payload, preferredId) {
     var id = preferredId || nextId();
     trackSentPortId(id);
-    try {
-      postToHost({ ns: NS, extId: EXT_ID, kind: kind, id: id, payload: payload });
-    } catch (e) {}
+    postToHost({ ns: NS, extId: EXT_ID, kind: kind, id: id, payload: payload });
     return id;
   }
   function portWirePayload(record, message, includeMessage) {
@@ -285,7 +421,9 @@ export function contentScriptShimSource(extId: string): string {
     if (record.disconnected || !record.peerPortId) return;
     while (record.pendingQueue.length > 0) {
       var queued = record.pendingQueue.shift();
-      sendPortMessageNow(record, queued);
+      try {
+        sendPortMessageNow(record, queued);
+      } catch (e) {}
     }
   }
   function postPortMessage(record, message) {
@@ -295,7 +433,13 @@ export function contentScriptShimSource(extId: string): string {
       return rejected;
     }
     if (record.peerPortId) {
-      sendPortMessageNow(record, message);
+      try {
+        sendPortMessageNow(record, message);
+      } catch (e) {
+        var cloneRejected = Promise.reject(e instanceof Error ? e : toError(e));
+        cloneRejected.catch(function () {});
+        return cloneRejected;
+      }
     } else {
       record.pendingQueue.push(message);
     }
@@ -319,7 +463,9 @@ export function contentScriptShimSource(extId: string): string {
     if (!record || record.disconnected) return;
     var payload = portWirePayload(record, undefined, false);
     if (firePortDisconnect(record)) {
-      postPortEnvelope('port-disconnect', payload);
+      try {
+        postPortEnvelope('port-disconnect', payload);
+      } catch (e) {}
     }
   }
   function createPortRecord(options) {
@@ -644,10 +790,12 @@ export function contentScriptShimSource(extId: string): string {
       targetExtId: targetExtId,
       connectId: connectId
     });
-    postPortEnvelope('port-connect', payload, connectId);
+    try {
+      postPortEnvelope('port-connect', payload, connectId);
+    } catch (e) {}
     return record.port;
   }
-  function dispatchRuntimeMessage(data) {
+  function dispatchRuntimeMessage(data, targetListeners) {
     var payload = data.payload;
     var message = payload;
     var sender = data.sender && typeof data.sender === 'object' ? data.sender : undefined;
@@ -674,46 +822,171 @@ export function contentScriptShimSource(extId: string): string {
       responded = true;
       if (hostId !== null) {
         pendingIncoming.delete(hostId);
+        var envelope = {
+          ns: NS,
+          extId: EXT_ID,
+          kind: 'reply',
+          id: hostId,
+          responseFor: hostId,
+          ok: true,
+          payload: value
+        };
         try {
-          postToHost({
-            ns: NS,
-            extId: EXT_ID,
-            kind: 'reply',
-            id: hostId,
-            responseFor: hostId,
-            ok: true,
-            payload: value
-          });
-        } catch (e) {}
+          postToHost(envelope);
+        } catch (e) {
+          try {
+            envelope.payload = undefined;
+            postToHost(envelope);
+          } catch (err) {}
+        }
       }
       if (resolveDispatch) resolveDispatch(value);
     }
-    var keepOpen = false;
-    var snapshot = listeners.slice();
-    for (let i = 0; i < snapshot.length; i += 1) {
-      let result;
+    var target = Array.isArray(targetListeners) ? targetListeners : listeners;
+    var snapshot = target.slice();
+    var collected = [];
+    for (var i = 0; i < snapshot.length; i += 1) {
+      var result;
       try {
         result = snapshot[i](message, sender, sendResponse);
       } catch (e) {
-        continue;
+        result = undefined;
       }
-      if (isThenable(result)) {
-        keepOpen = true;
-        const listenerResult = result;
-        listenerResult.then(
-          function (value) {
-            sendResponse(value);
-          },
-          function () {}
-        );
-      } else if (result === true) {
-        keepOpen = true;
-      } else if (result !== undefined) {
-        sendResponse(result);
-      }
+      collected.push(result);
     }
+    var keepOpen = false;
+    collected.forEach(function (item) {
+      if (item === true) {
+        keepOpen = true;
+      } else if (isThenable(item)) {
+        keepOpen = true;
+        try {
+          item.then(
+            function (value) {
+              sendResponse(value);
+            },
+            function () {
+              sendResponse(undefined);
+            }
+          );
+        } catch (e) {
+          sendResponse(undefined);
+        }
+      }
+    });
     if (!responded && !keepOpen) sendResponse(undefined);
     return dispatchPromise;
+  }
+  function dispatchStorageEvent(data) {
+    var payload = data && data.payload && typeof data.payload === 'object' ? data.payload : data;
+    if (!payload || typeof payload !== 'object') return;
+    var area =
+      typeof payload.area === 'string'
+        ? payload.area
+        : typeof payload.areaName === 'string'
+          ? payload.areaName
+          : data && typeof data.area === 'string'
+            ? data.area
+            : 'local';
+    var changes = payload.changes && typeof payload.changes === 'object' ? payload.changes : {};
+    fireListeners(storageTopListeners, [changes, area]);
+    var areaList = storageAreaListeners[area];
+    if (areaList) fireListeners(areaList, [changes, area]);
+  }
+  function normalizeTabsEventName(raw) {
+    var text = String(raw === undefined || raw === null ? '' : raw);
+    text = text.replace(/^on/i, '');
+    text = text.replace(/^tabs[-_.]/i, '');
+    return text.toLowerCase();
+  }
+  function dispatchTabsEvent(data) {
+    var payload = data && data.payload && typeof data.payload === 'object' ? data.payload : data;
+    if (!payload || typeof payload !== 'object') payload = {};
+    var rawName = payload.name || payload.event || payload.type || payload.op || data.name || data.event || data.type || '';
+    var name = normalizeTabsEventName(rawName);
+    var tab = payload.tab && typeof payload.tab === 'object' ? payload.tab : undefined;
+    if (!tab && payload.clickedTab && typeof payload.clickedTab === 'object') tab = payload.clickedTab;
+    var tabId = undefined;
+    if (payload.tabId !== undefined && payload.tabId !== null) tabId = payload.tabId;
+    else if (tab && tab.id !== undefined) tabId = tab.id;
+    else if (payload.activeInfo && payload.activeInfo.tabId !== undefined) tabId = payload.activeInfo.tabId;
+    else if (payload.removeInfo && payload.removeInfo.tabId !== undefined) tabId = payload.removeInfo.tabId;
+    if (typeof tabId === 'string' && tabId.trim() !== '' && Number.isFinite(Number(tabId))) tabId = Number(tabId);
+    var changeInfo = null;
+    if (payload.changeInfo && typeof payload.changeInfo === 'object') changeInfo = payload.changeInfo;
+    else if (payload.changes && typeof payload.changes === 'object') changeInfo = payload.changes;
+    if (!changeInfo) changeInfo = {};
+    var windowId = 1;
+    if (payload.windowId !== undefined && payload.windowId !== null) windowId = payload.windowId;
+    else if (payload.activeInfo && payload.activeInfo.windowId !== undefined) windowId = payload.activeInfo.windowId;
+    else if (payload.removeInfo && payload.removeInfo.windowId !== undefined) windowId = payload.removeInfo.windowId;
+    else if (tab && tab.windowId !== undefined) windowId = tab.windowId;
+    var activeInfo = null;
+    if (payload.activeInfo && typeof payload.activeInfo === 'object') {
+      activeInfo = {};
+      Object.keys(payload.activeInfo).forEach(function (key) { activeInfo[key] = payload.activeInfo[key]; });
+    } else {
+      activeInfo = { windowId: windowId };
+    }
+    if (activeInfo.tabId === undefined && tabId !== undefined) activeInfo.tabId = tabId;
+    if (activeInfo.windowId === undefined) activeInfo.windowId = windowId;
+    var removeInfo = null;
+    if (payload.removeInfo && typeof payload.removeInfo === 'object') {
+      removeInfo = {};
+      Object.keys(payload.removeInfo).forEach(function (key) { removeInfo[key] = payload.removeInfo[key]; });
+    } else {
+      removeInfo = { windowId: windowId, isWindowClosing: typeof payload.isWindowClosing === 'boolean' ? payload.isWindowClosing : false };
+    }
+    if (removeInfo.windowId === undefined) removeInfo.windowId = windowId;
+    if (removeInfo.isWindowClosing === undefined) removeInfo.isWindowClosing = false;
+    var highlightInfo = null;
+    if (payload.highlightInfo && typeof payload.highlightInfo === 'object') {
+      highlightInfo = payload.highlightInfo;
+    } else {
+      highlightInfo = {
+        tabIds: Array.isArray(payload.tabIds) ? payload.tabIds : tabId !== undefined ? [tabId] : [],
+        windowId: windowId
+      };
+    }
+    if (!tab && tabId !== undefined && (name === 'created' || name === 'create' || name === 'updated')) tab = { id: tabId };
+    if (name === 'updated') fireListeners(tabsUpdatedListeners, [tabId, changeInfo, tab]);
+    else if (name === 'activated' || name === 'active' || name === 'activate') fireListeners(tabsActivatedListeners, [activeInfo]);
+    else if (name === 'created' || name === 'create') fireListeners(tabsCreatedListeners, [tab]);
+    else if (name === 'removed' || name === 'remove') fireListeners(tabsRemovedListeners, [tabId, removeInfo]);
+    else if (name === 'highlighted' || name === 'highlight') fireListeners(tabsHighlightedListeners, [highlightInfo]);
+    else if (name === 'moved' || name === 'move') fireListeners(tabsMovedListeners, [tabId, payload.moveInfo && typeof payload.moveInfo === 'object' ? payload.moveInfo : payload]);
+    else if (name === 'attached' || name === 'attach') fireListeners(tabsAttachedListeners, [tabId, payload.attachInfo && typeof payload.attachInfo === 'object' ? payload.attachInfo : payload]);
+    else if (name === 'detached' || name === 'detach') fireListeners(tabsDetachedListeners, [tabId, payload.detachInfo && typeof payload.detachInfo === 'object' ? payload.detachInfo : payload]);
+    else if (name === 'replaced' || name === 'replace') fireListeners(tabsReplacedListeners, [payload.addedTabId !== undefined ? payload.addedTabId : tabId, payload.removedTabId]);
+    else if (name === 'zoomchange' || name === 'zoom-change') fireListeners(tabsZoomChangeListeners, [payload.zoomChangeInfo && typeof payload.zoomChangeInfo === 'object' ? payload.zoomChangeInfo : payload.zoomInfo && typeof payload.zoomInfo === 'object' ? payload.zoomInfo : payload]);
+  }
+  function dispatchAlarmEvent(data) {
+    var payload = data && data.payload && typeof data.payload === 'object' ? data.payload : data;
+    var alarm = undefined;
+    if (payload && typeof payload === 'object' && payload.alarm && typeof payload.alarm === 'object') alarm = payload.alarm;
+    else if (payload && typeof payload === 'object') alarm = payload;
+    else if (data && data.alarm) alarm = data.alarm;
+    else alarm = payload;
+    fireListeners(alarmListeners, [alarm]);
+  }
+  function dispatchActionEvent(data) {
+    var payload = data && data.payload && typeof data.payload === 'object' ? data.payload : data;
+    if (!payload || typeof payload !== 'object') payload = {};
+    var tab = payload.tab && typeof payload.tab === 'object' ? payload.tab : undefined;
+    if (!tab && payload.clickedTab && typeof payload.clickedTab === 'object') tab = payload.clickedTab;
+    if (!tab && payload.tabId !== undefined && payload.tabId !== null) tab = { id: payload.tabId };
+    if (!tab && data && data.tabId !== undefined && data.tabId !== null) tab = { id: data.tabId };
+    if (!tab && payload.id !== undefined && payload.name === undefined) tab = payload;
+    fireListeners(actionClickedListeners, [tab]);
+  }
+  function dispatchPermissionsEvent(data) {
+    var payload = data && data.payload && typeof data.payload === 'object' ? data.payload : data;
+    if (!payload || typeof payload !== 'object') payload = {};
+    var rawName = payload.name || payload.event || payload.type || payload.op || data.name || '';
+    var name = normalizeTabsEventName(rawName);
+    var permissions = payload.permissions || payload.perms || {};
+    if (name === 'added' || name === 'add') fireListeners(permissionsAddedListeners, [permissions]);
+    else if (name === 'removed' || name === 'remove') fireListeners(permissionsRemovedListeners, [permissions]);
   }
   function isReplyKind(kind, event) {
     if (kind === 'reply' || kind === 'response') return true;
@@ -736,6 +1009,7 @@ export function contentScriptShimSource(extId: string): string {
     var entry = pending.get(correlationId);
     if (!entry) return;
     pending.delete(correlationId);
+    try { if (entry.timer) clearTimeout(entry.timer); } catch (e) {}
     if (data.ok === false) {
       var failure =
         data.error !== undefined && data.error !== null
@@ -793,11 +1067,54 @@ export function contentScriptShimSource(extId: string): string {
       handlePortConnectKind(data);
       return;
     }
+    if (portKind === 'runtime-external-message') {
+      dispatchRuntimeMessage(data, externalMessageListeners);
+      return;
+    }
+    if (portKind === 'runtime-external-connect') {
+      handlePortConnectKind(data);
+      return;
+    }
     // ExtResponse-style replies correlate via responseFor and must never be
     // dispatched as new host messages, even when kind is "runtime-message".
     if (data.responseFor !== undefined && data.responseFor !== null) {
       if (tryPortConnectedReply(data)) return;
       if (pending.has(data.responseFor)) handleReply(data, data.responseFor);
+      return;
+    }
+    if (
+      portKind === 'storage-event' ||
+      portKind === 'storage-changed'
+    ) {
+      dispatchStorageEvent(data);
+      return;
+    }
+    if (portKind === 'tabs-event') {
+      dispatchTabsEvent(data);
+      return;
+    }
+    if (portKind === 'alarm-event' || portKind === 'alarms-event') {
+      dispatchAlarmEvent(data);
+      return;
+    }
+    if (portKind === 'action-event' || portKind === 'action-clicked') {
+      dispatchActionEvent(data);
+      return;
+    }
+    if (portKind === 'permissions-event') {
+      dispatchPermissionsEvent(data);
+      return;
+    }
+    if (portKind === 'context-menu-clicked' || portKind === 'contextmenus-event' || portKind === 'context-menus-event') {
+      var cmPayload = data.payload && typeof data.payload === 'object' ? data.payload : data;
+      var cmInfo = cmPayload.info && typeof cmPayload.info === 'object' ? cmPayload.info : cmPayload;
+      fireListeners(contextMenuClickedListeners, [cmInfo, cmPayload.tab]);
+      return;
+    }
+    if (portKind === 'command' || portKind === 'commands-event' || portKind === 'on-command') {
+      var cmdPayload = data.payload && typeof data.payload === 'object' ? data.payload : data;
+      var cmdName = cmdPayload.command || cmdPayload.name || cmdPayload;
+      fireListeners(commandListeners, [cmdName, cmdPayload.tab]);
       return;
     }
     if (data.kind === 'runtime-message') {
@@ -814,70 +1131,845 @@ export function contentScriptShimSource(extId: string): string {
       dispatchRuntimeMessage(data);
       return;
     }
+    if (
+      (data.kind === 'tabs' || data.kind === 'action' || data.kind === 'alarms' || data.kind === 'storage') &&
+      data.payload &&
+      typeof data.payload === 'object' &&
+      !(data.id !== undefined && data.id !== null && pending.has(data.id))
+    ) {
+      var fallbackPayload = data.payload;
+      var fallbackName = normalizeTabsEventName(fallbackPayload.name || fallbackPayload.event || fallbackPayload.op || '');
+      if (data.kind === 'tabs' && (fallbackPayload.name || fallbackPayload.event) && ['updated', 'activated', 'active', 'created', 'create', 'removed', 'remove', 'highlighted', 'highlight'].indexOf(fallbackName) !== -1) {
+        dispatchTabsEvent(data);
+        return;
+      }
+      if (data.kind === 'action' && fallbackName.indexOf('clicked') !== -1) {
+        dispatchActionEvent(data);
+        return;
+      }
+      if (data.kind === 'alarms' && (fallbackPayload.op === 'alarm' || fallbackPayload.alarm)) {
+        dispatchAlarmEvent(data);
+        return;
+      }
+      if (data.kind === 'storage' && (fallbackPayload.changes || fallbackPayload.areaName)) {
+        dispatchStorageEvent(data);
+        return;
+      }
+    }
     if (tryPortConnectedReply(data)) return;
     if (data.id === undefined || data.id === null) return;
     if (!isReplyKind(data.kind, event)) return;
     handleReply(data, data.id);
   }
-  var chromeObject = {
-    runtime: {
-      id: EXT_ID,
-      getURL: function (path) {
-        var suffix = path === undefined || path === null ? '' : String(path);
-        return 'chrome-extension://' + EXT_ID + '/' + suffix.replace(/^\\//, '');
-      },
-      sendMessage: function (message, callback) {
-        var cb = typeof callback === 'function' ? callback : null;
-        if (arguments.length > 2 && typeof arguments[2] === 'function') cb = arguments[2];
-        return withCallback(request('runtime-message', message), cb);
-      },
-      onMessage: {
-        addListener: function (listener) {
-          if (typeof listener === 'function' && listeners.indexOf(listener) === -1) {
-            listeners.push(listener);
+  function cloneManifestValue(value) {
+    try {
+      if (value === undefined) return {};
+      return JSON.parse(JSON.stringify(value));
+    } catch (e) {}
+    try {
+      if (Array.isArray(value)) return value.slice();
+      if (value && typeof value === 'object') {
+        var copy = {};
+        Object.keys(value).forEach(function (key) { copy[key] = value[key]; });
+        return copy;
+      }
+    } catch (err) {}
+    return {};
+  }
+  function normalizeExtPath(path) {
+    var text = path === undefined || path === null ? '' : String(path);
+    text = text.split(String.fromCharCode(92)).join('/');
+    var parts = text.split('/');
+    var out = [];
+    for (var i = 0; i < parts.length; i += 1) {
+      var segment = parts[i];
+      if (segment === '' || segment === '.') continue;
+      if (segment === '..') {
+        out.pop();
+        continue;
+      }
+      out.push(segment);
+    }
+    return out.join('/');
+  }
+  function resourceMimeForPath(path) {
+    var lower = String(path || '').toLowerCase();
+    if (lower.slice(-5) === '.html' || lower.slice(-4) === '.htm') return 'text/html';
+    if (lower.slice(-4) === '.css') return 'text/css';
+    if (lower.slice(-3) === '.js' || lower.slice(-4) === '.mjs') return 'text/javascript';
+    if (lower.slice(-5) === '.json') return 'application/json';
+    if (lower.slice(-4) === '.png') return 'image/png';
+    if (lower.slice(-4) === '.jpg' || lower.slice(-5) === '.jpeg') return 'image/jpeg';
+    if (lower.slice(-4) === '.gif') return 'image/gif';
+    if (lower.slice(-4) === '.svg') return 'image/svg+xml';
+    if (lower.slice(-5) === '.webp') return 'image/webp';
+    if (lower.slice(-4) === '.txt') return 'text/plain';
+    return 'text/plain';
+  }
+  var blobUrlCache = {};
+  function getExtensionURL(path) {
+    var normalized = normalizeExtPath(path);
+    var raw = path === undefined || path === null ? '' : String(path);
+    var candidates = [normalized, raw, raw.replace(/^\\//, ''), './' + normalized, '/' + normalized];
+    var hitKey = null;
+    for (var i = 0; i < candidates.length; i += 1) {
+      var candidate = candidates[i];
+      if (candidate && Object.prototype.hasOwnProperty.call(RESOURCES, candidate)) {
+        hitKey = candidate;
+        break;
+      }
+    }
+    if (hitKey !== null) {
+      if (blobUrlCache[hitKey]) return blobUrlCache[hitKey];
+      try {
+        if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+          var blob = new Blob([String(RESOURCES[hitKey])], { type: resourceMimeForPath(hitKey) });
+          var blobUrl = URL.createObjectURL(blob);
+          if (blobUrl) {
+            blobUrlCache[hitKey] = blobUrl;
+            return blobUrl;
           }
-        },
-        removeListener: function (listener) {
-          var index = listeners.indexOf(listener);
-          if (index >= 0) listeners.splice(index, 1);
-        },
-        hasListener: function (listener) {
-          return listeners.indexOf(listener) >= 0;
         }
+      } catch (e) {}
+    }
+    return 'chrome-extension://' + EXT_ID + '/' + normalized;
+  }
+  var i18nMessages = {};
+  try {
+    var rawMessages = I18N_OPTS.messages && typeof I18N_OPTS.messages === 'object' ? I18N_OPTS.messages : {};
+    Object.keys(rawMessages).forEach(function (key) {
+      i18nMessages[String(key).toLowerCase()] = rawMessages[key];
+    });
+  } catch (e) {}
+  function i18nEntryTemplate(entry) {
+    if (typeof entry === 'string') return entry;
+    if (entry && typeof entry === 'object') {
+      if (typeof entry.message === 'string') return entry.message;
+      if (typeof entry.content === 'string') return entry.content;
+      if (typeof entry.text === 'string') return entry.text;
+    }
+    return '';
+  }
+  function i18nPlaceholders(entry) {
+    var map = {};
+    if (entry && typeof entry === 'object' && entry.placeholders && typeof entry.placeholders === 'object') {
+      Object.keys(entry.placeholders).forEach(function (name) {
+        var def = entry.placeholders[name];
+        var content = '';
+        if (typeof def === 'string') content = def;
+        else if (def && typeof def.content === 'string') content = def.content;
+        else if (def && typeof def.message === 'string') content = def.message;
+        else if (def && typeof def.text === 'string') content = def.text;
+        map[String(name).toLowerCase()] = content;
+      });
+    }
+    return map;
+  }
+  function escapeI18nSub(value, escapeLt) {
+    var text = value === undefined || value === null ? '' : String(value);
+    if (escapeLt === false) return text;
+    return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+  function expandI18nTemplate(template, subs, escapeLt, placeholders, depth) {
+    if (depth > 10) return '';
+    var text = String(template);
+    var out = '';
+    var i = 0;
+    while (i < text.length) {
+      var ch = text.charAt(i);
+      if (ch !== '$') {
+        out += ch;
+        i += 1;
+        continue;
+      }
+      var next = text.charAt(i + 1);
+      if (next === '$') {
+        out += '$';
+        i += 2;
+        continue;
+      }
+      if (next >= '1' && next <= '9') {
+        var subIndex = Number(next) - 1;
+        out += subIndex >= 0 && subIndex < subs.length ? escapeI18nSub(subs[subIndex], escapeLt) : '';
+        i += 2;
+        continue;
+      }
+      if (/[A-Za-z_]/.test(next)) {
+        var end = i + 1;
+        while (end < text.length && /[A-Za-z0-9_]/.test(text.charAt(end))) end += 1;
+        var placeholderName = text.slice(i + 1, end);
+        var placeholderKey = String(placeholderName).toLowerCase();
+        if (Object.prototype.hasOwnProperty.call(placeholders, placeholderKey)) {
+          out += expandI18nTemplate(placeholders[placeholderKey], subs, escapeLt, placeholders, depth + 1);
+          if (text.charAt(end) === '$') end += 1;
+        } else {
+          out += '$' + placeholderName;
+        }
+        i = end;
+        continue;
+      }
+      out += ch;
+      i += 1;
+    }
+    return out;
+  }
+  function i18nGetMessage(messageName, substitutions, escapeLt) {
+    var escapeFlag = escapeLt;
+    if (escapeFlag && typeof escapeFlag === 'object') escapeFlag = escapeFlag.escapeLt;
+    if (substitutions && typeof substitutions === 'object' && !Array.isArray(substitutions) && escapeLt === undefined && Object.prototype.hasOwnProperty.call(substitutions, 'escapeLt')) {
+      escapeFlag = substitutions.escapeLt;
+      substitutions = undefined;
+    }
+    var rawName = messageName === undefined || messageName === null ? '' : String(messageName);
+    var lower = rawName.toLowerCase();
+    if (lower === '@@extension_id') return EXT_ID;
+    if (lower === '@@ui_locale') return UI_LANGUAGE;
+    if (lower === '@@bidi_dir') return 'ltr';
+    if (lower === '@@bidi_dir_ltr') return 'ltr';
+    if (lower === '@@bidi_dir_rtl') return 'rtl';
+    if (lower === '@@bidi_reversed') return 'false';
+    if (lower === '@@extension_name') return typeof MANIFEST.name === 'string' ? MANIFEST.name : '';
+    var entry = i18nMessages[lower];
+    if (entry === undefined) return '';
+    var template = i18nEntryTemplate(entry);
+    if (!template) return '';
+    var subs = [];
+    if (Array.isArray(substitutions)) {
+      subs = substitutions.map(function (value) { return value === undefined || value === null ? '' : String(value); });
+    } else if (substitutions !== undefined && substitutions !== null) {
+      subs = [String(substitutions)];
+    }
+    return expandI18nTemplate(template, subs, escapeFlag, i18nPlaceholders(entry), 0);
+  }
+  function unwrapTabsResponse(raw) {
+    if (raw && typeof raw === 'object' && Object.prototype.hasOwnProperty.call(raw, 'response')) return raw.response;
+    return raw;
+  }
+  function makeTabsNamespace() {
+    if (!PRIVILEGED) {
+      return unsupportedApi(
+        'chrome.tabs',
+        ['captureVisibleTab', 'connect', 'create', 'detectLanguage', 'discard', 'duplicate', 'executeScript', 'get', 'getAll', 'getCurrent', 'getZoom', 'getZoomSettings', 'goBack', 'goForward', 'highlight', 'insertCSS', 'move', 'query', 'reload', 'remove', 'removeCSS', 'sendMessage', 'setZoom', 'setZoomSettings', 'update'],
+        ['onActivated', 'onAttached', 'onCreated', 'onDetached', 'onHighlighted', 'onMoved', 'onReplaced', 'onRemoved', 'onUpdated', 'onZoomChange']
+      );
+    }
+    var tabs = {
+      query: function () {
+        var split = takeCallback(arguments);
+        var queryInfo = split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {};
+        return withCallback(request('tabs', { op: 'query', queryInfo: queryInfo }), split.callback);
       },
-      connect: connectPort,
-      onConnect: runtimeOnConnect,
-      onConnectExternal: runtimeOnConnect
+      get: function () {
+        var split = takeCallback(arguments);
+        return withCallback(request('tabs', { op: 'get', tabId: split.args[0] }), split.callback);
+      },
+      getCurrent: function () {
+        var split = takeCallback(arguments);
+        return withCallback(request('tabs', { op: 'getCurrent' }), split.callback);
+      },
+      create: function () {
+        var split = takeCallback(arguments);
+        var createProperties = split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {};
+        return withCallback(request('tabs', { op: 'create', createProperties: createProperties }), split.callback);
+      },
+      update: function () {
+        var split = takeCallback(arguments);
+        var tabId = null;
+        var updateProperties = {};
+        if (split.args[0] && typeof split.args[0] === 'object') {
+          updateProperties = split.args[0];
+          if (updateProperties.tabId !== undefined) tabId = updateProperties.tabId;
+        } else {
+          tabId = split.args[0];
+          if (split.args[1] && typeof split.args[1] === 'object') updateProperties = split.args[1];
+        }
+        return withCallback(request('tabs', { op: 'update', tabId: tabId, updateProperties: updateProperties }), split.callback);
+      },
+      remove: function () {
+        var split = takeCallback(arguments);
+        var tabIds = split.args[0];
+        return withCallback(
+          request('tabs', { op: 'remove', tabIds: tabIds, tabId: tabIds }).then(function () { return undefined; }),
+          split.callback
+        );
+      },
+      sendMessage: function () {
+        var split = takeCallback(arguments);
+        var payload = { op: 'sendMessage', tabId: split.args[0], message: split.args[1] };
+        if (split.args[2] && typeof split.args[2] === 'object') payload.options = split.args[2];
+        return withCallback(request('tabs', payload).then(unwrapTabsResponse), split.callback);
+      },
+      getAll: function () {
+        var split = takeCallback(arguments);
+        return withCallback(request('tabs', { op: 'query', queryInfo: {} }), split.callback);
+      },
+      reload: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve(undefined), split.callback);
+      },
+      discard: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve(undefined), split.callback);
+      },
+      highlight: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve(undefined), split.callback);
+      },
+      move: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve(undefined), split.callback);
+      },
+      onUpdated: listenerRegistry(tabsUpdatedListeners),
+      onActivated: listenerRegistry(tabsActivatedListeners),
+      onCreated: listenerRegistry(tabsCreatedListeners),
+      onRemoved: listenerRegistry(tabsRemovedListeners),
+      onHighlighted: listenerRegistry(tabsHighlightedListeners),
+      onMoved: listenerRegistry(tabsMovedListeners),
+      onAttached: listenerRegistry(tabsAttachedListeners),
+      onDetached: listenerRegistry(tabsDetachedListeners),
+      onReplaced: listenerRegistry(tabsReplacedListeners),
+      onZoomChange: listenerRegistry(tabsZoomChangeListeners)
+    };
+    ['captureVisibleTab', 'connect', 'detectLanguage', 'discard', 'duplicate', 'executeScript', 'getAll', 'getZoom', 'getZoomSettings', 'goBack', 'goForward', 'highlight', 'insertCSS', 'move', 'reload', 'removeCSS', 'setZoom', 'setZoomSettings'].forEach(function (method) {
+      if (!(method in tabs)) {
+        tabs[method] = (function (methodName) {
+          return function () {
+            var split = takeCallback(arguments);
+            return dualReject('chrome.tabs.' + methodName, split.callback);
+          };
+        })(method);
+      }
+    });
+    ['onAttached', 'onDetached', 'onMoved', 'onReplaced', 'onZoomChange'].forEach(function (eventName) {
+      if (!(eventName in tabs)) tabs[eventName] = unsupportedEvent('chrome.tabs.' + eventName);
+    });
+    return tabs;
+  }
+  function makeActionNamespace() {
+    if (!PRIVILEGED) {
+      return unsupportedApi(
+        'chrome.action',
+        ['disable', 'enable', 'getPopup', 'getUserSettings', 'openPopup', 'setBadgeBackgroundColor', 'setBadgeText', 'setIcon', 'setPopup', 'setTitle'],
+        ['onClicked']
+      );
+    }
+    var titleCache = {};
+    var popupCache = {};
+    var badgeTextCache = {};
+    var badgeColorCache = {};
+    function cacheKey(details) {
+      return details && details.tabId !== undefined && details.tabId !== null ? String(details.tabId) : '';
+    }
+    function forwardVoid(op, details, callback) {
+      return withCallback(
+        request('action', { op: op, details: details || {} }).then(function () { return undefined; }),
+        callback
+      );
+    }
+    function normalizeStringGetter(raw, cached, fields) {
+      if (typeof raw === 'string') return raw;
+      if (raw && typeof raw === 'object') {
+        for (var i = 0; i < fields.length; i += 1) {
+          if (typeof raw[fields[i]] === 'string') return raw[fields[i]];
+        }
+        if (typeof raw.value === 'string') return raw.value;
+        if (raw.ok === true) return cached || '';
+      }
+      if (raw === undefined || raw === null) return cached || '';
+      return raw;
+    }
+    function detailsArg(split) {
+      return split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {};
+    }
+    var action = {
+      onClicked: listenerRegistry(actionClickedListeners),
+      setPopup: function () {
+        var split = takeCallback(arguments);
+        var details = detailsArg(split);
+        popupCache[cacheKey(details)] = details.popup === undefined || details.popup === null ? '' : details.popup;
+        return forwardVoid('setPopup', details, split.callback);
+      },
+      getPopup: function () {
+        var split = takeCallback(arguments);
+        var details = detailsArg(split);
+        var cached = popupCache[cacheKey(details)] || '';
+        return withCallback(
+          request('action', { op: 'getPopup', details: details }).then(function (raw) { return normalizeStringGetter(raw, cached, ['popup']); }),
+          split.callback
+        );
+      },
+      setTitle: function () {
+        var split = takeCallback(arguments);
+        var details = detailsArg(split);
+        titleCache[cacheKey(details)] = details.title === undefined || details.title === null ? '' : details.title;
+        return forwardVoid('setTitle', details, split.callback);
+      },
+      getTitle: function () {
+        var split = takeCallback(arguments);
+        var details = detailsArg(split);
+        var cached = titleCache[cacheKey(details)] || '';
+        return withCallback(
+          request('action', { op: 'getTitle', details: details }).then(function (raw) { return normalizeStringGetter(raw, cached, ['title']); }),
+          split.callback
+        );
+      },
+      setBadgeText: function () {
+        var split = takeCallback(arguments);
+        var details = detailsArg(split);
+        badgeTextCache[cacheKey(details)] = details.text === undefined || details.text === null ? '' : details.text;
+        return forwardVoid('setBadgeText', details, split.callback);
+      },
+      getBadgeText: function () {
+        var split = takeCallback(arguments);
+        var details = detailsArg(split);
+        var cached = badgeTextCache[cacheKey(details)] || '';
+        return withCallback(
+          request('action', { op: 'getBadgeText', details: details }).then(function (raw) { return normalizeStringGetter(raw, cached, ['text', 'badgeText']); }),
+          split.callback
+        );
+      },
+      setBadgeBackgroundColor: function () {
+        var split = takeCallback(arguments);
+        var details = detailsArg(split);
+        badgeColorCache[cacheKey(details)] = details.color;
+        return forwardVoid('setBadgeBackgroundColor', details, split.callback);
+      },
+      getBadgeBackgroundColor: function () {
+        var split = takeCallback(arguments);
+        var details = detailsArg(split);
+        var cached = badgeColorCache[cacheKey(details)];
+        return withCallback(
+          request('action', { op: 'getBadgeBackgroundColor', details: details }).then(function (raw) {
+            if (typeof raw === 'string' || Array.isArray(raw)) return raw;
+            if (raw && typeof raw === 'object') {
+              if (Array.isArray(raw.color)) return raw.color;
+              if (typeof raw.color === 'string') return raw.color;
+              if (raw.ok === true) return cached;
+            }
+            return raw === undefined || raw === null ? cached : raw;
+          }),
+          split.callback
+        );
+      },
+      setBadgeTextColor: function () {
+        var split = takeCallback(arguments);
+        return forwardVoid('setBadgeTextColor', detailsArg(split), split.callback);
+      },
+      getBadgeTextColor: function () {
+        var split = takeCallback(arguments);
+        return withCallback(request('action', { op: 'getBadgeTextColor', details: detailsArg(split) }), split.callback);
+      },
+      setIcon: function () {
+        var split = takeCallback(arguments);
+        return forwardVoid('setIcon', detailsArg(split), split.callback);
+      },
+      disable: function () {
+        var split = takeCallback(arguments);
+        var details = {};
+        if (typeof split.args[0] === 'number') details = { tabId: split.args[0] };
+        else if (split.args[0] && typeof split.args[0] === 'object') details = split.args[0];
+        return forwardVoid('disable', details, split.callback);
+      },
+      enable: function () {
+        var split = takeCallback(arguments);
+        var details = {};
+        if (typeof split.args[0] === 'number') details = { tabId: split.args[0] };
+        else if (split.args[0] && typeof split.args[0] === 'object') details = split.args[0];
+        return forwardVoid('enable', details, split.callback);
+      },
+      isEnabled: function () {
+        var split = takeCallback(arguments);
+        var details = {};
+        if (typeof split.args[0] === 'number') details = { tabId: split.args[0] };
+        else if (split.args[0] && typeof split.args[0] === 'object') details = split.args[0];
+        return withCallback(
+          request('action', { op: 'isEnabled', details: details }).then(function (raw) {
+            if (typeof raw === 'boolean') return raw;
+            if (raw && typeof raw === 'object' && typeof raw.enabled === 'boolean') return raw.enabled;
+            if (raw && typeof raw === 'object' && raw.ok === true) return true;
+            return raw;
+          }),
+          split.callback
+        );
+      },
+      openPopup: function () {
+        var split = takeCallback(arguments);
+        return forwardVoid('openPopup', detailsArg(split), split.callback);
+      },
+      getUserSettings: function () {
+        var split = takeCallback(arguments);
+        return withCallback(request('action', { op: 'getUserSettings', details: {} }), split.callback);
+      }
+    };
+    return action;
+  }
+  function makeAlarmsNamespace() {
+    if (!PRIVILEGED) {
+      return unsupportedApi('chrome.alarms', ['create', 'get', 'getAll', 'clear', 'clearAll'], ['onAlarm']);
+    }
+    return {
+      create: function () {
+        var split = takeCallback(arguments);
+        var name = '';
+        var alarmInfo = {};
+        if (typeof split.args[0] === 'string') {
+          name = split.args[0];
+          if (split.args[1] && typeof split.args[1] === 'object') alarmInfo = split.args[1];
+        } else if (split.args[0] && typeof split.args[0] === 'object') {
+          alarmInfo = split.args[0];
+          if (typeof alarmInfo.name === 'string') name = alarmInfo.name;
+        }
+        return withCallback(
+          request('alarms', { op: 'create', name: name, alarmInfo: alarmInfo }).then(function () { return undefined; }),
+          split.callback
+        );
+      },
+      get: function () {
+        var split = takeCallback(arguments);
+        var name = typeof split.args[0] === 'string' ? split.args[0] : null;
+        return withCallback(request('alarms', { op: 'get', name: name }), split.callback);
+      },
+      getAll: function () {
+        var split = takeCallback(arguments);
+        return withCallback(request('alarms', { op: 'getAll' }), split.callback);
+      },
+      clear: function () {
+        var split = takeCallback(arguments);
+        var name = typeof split.args[0] === 'string' ? split.args[0] : null;
+        return withCallback(request('alarms', { op: 'clear', name: name }), split.callback);
+      },
+      clearAll: function () {
+        var split = takeCallback(arguments);
+        return withCallback(request('alarms', { op: 'clearAll' }), split.callback);
+      },
+      onAlarm: listenerRegistry(alarmListeners)
+    };
+  }
+  function makePermissionsNamespace() {
+    if (!PRIVILEGED) {
+      return unsupportedApi('chrome.permissions', ['getAll', 'contains', 'request', 'remove'], ['onAdded', 'onRemoved']);
+    }
+    function normalizePermissionBool(value) {
+      if (typeof value === 'boolean') return value;
+      if (value && typeof value === 'object') {
+        if (Object.prototype.hasOwnProperty.call(value, 'contains')) return !!value.contains;
+        if (Object.prototype.hasOwnProperty.call(value, 'granted')) return !!value.granted;
+        if (Object.prototype.hasOwnProperty.call(value, 'result')) return normalizePermissionBool(value.result);
+      }
+      return !!value;
+    }
+    function permissionDetails(split) {
+      return split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {};
+    }
+    return {
+      getAll: function () {
+        var split = takeCallback(arguments);
+        return withCallback(request('permissions', { op: 'getAll' }), split.callback);
+      },
+      contains: function () {
+        var split = takeCallback(arguments);
+        var details = permissionDetails(split);
+        return withCallback(
+          request('permissions', {
+            op: 'contains',
+            permissions: details.permissions,
+            origins: details.origins,
+            details: details
+          }).then(
+            function (value) { return normalizePermissionBool(value); },
+            function () { return false; }
+          ),
+          split.callback
+        );
+      },
+      request: function () {
+        var split = takeCallback(arguments);
+        var details = permissionDetails(split);
+        return withCallback(
+          request('permissions', {
+            op: 'request',
+            permissions: details.permissions,
+            origins: details.origins,
+            details: details
+          }),
+          split.callback
+        );
+      },
+      remove: function () {
+        var split = takeCallback(arguments);
+        var details = permissionDetails(split);
+        return withCallback(
+          request('permissions', {
+            op: 'remove',
+            permissions: details.permissions,
+            origins: details.origins,
+            details: details
+          }),
+          split.callback
+        );
+      },
+      onAdded: listenerRegistry(permissionsAddedListeners),
+      onRemoved: listenerRegistry(permissionsRemovedListeners)
+    };
+  }
+  function makeContextMenusNamespace() {
+    if (!PRIVILEGED) {
+      return unsupportedApi('chrome.contextMenus', ['create', 'update', 'remove', 'removeAll', 'getAll', 'refresh'], ['onClicked', 'onShown']);
+    }
+    var items = [];
+    var seq = 0;
+    function cloneItem(item) {
+      try { return JSON.parse(JSON.stringify(item)); } catch (e) { return item; }
+    }
+    function findIndex(id) {
+      for (var i = 0; i < items.length; i += 1) {
+        if (String(items[i].id) === String(id)) return i;
+      }
+      return -1;
+    }
+    return {
+      create: function () {
+        var split = takeCallback(arguments);
+        var props = split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {};
+        var stored = {};
+        Object.keys(props).forEach(function (key) { stored[key] = props[key]; });
+        if (stored.id === undefined || stored.id === null || stored.id === '') {
+          seq += 1;
+          stored.id = '__sf_context_menu_' + seq;
+        }
+        var existing = findIndex(stored.id);
+        if (existing >= 0) items[existing] = stored;
+        else items.push(stored);
+        return withCallback(Promise.resolve(stored.id), split.callback);
+      },
+      update: function () {
+        var split = takeCallback(arguments);
+        var id = undefined;
+        var props = {};
+        if (split.args.length >= 2) {
+          id = split.args[0];
+          if (split.args[1] && typeof split.args[1] === 'object') props = split.args[1];
+        } else if (split.args[0] && typeof split.args[0] === 'object') {
+          props = split.args[0];
+          id = props.id;
+        }
+        var idx = findIndex(id);
+        if (idx >= 0) {
+          Object.keys(props).forEach(function (key) { items[idx][key] = props[key]; });
+        }
+        return withCallback(Promise.resolve(undefined), split.callback);
+      },
+      remove: function () {
+        var split = takeCallback(arguments);
+        var idx = findIndex(split.args[0]);
+        if (idx >= 0) items.splice(idx, 1);
+        return withCallback(Promise.resolve(undefined), split.callback);
+      },
+      removeAll: function () {
+        var split = takeCallback(arguments);
+        items.length = 0;
+        return withCallback(Promise.resolve(undefined), split.callback);
+      },
+      getAll: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve(items.map(cloneItem)), split.callback);
+      },
+      refresh: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve(undefined), split.callback);
+      },
+      onClicked: listenerRegistry(contextMenuClickedListeners),
+      onShown: listenerRegistry(contextMenuShownListeners)
+    };
+  }
+  function makeCommandsNamespace() {
+    if (!PRIVILEGED) {
+      return unsupportedApi('chrome.commands', ['getAll', 'update'], ['onCommand']);
+    }
+    function manifestCommands() {
+      var out = [];
+      var cmds = MANIFEST && MANIFEST.commands && typeof MANIFEST.commands === 'object' ? MANIFEST.commands : null;
+      if (Array.isArray(cmds)) {
+        cmds.forEach(function (entry) {
+          if (!entry || typeof entry !== 'object') return;
+          var suggested = entry.suggested_key && typeof entry.suggested_key === 'object' ? entry.suggested_key : {};
+          out.push({
+            name: typeof entry.name === 'string' ? entry.name : '',
+            description: typeof entry.description === 'string' ? entry.description : '',
+            shortcut: typeof entry.shortcut === 'string' ? entry.shortcut : typeof suggested.default === 'string' ? suggested.default : ''
+          });
+        });
+      } else if (cmds) {
+        Object.keys(cmds).forEach(function (name) {
+          var def = cmds[name] && typeof cmds[name] === 'object' ? cmds[name] : {};
+          var suggested = def.suggested_key && typeof def.suggested_key === 'object' ? def.suggested_key : {};
+          out.push({
+            name: name,
+            description: typeof def.description === 'string' ? def.description : '',
+            shortcut: typeof suggested.default === 'string' ? suggested.default : typeof def.shortcut === 'string' ? def.shortcut : ''
+          });
+        });
+      }
+      var hasExecuteAction = false;
+      out.forEach(function (entry) {
+        if (entry.name === '_execute_action') hasExecuteAction = true;
+      });
+      if (!hasExecuteAction && MANIFEST && (MANIFEST.action || MANIFEST.browser_action || MANIFEST.page_action)) {
+        out.push({ name: '_execute_action', description: '', shortcut: '' });
+      }
+      return out;
+    }
+    var commandsCache = null;
+    function currentCommands() {
+      if (!commandsCache) commandsCache = manifestCommands();
+      return commandsCache;
+    }
+    function cloneCommands(list) {
+      try { return JSON.parse(JSON.stringify(list)); } catch (e) { return list.slice(); }
+    }
+    return {
+      getAll: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve(cloneCommands(currentCommands())), split.callback);
+      },
+      update: function () {
+        var split = takeCallback(arguments);
+        var update = split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {};
+        if (typeof update.name === 'string' && update.name) {
+          var list = currentCommands();
+          var found = null;
+          list.forEach(function (entry) {
+            if (entry.name === update.name) found = entry;
+          });
+          if (!found) {
+            found = { name: update.name, description: '', shortcut: '' };
+            list.push(found);
+          }
+          if (Object.prototype.hasOwnProperty.call(update, 'shortcut')) found.shortcut = update.shortcut;
+          if (Object.prototype.hasOwnProperty.call(update, 'description')) found.description = update.description;
+        }
+        return withCallback(Promise.resolve(undefined), split.callback);
+      },
+      reset: function () {
+        var split = takeCallback(arguments);
+        var fresh = manifestCommands();
+        var resetName = typeof split.args[0] === 'string' ? split.args[0] : null;
+        if (!resetName) {
+          commandsCache = fresh;
+        } else {
+          var freshEntry = null;
+          fresh.forEach(function (entry) {
+            if (entry.name === resetName) freshEntry = entry;
+          });
+          currentCommands().forEach(function (entry) {
+            if (entry.name === resetName && freshEntry) {
+              entry.shortcut = freshEntry.shortcut;
+              entry.description = freshEntry.description;
+            }
+          });
+        }
+        return withCallback(Promise.resolve(undefined), split.callback);
+      },
+      onCommand: listenerRegistry(commandListeners)
+    };
+  }
+  function makeNotificationsNamespace() {
+    if (!PRIVILEGED) {
+      return unsupportedApi('chrome.notifications', ['create', 'update', 'clear', 'getAll', 'getPermissionLevel'], ['onClicked', 'onClosed', 'onButtonClicked', 'onShowSettings']);
+    }
+    var seq = 0;
+    return {
+      create: function () {
+        var split = takeCallback(arguments);
+        var id = null;
+        if (typeof split.args[0] === 'string') id = split.args[0];
+        if (!id) {
+          seq += 1;
+          id = '__sf_notification_' + seq;
+        }
+        return withCallback(Promise.resolve(id), split.callback);
+      },
+      update: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve(true), split.callback);
+      },
+      clear: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve(true), split.callback);
+      },
+      getAll: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve({}), split.callback);
+      },
+      getPermissionLevel: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve('granted'), split.callback);
+      },
+      onClicked: listenerRegistry(notificationClickedListeners),
+      onClosed: listenerRegistry(notificationClosedListeners),
+      onButtonClicked: listenerRegistry(notificationButtonClickedListeners),
+      onShowSettings: listenerRegistry(notificationShowSettingsListeners)
+    };
+  }
+  var runtimeObject = {
+    id: EXT_ID,
+    lastError: undefined,
+    getManifest: function () {
+      return cloneManifestValue(MANIFEST);
+    },
+    getURL: getExtensionURL,
+    sendMessage: function (message, callback) {
+      var cb = typeof callback === 'function' ? callback : null;
+      if (arguments.length > 2 && typeof arguments[2] === 'function') cb = arguments[2];
+      else if (arguments.length === 2 && typeof arguments[1] === 'function') cb = arguments[1];
+      return withCallback(request('runtime-message', message), cb);
+    },
+    onMessage: listenerRegistry(listeners),
+    onMessageExternal: listenerRegistry(externalMessageListeners),
+    connect: connectPort,
+    onConnect: runtimeOnConnect,
+    onConnectExternal: runtimeOnConnect,
+    openOptionsPage: function () {
+      var split = takeCallback(arguments);
+      return withCallback(
+        request('open-options-page', {}).then(function () { return undefined; }),
+        split.callback
+      );
+    }
+  };
+  runtimeRef = runtimeObject;
+  var chromeObject = {
+    runtime: runtimeObject,
+    extension: {
+      id: EXT_ID,
+      getURL: getExtensionURL
     },
     storage: {
       local: storageArea('local'),
       session: storageArea('session'),
-      sync: storageArea('sync')
+      sync: storageArea('sync'),
+      onChanged: listenerRegistry(storageTopListeners)
     },
     i18n: {
-      getMessage: function () {
-        return '';
+      getMessage: function (messageName, substitutions, escapeLt) {
+        return i18nGetMessage(messageName, substitutions, escapeLt);
       },
       getUILanguage: function () {
-        return 'en';
+        return UI_LANGUAGE;
+      },
+      getAcceptLanguages: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve([UI_LANGUAGE]), split.callback);
+      },
+      detectLanguage: function () {
+        var split = takeCallback(arguments);
+        return withCallback(
+          Promise.resolve({ isReliable: false, languages: [{ language: UI_LANGUAGE, percentage: 100 }] }),
+          split.callback
+        );
       }
     },
-    action: unsupportedApi(
-      'chrome.action',
-      [
-        'disable',
-        'enable',
-        'getPopup',
-        'getUserSettings',
-        'openPopup',
-        'setBadgeBackgroundColor',
-        'setBadgeText',
-        'setIcon',
-        'setPopup',
-        'setTitle'
-      ],
-      ['onClicked']
-    ),
+    action: makeActionNamespace(),
     scripting: unsupportedApi(
       'chrome.scripting',
       [
@@ -891,49 +1983,32 @@ export function contentScriptShimSource(extId: string): string {
       ],
       []
     ),
-    tabs: unsupportedApi(
-      'chrome.tabs',
-      [
-        'captureVisibleTab',
-        'connect',
-        'create',
-        'detectLanguage',
-        'discard',
-        'duplicate',
-        'executeScript',
-        'get',
-        'getAll',
-        'getCurrent',
-        'getZoom',
-        'getZoomSettings',
-        'goBack',
-        'goForward',
-        'highlight',
-        'insertCSS',
-        'move',
-        'query',
-        'reload',
-        'remove',
-        'removeCSS',
-        'sendMessage',
-        'setZoom',
-        'setZoomSettings',
-        'update'
-      ],
-      [
-        'onActivated',
-        'onAttached',
-        'onCreated',
-        'onDetached',
-        'onHighlighted',
-        'onMoved',
-        'onReplaced',
-        'onRemoved',
-        'onUpdated',
-        'onZoomChange'
-      ]
-    )
+    tabs: makeTabsNamespace(),
+    alarms: makeAlarmsNamespace(),
+    permissions: makePermissionsNamespace(),
+    contextMenus: makeContextMenusNamespace(),
+    commands: makeCommandsNamespace(),
+    notifications: makeNotificationsNamespace()
   };
+  try {
+    window.__sfExtChrome = window.__sfExtChrome || {};
+    window.__sfExtChrome[EXT_ID] = chromeObject;
+  } catch (e) {
+    try {
+      if (!window.__sfExtChrome || typeof window.__sfExtChrome !== 'object') {
+        Object.defineProperty(window, '__sfExtChrome', {
+          value: {},
+          configurable: true,
+          writable: true
+        });
+      }
+      Object.defineProperty(window.__sfExtChrome, EXT_ID, {
+        value: chromeObject,
+        configurable: true,
+        writable: true
+      });
+    } catch (err) {}
+  }
   var chromeAssigned = false;
   try {
     window.chrome = chromeObject;
@@ -949,6 +2024,21 @@ export function contentScriptShimSource(extId: string): string {
     }
   } catch (e) {}
   try {
+    if (typeof window.browser === 'undefined' || window.browser === null || !window.browser) {
+      window.browser = chromeObject;
+    }
+  } catch (e) {
+    try {
+      if (!window.browser) {
+        Object.defineProperty(window, 'browser', {
+          value: chromeObject,
+          configurable: true,
+          writable: true
+        });
+      }
+    } catch (err) {}
+  }
+  try {
     if (typeof window.addEventListener === 'function') {
       window.addEventListener('message', onWindowMessage);
     }
@@ -956,3 +2046,5 @@ export function contentScriptShimSource(extId: string): string {
 })();
 `;
 }
+
+export const contentShimSource = contentScriptShimSource;

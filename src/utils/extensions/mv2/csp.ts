@@ -134,16 +134,47 @@ export function parseExtensionCsp(value: unknown): {
   return { directives, warnings };
 }
 
+const QUOTED_CSP_KEYWORDS = new Set([
+  'self',
+  'none',
+  'unsafe-inline',
+  'unsafe-eval',
+  'wasm-unsafe-eval',
+  'unsafe-hashes',
+  'strict-dynamic',
+  'report-sample',
+  'inline-speculation-rules'
+]);
+
+function quoteCspToken(token: string): string {
+  const lower = token.toLowerCase();
+  if (
+    QUOTED_CSP_KEYWORDS.has(lower) ||
+    lower.startsWith('nonce-') ||
+    lower.startsWith('sha256-') ||
+    lower.startsWith('sha384-') ||
+    lower.startsWith('sha512-')
+  ) {
+    return `'${token}'`;
+  }
+  return token;
+}
+
 /**
- * The `script-src` source list for an extension page, as its
- * (quote-stripped) tokens joined with single spaces — e.g.
- * `"script-src 'self' 'unsafe-eval'; object-src 'self'"` yields
- * `"self unsafe-eval"`. The directive name is not included.
+ * The effective script source list for an extension page, as tokens
+ * joined with single spaces, with CSP keyword/nonce/hash tokens
+ * re-quoted — e.g. `"script-src 'self' 'unsafe-eval'; object-src 'self'"`
+ * yields `"'self' 'unsafe-eval'"`. URL/scheme tokens (`blob:`,
+ * `https://example.com`) stay unquoted. The directive name is not
+ * included.
  *
- * Reads the MV3 `content_security_policy.extension_pages` field, or the
- * whole policy when it is in MV2 string form (which applies to extension
- * pages). The MV3 `sandbox` field is not consulted. Returns `undefined`
- * when the manifest has no usable extension-page `script-src`.
+ * Directive lookup falls back `script-src` > `script-src-elem` >
+ * `default-src`; a present-but-empty directive yields `"'none'"`.
+ *
+ * Reads only the MV3 `content_security_policy.extension_pages` field
+ * (never the separate `sandbox` context), or the whole policy when it
+ * is in MV2 string form (which applies to extension pages). Returns
+ * `undefined` when none of the three directives is present.
  */
 export function extensionPageCsp(manifest: any): string | undefined {
   if (!isPlainObject(manifest)) return undefined;
@@ -156,7 +187,15 @@ export function extensionPageCsp(manifest: any): string | undefined {
   } else {
     return undefined;
   }
-  const tokens = parseExtensionCsp(source).directives['script-src'];
-  if (tokens === undefined || tokens.length === 0) return undefined;
-  return tokens.join(' ');
+  const directives = parseExtensionCsp(source).directives;
+  let tokens: string[] | undefined;
+  for (const directive of ['script-src', 'script-src-elem', 'default-src'] as const) {
+    if (Object.prototype.hasOwnProperty.call(directives, directive)) {
+      tokens = directives[directive];
+      break;
+    }
+  }
+  if (tokens === undefined) return undefined;
+  if (tokens.length === 0) return "'none'";
+  return tokens.map(quoteCspToken).join(' ');
 }

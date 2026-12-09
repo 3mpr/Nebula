@@ -44,22 +44,15 @@ test('parseMatchPattern parses scheme, host, and path', () => {
 	});
 });
 
-test('parseMatchPattern parses <all_urls> and an <all_urls> host', () => {
+test('parseMatchPattern parses top-level <all_urls>; an <all_urls> host is rejected', () => {
 	assert.deepEqual(parseMatchPattern('<all_urls>'), {
 		scheme: '*',
 		host: '<all_urls>',
 		path: '/*'
 	});
-	assert.deepEqual(parseMatchPattern('*://<all_urls>/*'), {
-		scheme: '*',
-		host: '<all_urls>',
-		path: '/*'
-	});
-	assert.deepEqual(parseMatchPattern('https://<all_urls>/*'), {
-		scheme: 'https',
-		host: '<all_urls>',
-		path: '/*'
-	});
+	// <all_urls> in host position is invalid (only the bare pattern works).
+	assert.equal(parseMatchPattern('*://<all_urls>/*'), null);
+	assert.equal(parseMatchPattern('https://<all_urls>/*'), null);
 });
 
 test('<all_urls> matches every permitted scheme', () => {
@@ -111,17 +104,19 @@ test('*://*/* matches http and https on any host and path only', () => {
 	}
 });
 
-test('an <all_urls> host matches any host, but a * scheme is still http/https', () => {
-	assert.equal(
-		matchPattern('*://<all_urls>/*', 'https://anything.example/page'),
-		true
-	);
-	assert.equal(matchPattern('*://<all_urls>/*', 'ftp://example.com/file'), false);
-	assert.equal(
-		matchPattern('https://<all_urls>/*', 'https://other.example/page'),
-		true
-	);
-	assert.equal(matchPattern('https://<all_urls>/*', 'http://example.com/page'), false);
+test('an <all_urls> host is invalid and matches nothing', () => {
+	for (const pattern of ['*://<all_urls>/*', 'https://<all_urls>/*']) {
+		for (const url of [
+			'https://anything.example/page',
+			'https://other.example/page',
+			'http://example.com/page',
+			'ftp://example.com/file'
+		]) {
+			assert.equal(matchPattern(pattern, url), false, `${pattern} vs ${url}`);
+		}
+	}
+	// The bare <all_urls> pattern is unchanged and still matches.
+	assert.equal(matchPattern('<all_urls>', 'https://anything.example/page'), true);
 });
 
 test('https://*.example.com/* matches the host and its subdomains', () => {
@@ -380,7 +375,6 @@ test('invalid patterns return null/false', () => {
 		'',
 		'   ',
 		' https://example.com/*',
-		'https://example.com/* ',
 		'example.com/*',
 		'://example.com/*',
 		'https:example.com/*',
@@ -399,7 +393,6 @@ test('invalid patterns return null/false', () => {
 		'htp://example.com/*',
 		'http*://example.com/*',
 		'https://exam ple.com/*',
-		'https://example.com/foo bar*',
 		'https://*example.com/*',
 		'https://exam*ple.com/*',
 		'https://foo.*.example.com/*',
@@ -426,6 +419,23 @@ test('invalid patterns return null/false', () => {
 		assert.equal(parseMatchPattern(pattern), null, pattern);
 		assert.equal(matchPattern(pattern, 'https://example.com/foo'), false, pattern);
 	}
+});
+
+test('a plain space in the path portion is valid', () => {
+	// Chromium tolerates a space in a pattern path (only the
+	// scheme/host portion rejects whitespace), so these parse.
+	assert.deepEqual(parseMatchPattern('https://example.com/* '), {
+		scheme: 'https',
+		host: 'example.com',
+		path: '/* '
+	});
+	assert.deepEqual(parseMatchPattern('https://example.com/foo bar*'), {
+		scheme: 'https',
+		host: 'example.com',
+		path: '/foo bar*'
+	});
+	assert.notEqual(parseMatchPattern('https://example.com/* '), null);
+	assert.notEqual(parseMatchPattern('https://example.com/foo bar*'), null);
 });
 
 test('invalid inputs never throw', () => {

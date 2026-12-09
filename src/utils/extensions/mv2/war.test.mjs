@@ -83,6 +83,75 @@ test('normalizedWarEntries: non-string items are dropped', () => {
 	);
 });
 
+test('normalizedWarEntries: extension_ids are preserved', () => {
+	assert.deepEqual(
+		normalizedWarEntries({
+			manifest_version: 3,
+			web_accessible_resources: [
+				{
+					resources: ['a.png'],
+					matches: ['<all_urls>'],
+					extension_ids: ['abcdefghijklmnop', 'qrstuvwxyzabcdef'],
+					use_dynamic_url: true
+				},
+				{ resources: ['b.png'], extension_ids: ['onlytheowner'] }
+			]
+		}),
+		[
+			{
+				resources: ['a.png'],
+				matches: ['<all_urls>'],
+				extension_ids: ['abcdefghijklmnop', 'qrstuvwxyzabcdef'],
+				use_dynamic_url: true
+			},
+			{ resources: ['b.png'], matches: [], extension_ids: ['onlytheowner'] }
+		]
+	);
+	// Non-string extension_ids items are dropped; a non-array is ignored.
+	assert.deepEqual(
+		normalizedWarEntries({
+			web_accessible_resources: [
+				{ resources: ['a.png'], matches: [], extension_ids: ['ok-id', 42, null] },
+				{ resources: ['b.png'], matches: ['<all_urls>'], extension_ids: 'not-an-array' }
+			]
+		}),
+		[
+			{ resources: ['a.png'], matches: [], extension_ids: ['ok-id'] },
+			{ resources: ['b.png'], matches: ['<all_urls>'] }
+		]
+	);
+});
+
+test('isWebAccessible: extension_ids grant the listed requester extension only', () => {
+	const ext = {
+		id: 'owner-extension',
+		manifest: {
+			manifest_version: 3,
+			web_accessible_resources: [
+				{ resources: ['a.png'], extension_ids: ['requester-extension'] }
+			]
+		}
+	};
+	assert.equal(
+		isWebAccessible(ext, 'a.png', 'chrome-extension://requester-extension/page.html'),
+		true
+	);
+	assert.equal(
+		isWebAccessible(ext, 'a.png', { requesterExtensionId: 'requester-extension' }),
+		true
+	);
+	assert.equal(
+		isWebAccessible(ext, 'a.png', 'chrome-extension://other-extension/page.html'),
+		false
+	);
+	assert.equal(isWebAccessible(ext, 'a.png', 'https://example.com/page'), false);
+	// The owner extension itself may access any listed resource.
+	assert.equal(
+		isWebAccessible(ext, 'a.png', 'chrome-extension://owner-extension/page.html'),
+		true
+	);
+});
+
 test('normalizedWarEntries: returned arrays are copies', () => {
 	const manifest = {
 		web_accessible_resources: ['a.png'],

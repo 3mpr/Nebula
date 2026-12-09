@@ -3,15 +3,22 @@
  *
  * In MV2, host patterns were declared inside `permissions` alongside API
  * permissions. An entry is a host pattern iff its trimmed value contains
- * '://' or is exactly '<all_urls>'; everything else is an API permission.
- * Entries are trimmed, non-string and blank entries are ignored, and each
- * bucket is deduped while preserving first-seen order.
+ * '://', is exactly '<all_urls>', is a bare wildcard-host form such as
+ * '*.example.com/*', or is a 'urn:*' pattern; everything else is an API
+ * permission. Entries are trimmed, non-string and blank entries are
+ * ignored, the `storage.session` alias is normalized to `storage`, and
+ * each bucket is deduped while preserving first-seen order.
  */
 
 const ALL_URLS = "<all_urls>";
 
 function isHostPattern(trimmed: string): boolean {
-	return trimmed.includes("://") || trimmed === ALL_URLS;
+	return (
+		trimmed.includes("://") ||
+		trimmed === ALL_URLS ||
+		trimmed.startsWith("*.") ||
+		/^urn:/i.test(trimmed)
+	);
 }
 
 function dedupedStrings(value: unknown): string[] {
@@ -37,8 +44,9 @@ export function splitPermissions(permissions: string[]): { api: string[]; hosts:
 	const seenHosts = new Set<string>();
 	for (const entry of permissions as unknown[]) {
 		if (typeof entry !== "string") continue;
-		const trimmed = entry.trim();
+		let trimmed = entry.trim();
 		if (trimmed === "") continue;
+		if (trimmed === "storage.session") trimmed = "storage";
 
 		if (isHostPattern(trimmed)) {
 			if (!seenHosts.has(trimmed)) {

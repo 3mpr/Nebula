@@ -52,7 +52,7 @@ const lang = getLangFromUrl(Astro.url);
         <input
           id="extensions-folder-input"
           type="file"
-          multiple
+          multiple=""
           class="sr-only"
           aria-label="Unpacked extension folder"
           tabindex="-1"
@@ -60,7 +60,7 @@ const lang = getLangFromUrl(Astro.url);
         <input
           id="extensions-files-input"
           type="file"
-          multiple
+          multiple=""
           class="sr-only"
           aria-label="Unpacked extension files"
           tabindex="-1"
@@ -68,7 +68,7 @@ const lang = getLangFromUrl(Astro.url);
         <p
           id="extensions-error"
           role="alert"
-          hidden
+          hidden=""
           class="mt-4 rounded-xl border border-red-500/50 bg-red-500/10 px-4 py-3 text-sm leading-6 text-red-500"
         ></p>
         <p
@@ -96,7 +96,7 @@ const lang = getLangFromUrl(Astro.url);
         ></div>
         <div
           id="extensions-empty"
-          hidden
+          hidden=""
           class="mt-5 w-full rounded-2xl border border-dashed border-border-color bg-navbar-color/60 px-6 py-10 text-center text-text-color"
         >
           <h3 class="text-xl font-semibold">No extensions installed yet</h3>
@@ -116,8 +116,10 @@ const lang = getLangFromUrl(Astro.url);
 <script>
   import { EventHandler } from "@utils/events";
   import { ExtensionError } from "../../utils/extensions/errors";
+  import type { ExtensionErrorCode } from "../../utils/extensions/errors";
   import { resolveExtensionIcon, fallbackExtensionIcon } from "../../utils/extensions/icons";
-  import { parseExtensionManifest } from "../../utils/extensions/manifest";
+  import { loadExtensionCatalogs } from "../../utils/extensions/locales";
+  import { manifestWarnings, parseExtensionManifest } from "../../utils/extensions/manifest";
   import * as permissionsModule from "../../utils/extensions/permissions";
   import {
     deleteExtension,
@@ -127,7 +129,11 @@ const lang = getLangFromUrl(Astro.url);
     saveExtension,
     setExtensionEnabled,
   } from "../../utils/extensions/store";
-  import { findManifestFile, readUnpackedFiles } from "../../utils/extensions/unpackedLoader";
+  import {
+    findManifestFile,
+    findMissingExtensionFiles,
+    readUnpackedFiles,
+  } from "../../utils/extensions/unpackedLoader";
   import type { ExtensionManifest, InstalledExtension } from "../../utils/extensions/types";
 
   const esc = (s: unknown) =>
@@ -137,8 +143,115 @@ const lang = getLangFromUrl(Astro.url);
         ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!,
     );
 
-  const errorMessage = (e: unknown): string =>
-    e instanceof Error && e.message ? e.message : "Something went wrong. Please try again.";
+  const MAX_DISPLAY_CHARS = 200;
+
+  const sanitizeDisplayText = (text: unknown): string => {
+    let out = String(text ?? "");
+    // Strip IDs and absolute filesystem paths / file URLs; keep short
+    // extension-relative paths (e.g. "background.js") in curated messages.
+    out = out.replace(
+      /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g,
+      "…",
+    );
+    out = out.replace(/file:\/\/[^\s"']+/gi, "…");
+    out = out.replace(/[A-Za-z]:\\[^\s"']+/g, "…");
+    out = out.replace(/(^|[\s"'`(])\/(?:[\w.\-]+\/)+[\w.\-]*/g, "$1…");
+    out = out.replace(/\s+/g, " ").trim();
+    if (out.length > MAX_DISPLAY_CHARS) out = `${out.slice(0, MAX_DISPLAY_CHARS - 1)}…`;
+    return out;
+  };
+
+  const CURATED_MESSAGES: Record<string, string> = {
+    "missing-manifest": "No manifest.json was found at the root of the unpacked extension. Choose the extension folder itself, then try again.",
+    "quota-exceeded": "Extension storage is full, so this extension could not be saved. Remove unused extensions or files, then try again.",
+    "storage-unavailable": "Extension storage is unavailable in this browser, so extensions cannot be saved or listed right now.",
+    "duplicate-extension": "An extension with the same ID is already installed.",
+    "not-found": "That extension could not be found. It may have been removed already.",
+    "unsupported-format": "That file type is not supported. Choose an unpacked extension folder (Manifest V2 or V3); zip files are not supported yet.",
+    "unsupported-api": "This extension uses a browser API that Superfission does not support yet.",
+  };
+
+  const errorMessage = (e: unknown): string => {
+    // Details go to the console, never raw engine/DOMException text to the UI.
+    console.error("[extensions] error", e);
+    if (e instanceof ExtensionError) {
+      switch (e.code) {
+        case "invalid-manifest": {
+          if (/not valid JSON/i.test(e.message)) {
+            return "The manifest is not valid JSON. Check manifest.json and try again.";
+          }
+          const detail = sanitizeDisplayText(e.message);
+          return detail || "The manifest is not valid. Check manifest.json and try again.";
+        }
+        case "mv2-unsupported":
+        case "invalid-match-pattern": {
+          const detail = sanitizeDisplayText(e.message);
+          return detail || "The manifest is not valid. Check manifest.json and try again.";
+        }
+        case "missing-file": {
+          const detail = sanitizeDisplayText(e.message);
+          if (detail) return detail;
+          return e.field
+            ? `A required file referenced by ${e.field} is missing. Add the file or fix manifest.json, then try again.`
+            : "A required extension file is missing. Add the file or fix manifest.json, then try again.";
+        }
+        case "missing-manifest":
+        case "quota-exceeded":
+        case "storage-unavailable":
+        case "duplicate-extension":
+        case "not-found":
+        case "unsupported-format":
+        case "unsupported-api":
+          return CURATED_MESSAGES[e.code] ?? "Something went wrong. Please try again.";
+        default: {
+          const detail = sanitizeDisplayText(e.message);
+          return detail || "Something went wrong. Please try again.";
+        }
+      }
+    }
+    const name = (e as { name?: unknown } | null)?.name;
+    const rawMessage =
+      e instanceof Error ? e.message : typeof e === "string" ? e : "";
+    if (
+      name === "QuotaExceededError" ||
+      (typeof rawMessage === "string" && /quota|storage.*full|exceeded.*storage/i.test(rawMessage))
+    ) {
+      return CURATED_MESSAGES["quota-exceeded"];
+    }
+    if (name === "SyntaxError" || e instanceof SyntaxError) {
+      return "The manifest is not valid JSON. Check manifest.json and try again.";
+    }
+    if (name === "NotFoundError") return CURATED_MESSAGES["not-found"];
+    return "Something went wrong. Please try again.";
+  };
+
+  const isExtensionError = (e: unknown): e is ExtensionError => e instanceof ExtensionError;
+
+  const wrapStoreError = (
+    e: unknown,
+    fallbackCode: ExtensionErrorCode = "storage-unavailable",
+    fallbackMessage = "Extension storage could not be read or written. Please try again.",
+  ): ExtensionError => {
+    if (e instanceof ExtensionError) return e;
+    const name = (e as { name?: unknown } | null)?.name;
+    const rawMessage = e instanceof Error ? e.message : typeof e === "string" ? e : "";
+    if (
+      name === "QuotaExceededError" ||
+      /quota|storage.*full|exceeded.*storage/i.test(rawMessage)
+    ) {
+      return new ExtensionError("quota-exceeded", CURATED_MESSAGES["quota-exceeded"], {
+        cause: e,
+      });
+    }
+    if (name === "SyntaxError" || e instanceof SyntaxError) {
+      return new ExtensionError(
+        "invalid-manifest",
+        "The manifest is not valid JSON. Check manifest.json and try again.",
+        { cause: e },
+      );
+    }
+    return new ExtensionError(fallbackCode, fallbackMessage, { cause: e });
+  };
 
   const generateId = (): string => {
     try {
@@ -155,11 +268,13 @@ const lang = getLangFromUrl(Astro.url);
 
   let pendingFiles: File[] = [];
   let rendered: InstalledExtension[] = [];
+  let busy = false;
 
   const init = async () => {
     const root = document.getElementById("extensions-page");
     if (!root || root.dataset.initialized) return;
-    root.dataset.initialized = "true";
+    // dataset.initialized is only set after a successful first render
+    // (and reset on failure below) so a failed first load can be retried.
 
     const folderInput = document.getElementById("extensions-folder-input") as HTMLInputElement;
     const filesInput = document.getElementById("extensions-files-input") as HTMLInputElement;
@@ -184,10 +299,17 @@ const lang = getLangFromUrl(Astro.url);
       errorBox.textContent = "";
       errorBox.hidden = true;
     };
-    const setBusy = (busy: boolean) => {
-      loadButton.disabled = busy;
-      selectFolderButton.disabled = busy;
-      selectFilesButton.disabled = busy;
+    const setBusy = (next: boolean) => {
+      busy = next;
+      loadButton.disabled = next;
+      selectFolderButton.disabled = next;
+      selectFilesButton.disabled = next;
+      reloadButton.disabled = next;
+      list
+        .querySelectorAll<HTMLButtonElement>("button[data-ext-action]")
+        .forEach((btn) => {
+          btn.disabled = next;
+        });
     };
 
     const permissionLabelsFor = (ext: InstalledExtension): string[] => {
@@ -292,54 +414,95 @@ const lang = getLangFromUrl(Astro.url);
 
     const iconMarkup = (ext: InstalledExtension, icon: string): string => {
       if (isIconUrl(icon)) {
-        return `<img data-ext-icon alt="" src="${esc(icon)}" class="h-12 w-12 shrink-0 rounded-xl border border-border-color bg-input object-contain p-1" />`;
+        return `<img data-ext-icon="" alt="" src="${esc(icon)}" class="h-12 w-12 shrink-0 rounded-xl border border-border-color bg-input object-contain p-1" />`;
       }
-      return `<span data-ext-icon-fallback aria-hidden="true" class="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-border-color bg-input text-xl font-bold text-navbar-text-color">${esc(icon.charAt(0).toUpperCase() || initialOf(ext.name))}</span>`;
+      return `<span data-ext-icon-fallback="" aria-hidden="true" class="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-border-color bg-input text-xl font-bold text-navbar-text-color">${esc(icon.charAt(0).toUpperCase() || initialOf(ext.name))}</span>`;
     };
 
-    const renderExtensions = async () => {
+    const lastErrorTextFor = (ext: InstalledExtension): string => {
+      const raw: unknown = (ext as unknown as { lastError?: unknown })?.lastError;
+      if (typeof raw === "string" && raw.trim()) return sanitizeDisplayText(raw);
+      if (raw && typeof raw === "object") {
+        const obj = raw as { message?: unknown; error?: unknown; code?: unknown };
+        if (typeof obj.message === "string" && obj.message.trim())
+          return sanitizeDisplayText(obj.message);
+        if (typeof obj.error === "string" && obj.error.trim())
+          return sanitizeDisplayText(obj.error);
+        if (
+          obj.error &&
+          typeof obj.error === "object" &&
+          typeof (obj.error as { message?: unknown }).message === "string"
+        )
+          return sanitizeDisplayText((obj.error as { message: string }).message);
+        if (typeof obj.code === "string" && obj.code.trim())
+          return sanitizeDisplayText(`Last error: ${obj.code}`);
+      }
+      return "";
+    };
+
+    const renderExtensions = async (): Promise<boolean> => {
       try {
         rendered = await listExtensions();
       } catch (e) {
         rendered = [];
-        showError(errorMessage(e));
+        empty.hidden = true;
+        list.innerHTML = "";
+        showError(errorMessage(wrapStoreError(e)));
+        status.textContent =
+          "Could not load the installed extensions list. Reload the page to try again.";
+        return false;
       }
       empty.hidden = rendered.length > 0;
       if (!rendered.length) {
         list.innerHTML = "";
-        return;
+        return true;
       }
       const cards: string[] = [];
       for (const ext of rendered) {
-        const manifest = (ext.manifest ?? {}) as ExtensionManifest;
-        const name = ext.name || manifest.name || "Unnamed extension";
-        const version = ext.version || manifest.version || "";
-        const description = ext.description || manifest.description || "";
-        const manifestAny = manifest as any;
-        const manifestVersionValue =
-          manifestAny?.manifest_version ?? (ext as any)?.manifestVersion ?? 3;
-        const mvLabel = manifestVersionValue === 2 ? "MV2" : "MV3";
-        const backgroundLabel = manifestAny?.background?.scripts?.length
-          ? "Background page"
-          : manifestAny?.background?.service_worker
-            ? "Service worker"
-            : "";
-        const actionKindLabel = manifestAny?.browser_action
-          ? "browser_action"
-          : manifestAny?.page_action
-            ? "page_action"
-            : manifestAny?.action
-              ? "action"
+        try {
+          const manifest = (ext.manifest ?? {}) as ExtensionManifest;
+          const name = ext.name || manifest.name || "Unnamed extension";
+          const version = ext.version || manifest.version || "";
+          const description = ext.description || manifest.description || "";
+          const manifestAny = manifest as any;
+          const manifestVersionValue =
+            manifestAny?.manifest_version ?? (ext as any)?.manifestVersion ?? 3;
+          const mvLabel = manifestVersionValue === 2 ? "MV2" : "MV3";
+          const backgroundLabel = manifestAny?.background?.scripts?.length
+            ? "Background page"
+            : manifestAny?.background?.service_worker
+              ? "Service worker"
               : "";
-        const labels = permissionLabelsFor(ext);
-        const icon = await iconFor(ext);
-        const chips = labels
-          .map(
-            (label) =>
-              `<span class="rounded-full bg-navbar-text-color/15 px-2.5 py-1 text-xs font-semibold text-navbar-text-color">${esc(label)}</span>`,
-          )
-          .join("");
-        cards.push(`<article data-ext-card="${esc(ext.id)}" class="flex min-w-0 gap-4 rounded-2xl border border-border-color bg-navbar-color p-5 shadow-lg shadow-black/10 ${ext.enabled ? "" : "opacity-60"}">
+          const actionKindLabel = manifestAny?.browser_action
+            ? "browser_action"
+            : manifestAny?.page_action
+              ? "page_action"
+              : manifestAny?.action
+                ? "action"
+                : "";
+          const nonEmptyString = (v: unknown): boolean =>
+            typeof v === "string" && v.trim().length > 0;
+          const hasPopup = Boolean(
+            nonEmptyString(manifestAny?.action?.default_popup) ||
+              nonEmptyString(manifestAny?.browser_action?.default_popup) ||
+              nonEmptyString(manifestAny?.page_action?.default_popup),
+          );
+          const hasOptions = Boolean(
+            nonEmptyString(manifestAny?.options_page) ||
+              nonEmptyString(manifestAny?.options_ui?.page),
+          );
+          const lastErrorText = lastErrorTextFor(ext);
+          const labels = permissionLabelsFor(ext);
+          const icon = await iconFor(ext);
+          const chips = labels
+            .map(
+              (label) =>
+                `<span class="rounded-full bg-navbar-text-color/15 px-2.5 py-1 text-xs font-semibold text-navbar-text-color">${esc(label)}</span>`,
+            )
+            .join("");
+          const cardButtonClass =
+            "inline-flex items-center justify-center rounded-xl border border-border-color bg-input px-4 py-2 text-sm font-semibold text-text-color transition-colors hover:bg-lighter focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color disabled:cursor-not-allowed disabled:opacity-50";
+          cards.push(`<article data-ext-card="${esc(ext.id)}" class="flex min-w-0 gap-4 rounded-2xl border border-border-color bg-navbar-color p-5 shadow-lg shadow-black/10 ${ext.enabled ? "" : "opacity-60"}">
           ${iconMarkup(ext, icon)}
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-start justify-between gap-2">
@@ -353,15 +516,33 @@ const lang = getLangFromUrl(Astro.url);
               ${actionKindLabel ? `<span data-ext-action-kind="${esc(actionKindLabel)}" class="rounded-full border border-border-color bg-input px-2.5 py-1 text-xs font-semibold text-text-color/75">${esc(actionKindLabel)}</span>` : ""}
             </div>
             ${description ? `<p class="mt-2 text-sm leading-6 text-text-color/75">${esc(description)}</p>` : ""}
+            ${lastErrorText ? `<p data-ext-last-error="" role="alert" class="mt-2 text-sm leading-6 text-red-500">${esc(lastErrorText)}</p>` : ""}
             ${chips ? `<div class="mt-3 flex flex-wrap gap-2">${chips}</div>` : ""}
             <div class="mt-4 flex flex-wrap gap-2">
-              <button type="button" data-ext-action="toggle" data-ext-id="${esc(ext.id)}" class="inline-flex items-center justify-center rounded-xl border border-border-color bg-input px-4 py-2 text-sm font-semibold text-text-color transition-colors hover:bg-lighter focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color">${ext.enabled ? "Disable" : "Enable"}</button>
-              <button type="button" data-ext-action="remove" data-ext-id="${esc(ext.id)}" class="inline-flex items-center justify-center rounded-xl border border-red-500/50 bg-red-500/10 px-4 py-2 text-sm font-semibold text-red-500 transition-colors hover:bg-red-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500">Remove</button>
+              ${hasPopup ? `<button type="button" data-ext-action="popup" data-ext-id="${esc(ext.id)}" class="${cardButtonClass}">Popup</button>` : ""}
+              ${hasOptions ? `<button type="button" data-ext-action="options" data-ext-id="${esc(ext.id)}" class="${cardButtonClass}">Options</button>` : ""}
+              <button type="button" data-ext-action="toggle" data-ext-id="${esc(ext.id)}" class="${cardButtonClass}">${ext.enabled ? "Disable" : "Enable"}</button>
+              <button type="button" data-ext-action="remove" data-ext-id="${esc(ext.id)}" class="inline-flex items-center justify-center rounded-xl border border-red-500/50 bg-red-500/10 px-4 py-2 text-sm font-semibold text-red-500 transition-colors hover:bg-red-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500 disabled:cursor-not-allowed disabled:opacity-50">Remove</button>
             </div>
           </div>
         </article>`);
+        } catch (cardError) {
+          // Per-card isolation: one bad card must not blank the whole list.
+          console.error("[extensions] could not render extension card", cardError);
+          cards.push(`<article data-ext-card="${esc(ext?.id ?? "")}" class="flex min-w-0 gap-4 rounded-2xl border border-border-color bg-navbar-color p-5 shadow-lg shadow-black/10">
+          <div class="min-w-0 flex-1">
+            <h3 class="min-w-0 break-words text-lg font-semibold leading-tight">${esc(ext?.name || "Unnamed extension")}</h3>
+            <p class="mt-2 text-sm leading-6 text-red-500">This extension could not be displayed.</p>
+            <div class="mt-4 flex flex-wrap gap-2">
+              <button type="button" data-ext-action="toggle" data-ext-id="${esc(ext?.id ?? "")}" class="inline-flex items-center justify-center rounded-xl border border-border-color bg-input px-4 py-2 text-sm font-semibold text-text-color transition-colors hover:bg-lighter focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color">${ext?.enabled ? "Disable" : "Enable"}</button>
+              <button type="button" data-ext-action="remove" data-ext-id="${esc(ext?.id ?? "")}" class="inline-flex items-center justify-center rounded-xl border border-red-500/50 bg-red-500/10 px-4 py-2 text-sm font-semibold text-red-500 transition-colors hover:bg-red-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500">Remove</button>
+            </div>
+          </div>
+        </article>`);
+        }
       }
       list.innerHTML = cards.join("");
+      if (busy) setBusy(true);
       // Swap any icon that fails to load for the letter fallback.
       list.querySelectorAll<HTMLImageElement>("img[data-ext-icon]").forEach((img) => {
         img.addEventListener("error", () => {
@@ -376,108 +557,433 @@ const lang = getLangFromUrl(Astro.url);
           img.replaceWith(span);
         });
       });
+      return true;
     };
 
+    let pickerStatusSnapshot: string | null = null;
     const onFilesChosen = (input: HTMLInputElement) => {
+      pickerStatusSnapshot = null;
       pendingFiles = Array.from(input.files ?? []);
       clearError();
       status.textContent = pendingFiles.length
         ? `${pendingFiles.length} file${pendingFiles.length === 1 ? "" : "s"} selected. Click “Load unpacked” to install.`
         : "No folder selected yet.";
     };
+    const restorePickerStatus = () => {
+      if (pickerStatusSnapshot !== null) {
+        status.textContent = pickerStatusSnapshot;
+        pickerStatusSnapshot = null;
+        return;
+      }
+      status.textContent = pendingFiles.length
+        ? `${pendingFiles.length} file${pendingFiles.length === 1 ? "" : "s"} selected. Click “Load unpacked” to install.`
+        : "No folder selected yet.";
+    };
+    const rememberStatusForPicker = () => {
+      pickerStatusSnapshot = status.textContent;
+    };
     folderInput.addEventListener("change", () => onFilesChosen(folderInput));
     filesInput.addEventListener("change", () => onFilesChosen(filesInput));
-    selectFolderButton.addEventListener("click", () => folderInput.click());
-    selectFilesButton.addEventListener("click", () => filesInput.click());
-    reloadButton.addEventListener("click", () => location.reload());
-
-    const parseManifest = async (text: string): Promise<ExtensionManifest> => {
-      const parse = parseExtensionManifest as (input: unknown) => unknown;
-      let parsed: unknown;
-      try {
-        parsed = parse(text);
-      } catch (e) {
-        if (e instanceof ExtensionError) throw e;
-        try {
-          parsed = parse(JSON.parse(text) as unknown);
-        } catch (second) {
-          if (second instanceof ExtensionError) throw second;
-          throw e;
-        }
-      }
-      const manifest = ((parsed as { manifest?: unknown } | null)?.manifest ?? parsed) as ExtensionManifest;
-      return manifest;
-    };
+    folderInput.addEventListener("cancel", restorePickerStatus);
+    filesInput.addEventListener("cancel", restorePickerStatus);
+    selectFolderButton.addEventListener("click", () => {
+      rememberStatusForPicker();
+      folderInput.click();
+    });
+    selectFilesButton.addEventListener("click", () => {
+      rememberStatusForPicker();
+      filesInput.click();
+    });
+    reloadButton.addEventListener("click", () => {
+      if (busy) return;
+      location.reload();
+    });
 
     loadButton.addEventListener("click", async () => {
+      if (busy) return;
       if (!pendingFiles.length) {
+        rememberStatusForPicker();
         folderInput.click();
         return;
       }
       clearError();
       setBusy(true);
       status.textContent = "Loading unpacked extension…";
+      let installedName = "";
+      let warningLines: string[] = [];
+      let installOk = false;
       try {
+        if (pendingFiles.length === 1 && /\.zip$/i.test(pendingFiles[0].name)) {
+          throw new ExtensionError(
+            "unsupported-format",
+            "Zip files are not supported yet. Choose an unpacked extension folder instead.",
+          );
+        }
         const files = await readUnpackedFiles(pendingFiles);
         const manifestText = await findManifestFile(files);
-        const manifest = await parseManifest(manifestText);
+        // Parse errors are rethrown as-is (ExtensionError from the parser).
+        const manifest = parseExtensionManifest(manifestText);
+
+        // Referenced-file validation at install, before anything is saved.
+        // Missing code/page files are fatal; missing icons and
+        // web-accessible resources (and any other non-code references)
+        // are non-fatal warnings shown in the status line.
+        type MissingRef = { field: string; path: string };
+        let missing: MissingRef[] = [];
+        try {
+          if (typeof findMissingExtensionFiles === "function") {
+            const result: unknown = findMissingExtensionFiles(files, manifest);
+            if (Array.isArray(result)) {
+              missing = result
+                .map((entry): MissingRef | null => {
+                  if (typeof entry === "string") return { field: "", path: entry };
+                  if (entry && typeof entry === "object") {
+                    const rec = entry as Record<string, unknown>;
+                    const field = rec.field ?? rec.fieldName ?? "";
+                    const path = rec.path ?? rec.file ?? "";
+                    return { field: String(field ?? ""), path: String(path ?? "") };
+                  }
+                  return null;
+                })
+                .filter((entry): entry is MissingRef => entry !== null);
+            }
+          }
+        } catch (validationError) {
+          if (isExtensionError(validationError)) throw validationError;
+          console.error("[extensions] referenced-file validation failed", validationError);
+          missing = [];
+        }
+        const isFatalMissing = (entry: MissingRef): boolean => {
+          const field = entry.field.toLowerCase();
+          if (/icon|web_accessible_resources/.test(field)) return false;
+          return /background|service_?worker|content_?scripts|default_popup|popup|options/.test(
+            field,
+          );
+        };
+        const fatalMissing = missing.filter(isFatalMissing);
+        if (fatalMissing.length > 0) {
+          const first = fatalMissing[0];
+          throw new ExtensionError(
+            "missing-file",
+            `Missing required file "${first.path}" referenced by "${first.field}". Add the file or fix manifest.json, then try again.`,
+            { field: first.field },
+          );
+        }
+        const missingWarnings = missing
+          .filter((entry) => !isFatalMissing(entry))
+          .map(
+            (entry) =>
+              `Missing optional file "${entry.path}" referenced by "${entry.field}".`,
+          );
+        // Icons and web-accessible resources are warnings only. The
+        // validator may already exclude them, so check them here too and
+        // dedupe against any such entries it did return.
+        {
+          const presentKeys = new Set(
+            [...files.keys()].map((key) =>
+              key.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase(),
+            ),
+          );
+          const isPresentRef = (ref: string): boolean =>
+            presentKeys.has(ref.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase());
+          const seenWarningRefs = new Set(
+            missing
+              .filter((entry) => !isFatalMissing(entry))
+              .map((entry) => `${entry.field}|${entry.path}`),
+          );
+          const addWarningRef = (field: string, ref: unknown) => {
+            if (typeof ref !== "string" || !ref.trim() || isPresentRef(ref)) return;
+            const key = `${field}|${ref}`;
+            if (seenWarningRefs.has(key)) return;
+            seenWarningRefs.add(key);
+            missingWarnings.push(
+              sanitizeDisplayText(
+                `Missing optional file "${ref}" referenced by "${field}".`,
+              ),
+            );
+          };
+          const manifestRecord = manifest as unknown as Record<string, any>;
+          if (manifestRecord.icons && typeof manifestRecord.icons === "object") {
+            for (const [size, ref] of Object.entries(manifestRecord.icons)) {
+              addWarningRef(`icons.${size}`, ref);
+            }
+          }
+          for (const actionField of ["action", "browser_action", "page_action"]) {
+            const iconRef = manifestRecord[actionField]?.default_icon;
+            if (typeof iconRef === "string") {
+              addWarningRef(`${actionField}.default_icon`, iconRef);
+            } else if (iconRef && typeof iconRef === "object") {
+              for (const [size, ref] of Object.entries(iconRef)) {
+                addWarningRef(`${actionField}.default_icon.${size}`, ref);
+              }
+            }
+          }
+          if (Array.isArray(manifestRecord.web_accessible_resources)) {
+            manifestRecord.web_accessible_resources.forEach((entry: unknown, i: number) => {
+              if (typeof entry === "string") {
+                addWarningRef(`web_accessible_resources[${i}]`, entry);
+              } else if (entry && typeof entry === "object") {
+                const resources = (entry as { resources?: unknown }).resources;
+                if (Array.isArray(resources)) {
+                  resources.forEach((ref, j) =>
+                    addWarningRef(`web_accessible_resources[${i}].resources[${j}]`, ref),
+                  );
+                }
+              }
+            });
+          }
+        }
+
+        let manifestWarningLines: string[] = [];
+        try {
+          if (typeof manifestWarnings === "function") {
+            manifestWarningLines = manifestWarnings(manifest)
+              .map((warning) => sanitizeDisplayText(warning))
+              .filter(Boolean);
+          }
+        } catch (warningError) {
+          console.error("[extensions] manifest warnings failed", warningError);
+        }
+        warningLines = [
+          ...manifestWarningLines,
+          ...missingWarnings.map((warning) => sanitizeDisplayText(warning)).filter(Boolean),
+        ];
+
+        // Localize name/description at install time (fallback: raw values).
+        const rawName = manifest.name || "Unnamed extension";
+        const rawDescription = manifest.description || "";
+        let displayName = rawName;
+        let displayDescription = rawDescription;
+        try {
+          const readText = async (path: string): Promise<string | null> => {
+            const normalized = path.replace(/^\.\//, "").replace(/\\/g, "/");
+            const direct = files.get(normalized) ?? files.get(path);
+            const blob =
+              direct ??
+              [...files.entries()].find(
+                ([key]) => key.replace(/\\/g, "/").toLowerCase() === normalized.toLowerCase(),
+              )?.[1];
+            if (!blob) return null;
+            try {
+              return await blob.text();
+            } catch {
+              return null;
+            }
+          };
+          const defaultLocale =
+            typeof (manifest as any).default_locale === "string"
+              ? ((manifest as any).default_locale as string)
+              : undefined;
+          const uiLocale = root.dataset.lang || "en_US";
+          const loadCatalogs = loadExtensionCatalogs as unknown as (
+            readText: (path: string) => Promise<string | null>,
+            defaultLocale: string | undefined,
+            uiLocale: string,
+          ) => Promise<{ messages?: unknown; localize?: unknown }>;
+          const catalogs = await loadCatalogs(readText, defaultLocale, uiLocale);
+          const resolveFromMessages = (value: string, messages: unknown): string => {
+            const match = /^__MSG_(.+)__$/.exec(value.trim());
+            if (!match || !messages || typeof messages !== "object") return value;
+            const entry = (messages as Record<string, unknown>)[match[1]];
+            if (typeof entry === "string") return entry;
+            if (
+              entry &&
+              typeof entry === "object" &&
+              typeof (entry as { message?: unknown }).message === "string"
+            )
+              return (entry as { message: string }).message;
+            return value;
+          };
+          if (typeof catalogs?.localize === "function") {
+            const localize = catalogs.localize as (value: string) => unknown;
+            const localizedName = localize(rawName);
+            if (typeof localizedName === "string" && localizedName.trim())
+              displayName = localizedName;
+            if (rawDescription) {
+              const localizedDescription = localize(rawDescription);
+              if (typeof localizedDescription === "string" && localizedDescription.trim())
+                displayDescription = localizedDescription;
+            }
+          } else if (catalogs && typeof catalogs === "object" && "messages" in catalogs) {
+            displayName = resolveFromMessages(rawName, catalogs.messages) || rawName;
+            if (rawDescription)
+              displayDescription =
+                resolveFromMessages(rawDescription, catalogs.messages) || rawDescription;
+          }
+        } catch (localizeError) {
+          console.error(
+            "[extensions] localization failed, using manifest name/description",
+            localizeError,
+          );
+          displayName = rawName;
+          displayDescription = rawDescription;
+        }
+        installedName = displayName;
+
         const id = generateId();
         const now = Date.now();
-        await saveExtension(
-          {
-            id,
-            name: manifest.name || "Unnamed extension",
-            version: manifest.version || "0.0.0",
-            description: manifest.description || "",
-            manifest,
-            manifestVersion: ((manifest as any).manifest_version ?? 3),
-            enabled: true,
-            createdAt: now,
-            updatedAt: now,
-          },
-          files,
-        );
-        await setExtensionEnabled(id, true);
+        try {
+          await saveExtension(
+            {
+              id,
+              name: displayName,
+              version: manifest.version || "0.0.0",
+              description: displayDescription,
+              manifest,
+              manifestVersion: ((manifest as any).manifest_version ?? 3),
+              enabled: true,
+              createdAt: now,
+              updatedAt: now,
+            },
+            files,
+          );
+        } catch (saveError) {
+          throw wrapStoreError(
+            saveError,
+            "storage-unavailable",
+            "This extension could not be saved. Extension storage may be unavailable or full.",
+          );
+        }
+        try {
+          await setExtensionEnabled(id, true);
+        } catch (enableError) {
+          throw wrapStoreError(enableError);
+        }
         pendingFiles = [];
         folderInput.value = "";
         filesInput.value = "";
-        status.textContent = `Installed “${manifest.name || "Unnamed extension"}”.`;
-        await renderExtensions();
+        installOk = true;
       } catch (e) {
-        // ExtensionError messages are shown as-is.
-        showError(errorMessage(e));
+        const wrapped = isExtensionError(e)
+          ? e
+          : wrapStoreError(
+              e,
+              "storage-unavailable",
+              "This extension could not be loaded. Please try again.",
+            );
+        console.error("[extensions] install failed", e);
+        showError(errorMessage(wrapped));
         status.textContent = "Could not load that extension. Fix the error above and try again.";
-      } finally {
-        setBusy(false);
+        folderInput.value = "";
+        filesInput.value = "";
       }
+      if (installOk) {
+        const shownWarnings = warningLines.slice(0, 3);
+        const extraWarnings = warningLines.length - shownWarnings.length;
+        const warningText = warningLines.length
+          ? ` Warning: ${shownWarnings.join(" ")}${extraWarnings > 0 ? ` (and ${extraWarnings} more warning${extraWarnings === 1 ? "" : "s"})` : ""}`
+          : "";
+        const installedStatus = `Installed “${installedName || "extension"}”.${warningText}`;
+        status.textContent = installedStatus;
+        try {
+          const renderedOk = await renderExtensions();
+          if (!renderedOk) {
+            clearError();
+            status.textContent = `Installed “${installedName || "extension"}”, but the installed list could not be refreshed. Reload the page to see it.`;
+          } else {
+            status.textContent = installedStatus;
+          }
+        } catch (renderError) {
+          // A render failure is not an install failure: status only.
+          console.error(
+            "[extensions] could not render installed list after install",
+            renderError,
+          );
+          clearError();
+          status.textContent = `Installed “${installedName || "extension"}”, but the installed list could not be displayed. Reload the page to see it.`;
+        }
+      }
+      setBusy(false);
     });
 
     list.addEventListener("click", async (event) => {
       const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-ext-action]");
-      if (!button) return;
+      if (!button || button.disabled) return;
       const id = button.getAttribute("data-ext-id") ?? "";
       const ext = rendered.find((e) => e.id === id);
       if (!id || !ext) return;
-      button.disabled = true;
+      const action = button.dataset.extAction ?? button.getAttribute("data-ext-action") ?? "";
+
+      if (action === "popup" || action === "options") {
+        const type =
+          action === "popup" ? "superfission-open-popup" : "superfission-open-options";
+        clearError();
+        try {
+          if (window.parent !== window) {
+            window.parent.postMessage({ type, extId: id }, location.origin);
+          } else {
+            const locale = root.dataset.lang || "en_US";
+            const param = action === "popup" ? "popup" : "options";
+            location.href = `/${locale}/browser/?url=${encodeURIComponent("sf://extensions")}&${param}=${encodeURIComponent(id)}`;
+          }
+        } catch (e) {
+          console.error("[extensions] could not open extension page", e);
+          showError(
+            errorMessage(
+              wrapStoreError(e, "storage-unavailable", "That extension page could not be opened."),
+            ),
+          );
+        }
+        return;
+      }
+
+      if (busy) return;
+      setBusy(true);
       clearError();
+      let reloading = false;
       try {
-        if (button.dataset.extAction === "toggle") {
-          await setExtensionEnabled(id, !ext.enabled);
+        if (action === "toggle") {
+          try {
+            await setExtensionEnabled(id, !ext.enabled);
+          } catch (e) {
+            throw wrapStoreError(e);
+          }
+          reloading = true;
           location.reload();
           return;
         }
-        if (button.dataset.extAction === "remove") {
-          await deleteExtension(id);
+        if (action === "remove") {
+          try {
+            await deleteExtension(id);
+          } catch (e) {
+            throw wrapStoreError(e);
+          }
           status.textContent = `Removed “${ext.name || "extension"}”.`;
-          await renderExtensions();
+          try {
+            const renderedOk = await renderExtensions();
+            if (!renderedOk) {
+              clearError();
+              status.textContent = `Removed “${ext.name || "extension"}”, but the installed list could not be refreshed. Reload the page to see it.`;
+            }
+          } catch (renderError) {
+            console.error("[extensions] could not render list after remove", renderError);
+            clearError();
+            status.textContent = `Removed “${ext.name || "extension"}”, but the installed list could not be displayed. Reload the page to see it.`;
+          }
         }
       } catch (e) {
-        showError(errorMessage(e));
-        button.disabled = false;
+        console.error("[extensions] extension action failed", e);
+        showError(errorMessage(isExtensionError(e) ? e : wrapStoreError(e)));
+      } finally {
+        if (!reloading) setBusy(false);
       }
     });
 
-    await renderExtensions();
+    try {
+      const initialOk = await renderExtensions();
+      if (initialOk) {
+        root.dataset.initialized = "true";
+      } else {
+        delete root.dataset.initialized;
+      }
+    } catch (initialError) {
+      console.error("[extensions] initial render failed", initialError);
+      delete root.dataset.initialized;
+      empty.hidden = true;
+      showError(errorMessage(wrapStoreError(initialError)));
+      status.textContent =
+        "Could not load the installed extensions list. Reload the page to try again.";
+    }
   };
 
   new EventHandler({

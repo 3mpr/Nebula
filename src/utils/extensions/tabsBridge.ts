@@ -4,24 +4,44 @@ export type WorkspaceTabInfo = {
   title: string;
   active: boolean;
   index: number;
+  windowId?: number;
+  status?: string;
+  pinned?: boolean;
+  discarded?: boolean;
+  selected?: boolean;
 };
 
-type TabsEventMessage = {
-  kind: 'tabs-event';
-  payload: {
-    name: string;
-    tab?: WorkspaceTabInfo;
-    activeInfo?: { tabId: number; windowId: number };
-  };
+export type TabRemoveInfo = {
+  windowId: number;
+  isWindowClosing: boolean;
 };
 
-type TabChangeInfo = {
+export type TabChangeInfo = {
   url?: string;
   title?: string;
   active?: boolean;
   index?: number;
   status?: string;
+  pinned?: boolean;
+  discarded?: boolean;
   [key: string]: unknown;
+};
+
+export type TabsEventMessage = {
+  kind?: 'tabs-event';
+  ns?: string;
+  extId?: string;
+  payload: {
+    name: string;
+    tab?: WorkspaceTabInfo;
+    tabId?: number;
+    windowId?: number;
+    changeInfo?: TabChangeInfo;
+    activeInfo?: { tabId: number; windowId: number };
+    removeInfo?: TabRemoveInfo;
+    ns?: string;
+    extId?: string;
+  };
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -48,15 +68,24 @@ function booleanValue(value: unknown): boolean | undefined {
   return undefined;
 }
 
-function normalizeTab(tab: unknown, changeInfo?: unknown): WorkspaceTabInfo {
+export function normalizeTab(tab: unknown, changeInfo?: unknown): WorkspaceTabInfo {
   const source = isRecord(tab) ? tab : {};
   const changes = isRecord(changeInfo) ? changeInfo : {};
+  const url = stringValue(changes.url) ?? stringValue(source.url) ?? '';
+  const exactStatus = stringValue(changes.status) ?? stringValue(source.status);
+  const discarded = booleanValue(changes.discarded) ?? booleanValue(source.discarded) ?? false;
+  const active = booleanValue(changes.active) ?? booleanValue(source.active) ?? false;
   return {
-    id: numberValue(source.id) ?? 0,
-    url: stringValue(changes.url) ?? stringValue(source.url) ?? '',
+    id: numberValue(source.id) ?? numberValue(changes.tabId) ?? numberValue(changes.id) ?? 0,
+    url,
     title: stringValue(changes.title) ?? stringValue(source.title) ?? '',
-    active: booleanValue(changes.active) ?? booleanValue(source.active) ?? false,
+    active,
     index: numberValue(changes.index) ?? numberValue(source.index) ?? 0,
+    windowId: numberValue(changes.windowId) ?? numberValue(source.windowId) ?? 1,
+    status: exactStatus ?? (discarded ? 'unloaded' : 'complete'),
+    pinned: booleanValue(changes.pinned) ?? booleanValue(source.pinned) ?? false,
+    discarded,
+    selected: booleanValue(changes.selected) ?? booleanValue(source.selected) ?? active,
   };
 }
 
@@ -78,46 +107,66 @@ export class TabsEventBridge {
   }
 
   onCreated(tab: Partial<WorkspaceTabInfo>): void {
-    emit(this.forward, { name: 'onCreated', tab: normalizeTab(tab) });
+    const normalized = normalizeTab(tab);
+    emit(this.forward, { name: 'created', tabId: normalized.id, tab: normalized });
   }
 
   onUpdated(tab: Partial<WorkspaceTabInfo>, changeInfo?: TabChangeInfo): void {
-    emit(this.forward, { name: 'onUpdated', tab: normalizeTab(tab, changeInfo) });
+    const normalized = normalizeTab(tab, changeInfo);
+    emit(this.forward, {
+      name: 'updated',
+      tabId: normalized.id,
+      changeInfo: {
+        ...(isRecord(changeInfo) ? changeInfo : {}),
+        status: stringValue(isRecord(changeInfo) ? changeInfo.status : undefined)
+          ?? normalized.status
+          ?? 'complete',
+        url: normalized.url,
+        title: normalized.title,
+      },
+      tab: normalized,
+    });
   }
 
-  onRemoved(
-    tabId: number,
-    removeInfo: { windowId: number; isWindowClosing: boolean },
-  ): void {
+  onRemoved(tabId: number, removeInfo: TabRemoveInfo): void {
     const resolvedTabId = numberValue(tabId) ?? 0;
-    const windowId = numberValue(isRecord(removeInfo) ? removeInfo.windowId : undefined) ?? 1;
+    const info: TabRemoveInfo = {
+      windowId: numberValue(isRecord(removeInfo) ? removeInfo.windowId : undefined) ?? 1,
+      isWindowClosing: booleanValue(isRecord(removeInfo) ? removeInfo.isWindowClosing : undefined) ?? false,
+    };
+    // Chrome's onRemoved carries only ids: no fabricated tab object.
     emit(this.forward, {
-      name: 'onRemoved',
-      tab: normalizeTab({ id: resolvedTabId }),
-      activeInfo: { tabId: resolvedTabId, windowId },
+      name: 'removed',
+      tabId: resolvedTabId,
+      windowId: info.windowId,
+      removeInfo: info,
     });
   }
 
   onActivated(tabId: number, windowId: number): void {
+    const resolvedTabId = numberValue(tabId) ?? 0;
+    const resolvedWindowId = numberValue(windowId) ?? 1;
     emit(this.forward, {
-      name: 'onActivated',
-      activeInfo: {
-        tabId: numberValue(tabId) ?? 0,
-        windowId: numberValue(windowId) ?? 1,
-      },
+      name: 'activated',
+      tabId: resolvedTabId,
+      windowId: resolvedWindowId,
+      activeInfo: { tabId: resolvedTabId, windowId: resolvedWindowId },
     });
   }
 }
 
-export function toChromeTab(info: WorkspaceTabInfo): Record<string, unknown> {
+export function toChromeTab(info: WorkspaceTabInfo | Partial<WorkspaceTabInfo>): Record<string, unknown> {
   const tab = normalizeTab(info);
   return {
     id: tab.id,
     url: tab.url,
     title: tab.title,
     active: tab.active,
+    selected: tab.selected ?? tab.active,
+    pinned: tab.pinned ?? false,
+    discarded: tab.discarded ?? false,
     index: tab.index,
-    windowId: 1,
-    status: 'complete',
+    windowId: tab.windowId ?? 1,
+    status: tab.status ?? (tab.discarded ? 'unloaded' : 'complete'),
   };
 }

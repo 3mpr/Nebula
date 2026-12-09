@@ -67,7 +67,10 @@ test('globMatch: matching is anchored to the full string', () => {
 		globMatch('https://example.com/*', 'https://example.com/'),
 		true
 	);
-	assert.equal(globMatch('https://example.com/*', 'https://example.com'), false);
+	// ...but the URL is canonicalized first: a bare host gains a
+	// trailing '/', so 'https://example.com' becomes
+	// 'https://example.com/' and matches.
+	assert.equal(globMatch('https://example.com/*', 'https://example.com'), true);
 	// A pattern without wildcard must match the whole URL, query included.
 	assert.equal(
 		globMatch('https://example.com/foo', 'https://example.com/foo?x=1'),
@@ -175,9 +178,17 @@ test('globMatch: characters other than * are literal, not regex', () => {
 		globMatch('https://example.com/foo?x=1', 'https://example.com/foo?x=12'),
 		false
 	);
-	// Other regex metacharacters are literal too.
-	const special = 'https://example.com/a+b(c)[d]$^{e}|f';
+	// Other regex metacharacters are literal too. The URL is
+	// canonicalized (new URL(url).href) before matching, so characters
+	// such as '^', '{' and '}' are percent-encoded in the test URL; the
+	// pattern must use that percent-encoded form to match itself.
+	const special = 'https://example.com/a+b(c)[d]$%5E%7Be%7D|f';
 	assert.equal(globMatch(special, special), true);
+	// The unencoded form does not match its own canonical href.
+	assert.equal(
+		globMatch('https://example.com/a+b(c)[d]$^{e}|f', 'https://example.com/a+b(c)[d]$^{e}|f'),
+		false
+	);
 	assert.equal(
 		globMatch(special, 'https://example.com/ab(c)[d]$^{e}|f'),
 		false
@@ -276,20 +287,37 @@ test('globMatch: invalid patterns and URLs are safe-false', () => {
 		false
 	);
 
-	const invalidUrls = [
-		'',
-		'   ',
-		'not a url',
-		'https://example.com/foo bar',
-		'https://example.com/foo\tbar',
-		'https://example.com\\foo',
-		`https://example.com/${String.fromCharCode(0)}bar`
-	];
+	const invalidUrls = ['', '   ', 'not a url'];
 	for (const url of invalidUrls) {
 		assert.doesNotThrow(() => globMatch('*', url));
 		assert.equal(globMatch('*', url), false, JSON.stringify(url));
 		assert.equal(globMatch('https://example.com/*', url), false);
 	}
+});
+
+test('globMatch: URLs are canonicalized before matching, so formerly-invalid characters match', () => {
+	// new URL(url).href percent-encodes spaces and NUL, strips tabs, and
+	// treats a backslash as a path separator; the canonical href has no
+	// invalid characters left, so even '*' matches these URLs.
+	for (const url of [
+		'https://example.com/foo bar',
+		'https://example.com/foo\tbar',
+		'https://example.com\\foo',
+		`https://example.com/${String.fromCharCode(0)}bar`
+	]) {
+		assert.equal(globMatch('*', url), true, JSON.stringify(url));
+	}
+	// The canonical forms are what the pattern is matched against.
+	assert.equal(globMatch('https://example.com/*', 'https://example.com/foo bar'), true);
+	assert.equal(globMatch('https://example.com/foo%20bar', 'https://example.com/foo bar'), true);
+	assert.equal(globMatch('https://example.com/foobar', 'https://example.com/foo\tbar'), true);
+	assert.equal(globMatch('https://example.com/foo', 'https://example.com\\foo'), true);
+	assert.equal(
+		globMatch('https://example.com/%00bar', `https://example.com/${String.fromCharCode(0)}bar`),
+		true
+	);
+	// A pattern containing those characters as authored is still invalid.
+	assert.equal(globMatch('https://example.com/foo bar*', 'https://example.com/foo barbaz'), false);
 });
 
 test('globMatch: junk inputs never throw', () => {

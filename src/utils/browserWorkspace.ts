@@ -14,6 +14,7 @@ import { SPACE_ORIGIN } from "astro:env/client";
 
 interface BrowserTab {
     id: string;
+    extId?: number;
     url: string;
     title: string;
     frame?: Frame;
@@ -22,6 +23,9 @@ interface BrowserTab {
     attempt: number;
     loading?: boolean;
     failed?: boolean;
+    pinned?: boolean;
+    discarded?: boolean;
+    blobUrl?: string;
     sfRoute?: string;
     agentRefs?: Map<number, Element>;
     agentFingerprints?: Map<number, string>;
@@ -48,8 +52,19 @@ interface ChromeTabLike {
     url: string;
     title: string;
     active: boolean;
+    selected: boolean;
+    pinned: boolean;
+    discarded: boolean;
     status: string;
 }
+
+type ExtensionFrameInfo = {
+    window: Window | null;
+    document: Document | null;
+    url: string;
+    frameWindow?: Window | null;
+    frameDocument?: Document | null;
+};
 
 interface ExtensionTabQueryInfo {
     id?: number | string;
@@ -68,12 +83,16 @@ interface ExtensionTabCreateProps {
     active?: boolean;
     index?: number;
     windowId?: number;
+    pinned?: boolean;
+    discarded?: boolean;
     [key: string]: unknown;
 }
 
 interface ExtensionTabUpdateProps {
     url?: string;
     active?: boolean;
+    pinned?: boolean;
+    discarded?: boolean;
     [key: string]: unknown;
 }
 
@@ -83,13 +102,28 @@ interface ExtensionHostLike {
     handleExtMessage?(
         msg: unknown,
         reply: (response: unknown) => void,
-        sourceDocument?: Document | null
+        sourceDocument?: Document | null,
+        opts?: {
+            senderHint?: { tabId?: number; url?: string; frameId?: number };
+            fallbackExtId?: string;
+            fromRegisteredFrame?: boolean;
+        }
     ): Promise<void>;
     applyContentScripts(tab: {
         url: string;
         frameWindow?: Window | null;
         frameDocument?: Document | null;
+        subFrames?: ExtensionFrameInfo[];
     }): Promise<void>;
+    executeInTab?(tabId: number, code: string, frameId?: number): Promise<unknown>;
+    insertCssInTab?(tabId: number, css: string[], frameId?: number, origin?: string): Promise<void>;
+    removeCssInTab?(tabId: number, css: string[], frameId?: number): Promise<void>;
+    registerExtFrame?(extId: string, win: Window, kind: "tab" | "popup" | "options", tabId?: number): void;
+    unregisterExtFrame?(win: Window): void;
+    broadcastTabsEvent?(payload: Record<string, unknown>): void;
+    dispatchActionClicked?(extId: string, tabInfo?: ChromeTabLike): Promise<boolean> | void;
+    extensionActionPopupFor?(extId: string, tabId?: number): string | undefined | null;
+    reload?(extId: string): Promise<void>;
 }
 
 // Internal Superfission addresses: sf://ai, sf://games, sf://catalog, …
@@ -181,6 +215,19 @@ export function defineBrowserWorkspace(): void {
         private extensionPopupExtId = "";
         private extensionPopupGeneration = 0;
         private extensionPopupAbort?: AbortController;
+        private nextExtTabId = 1;
+        private extensionHostReady = false;
+        private pendingExtensionTabs = new Set<BrowserTab>();
+        // Popup/embedded-options windows (srcdoc, origin "null") routed by
+        // workspace-local registration before the tab-frame check.
+        private popupFrames = new Map<Window, string>();
+        // chrome.tabs.sendMessage: envelopes posted into tab frames whose
+        // content-script replies are correlated here before host routing.
+        private pendingTabMessages = new Map<string, { resolve: (value: unknown) => void; reject: (err: Error) => void; sourceWin: Window; timer: ReturnType<typeof setTimeout> }>();
+        private tabMessageCounter = 0;
+        private extensionNames = new Map<string, string>();
+        private matchPatternFn?: (pattern: string, url: string) => boolean;
+        private scriptingModuleCache?: typeof import("./extensions/scripting");
         private agentDescribes = new Map<string, AgentDescribeBinding>();
 
         private element<T extends HTMLElement>(selector: string): T {
@@ -204,6 +251,8 @@ export function defineBrowserWorkspace(): void {
                 // Extension shutdown is best-effort; tabs are disposed below regardless.
             }
             this.extensionHost = undefined;
+            this.extensionHostReady = false;
+            this.pendingExtensionTabs.clear();
             try {
                 this.closeExtensionPopup();
             } catch {
@@ -348,6 +397,14 @@ export function defineBrowserWorkspace(): void {
             return this.tabs.find((tab) => tab.id === this.activeId);
         }
 
+        private broadcastTabsEvent(payload: Record<string, unknown>): void {
+            try {
+                this.extensionHost?.broadcastTabsEvent?.(payload);
+            } catch {
+                // Tabs-event fan-out is best-effort; browsing continues.
+            }
+        }
+
         private status(message: string): void {
             const status = this.querySelector<HTMLElement>("[data-status]");
             if (status) status.textContent = message;
@@ -360,15 +417,42 @@ export function defineBrowserWorkspace(): void {
             if (!navigator.onLine) this.status("You are offline. Saved bookmarks are available; web pages need a connection.");
         }
 
-        private newTab(): BrowserTab | undefined {
+        private newTab(
+            insertIndex?: number,
+            opts?: { pinned?: boolean; discarded?: boolean; url?: string },
+        ): BrowserTab | undefined {
             if (this.tabs.length >= MAX_TABS) {
                 this.status(`Up to ${MAX_TABS} tabs can be open. Close a tab to add another.`);
                 return;
             }
-            const tab: BrowserTab = { id: crypto.randomUUID(), title: "New tab", url: "", attempt: 0 };
-            this.tabs.push(tab);
+            const tab: BrowserTab = {
+                id: crypto.randomUUID(),
+                extId: this.nextExtTabId++,
+                title: "New tab",
+                url: opts?.url ?? "",
+                attempt: 0,
+                pinned: opts?.pinned ?? false,
+                discarded: opts?.discarded ?? false,
+            };
+            let index: number;
+            if (typeof insertIndex === "number" && Number.isFinite(insertIndex)) {
+                index = Math.max(0, Math.min(this.tabs.length, Math.trunc(insertIndex)));
+                this.tabs.splice(index, 0, tab);
+            } else {
+                this.tabs.push(tab);
+                index = this.tabs.length - 1;
+            }
+            this.broadcastTabsEvent({
+                name: "created",
+                tabId: tab.extId,
+                tab: this.extensionTabInfo(tab, index),
+            });
             this.select(tab.id);
-            this.element<HTMLInputElement>("[data-newtab-address]").value = "";
+            try {
+                this.element<HTMLInputElement>("[data-newtab-address]").value = "";
+            } catch {
+                // New-tab address field may not exist during early startup.
+            }
             return tab;
         }
 
@@ -383,6 +467,7 @@ export function defineBrowserWorkspace(): void {
         }
 
         private select(id: string): void {
+            const previousId = this.activeId;
             this.activeId = id;
             const active = this.active();
             for (const tab of this.tabs) {
@@ -401,6 +486,13 @@ export function defineBrowserWorkspace(): void {
             this.renderTabs();
             this.scrollSelectedTabIntoView();
             this.updateBookmark();
+            if (previousId !== id && active?.extId !== undefined) {
+                this.broadcastTabsEvent({
+                    name: "activated",
+                    tabId: active.extId,
+                    activeInfo: { tabId: active.extId, windowId: 1 },
+                });
+            }
         }
 
         private renderTabs(): void {
@@ -616,6 +708,14 @@ export function defineBrowserWorkspace(): void {
                 }
                 target.url = url;
                 target.title = new URL(url).hostname;
+                if (target.extId !== undefined) {
+                    this.broadcastTabsEvent({
+                        name: "updated",
+                        tabId: target.extId,
+                        changeInfo: { status: "loading", url: target.url, title: target.title },
+                        tab: this.extensionTabInfo(target, this.tabs.indexOf(target)),
+                    });
+                }
                 target.frame!.go(url);
                 this.record(target);
                 this.select(this.activeId);
@@ -790,6 +890,14 @@ export function defineBrowserWorkspace(): void {
                         this.renderTabs();
                         this.updateBookmark();
                         this.persist();
+                        if (tab.extId !== undefined) {
+                            this.broadcastTabsEvent({
+                                name: "updated",
+                                tabId: tab.extId,
+                                changeInfo: { status: "complete", url: tab.url, title: tab.title },
+                                tab: this.extensionTabInfo(tab, this.tabs.indexOf(tab)),
+                            });
+                        }
                     }
                 } catch {
                     // Framed documents that are not readable keep their tab title.
@@ -819,6 +927,14 @@ export function defineBrowserWorkspace(): void {
                 this.renderTabs();
                 if (this.active() === tab) this.updateSiteIcon(tab);
                 this.updateBookmark();
+                if (tab.extId !== undefined) {
+                    this.broadcastTabsEvent({
+                        name: "updated",
+                        tabId: tab.extId,
+                        changeInfo: { status: "complete", url: tab.url, title: tab.title },
+                        tab: this.extensionTabInfo(tab, this.tabs.indexOf(tab)),
+                    });
+                }
                 if (changedUrl) {
                     this.record(tab);
                     this.applyExtensionContentScripts(tab);
@@ -1200,51 +1316,259 @@ export function defineBrowserWorkspace(): void {
                     updateTab: async (id: number, props: ExtensionTabUpdateProps): Promise<ChromeTabLike | undefined> => this.extensionUpdateTab(id, props ?? {}),
                     removeTab: async (id: number): Promise<void> => { this.extensionRemoveTab(id); },
                     openPopup: (extId: string): void => { void this.extensionOpenPopup(extId); },
-                    executeInTab: async (tabId: number, code: string): Promise<unknown> => this.extensionExecuteInTab(tabId, code),
-                    insertCssInTab: async (tabId: number, css: string[]): Promise<void> => this.extensionInsertCssInTab(tabId, css),
-                });
+                    openOptionsPage: (extId: string): void => { void this.openExtensionOptions(extId); },
+                    confirmPermissions: async (extId: string, permissions: string[], hostPatterns: string[]): Promise<boolean> =>
+                        this.extensionConfirmPermissions(extId, permissions, hostPatterns),
+                    uiLocale: /(?:^|\/)jp(?:\/|$)/.test(window.location.pathname) ? "ja" : "en",
+                    executeInTab: async (tabId: number, code: string, frameId?: number): Promise<unknown> =>
+                        this.extensionExecuteInTab(tabId, code, frameId),
+                    insertCssInTab: async (tabId: number, css: string[], frameId?: number, origin?: string): Promise<void> =>
+                        this.extensionInsertCssInTab(tabId, css, frameId, origin),
+                    removeCssInTab: async (tabId: number, css: string[], frameId?: number): Promise<void> =>
+                        this.extensionRemoveCssInTab(tabId, css, frameId),
+                    sendMessageToTab: async (tabId: number, message: unknown, frameId?: number, extId?: string): Promise<unknown> =>
+                        this.extensionSendMessageToTab(tabId, message, frameId, extId),
+                } as ConstructorParameters<typeof ExtensionHost>[0]);
                 if (!this.current(signal)) {
                     try { host.dispose(); } catch {}
                     return;
                 }
-                this.extensionHost = host;
+                this.extensionHost = host as ExtensionHostLike;
                 // Content-script chrome.* calls arrive as window messages
-                // from proxied tab documents; route them to the host, which
-                // validates the sender against scripts it injected.
+                // from proxied tab documents (any descendant frame) and from
+                // registered popup/options windows; route them to the host,
+                // which validates the sender.
                 window.addEventListener("message", (event) => {
-                    const data = event.data as { ns?: unknown; extId?: unknown } | null;
-                    if (!event.isTrusted) return;
-                    if (!data || data.ns !== "superfission-ext" || typeof data.extId !== "string") return;
-                    if (event.origin !== window.location.origin) return;
-                    const tab = this.tabs.find((item) => item.iframe?.contentWindow === event.source);
-                    if (!tab?.iframe) return;
-                    void host.handleExtMessage?.(data, (reply) => {
-                        try { (event.source as Window).postMessage(reply, window.location.origin); } catch {}
-                    }, tab.iframe.contentDocument ?? undefined);
+                    this.handleExtensionMessage(event, host as ExtensionHostLike);
                 }, { signal });
                 await host.start();
+                if (!this.current(signal)) return;
+                this.extensionHostReady = true;
+                // Flush navigations that queued content scripts during boot,
+                // then apply to every current proxied tab frame.
+                const pending = [...this.pendingExtensionTabs];
+                this.pendingExtensionTabs.clear();
+                const toApply = new Set<BrowserTab>([
+                    ...pending,
+                    ...this.tabs.filter((tab) => tab.frame && tab.iframe),
+                ]);
+                for (const tab of toApply) {
+                    if (this.tabs.includes(tab)) this.applyExtensionContentScripts(tab);
+                }
+                await this.renderExtensionToolbarButtons();
+                if (!this.current(signal)) return;
+                // Deep links: ?popup=<extId> / ?options=<extId> open after the
+                // host is ready.
+                const params = new URLSearchParams(window.location.search);
+                const popupExtId = params.get("popup");
+                if (popupExtId) void this.extensionOpenPopup(popupExtId);
+                const optionsExtId = params.get("options");
+                if (optionsExtId) void this.openExtensionOptions(optionsExtId);
             } catch {
                 // A missing or unavailable extension runtime must not break browsing.
+                this.extensionHostReady = false;
             }
         }
 
+        private handleExtensionMessage(event: MessageEvent, host: ExtensionHostLike): void {
+            try {
+                if (!event.isTrusted) return;
+                const data = event.data as { ns?: unknown; extId?: unknown; type?: unknown; kind?: unknown; id?: unknown; responseFor?: unknown; payload?: unknown; ok?: unknown; error?: unknown } | null;
+                if (!data || typeof data !== "object") return;
+                // tabs.sendMessage replies from content scripts correlate here.
+                if (data.kind === "reply") {
+                    const key = String(data.responseFor ?? data.id ?? "");
+                    const pending = this.pendingTabMessages.get(key);
+                    if (pending && event.source === pending.sourceWin) {
+                        this.pendingTabMessages.delete(key);
+                        clearTimeout(pending.timer);
+                        if (data.ok === false || (data.error && typeof data.error === "string")) {
+                            pending.reject(new Error(data.error as string));
+                        } else {
+                            pending.resolve(data.payload);
+                        }
+                        return;
+                    }
+                }
+                // Workspace-level messages from the embedded extensions page.
+                if (data.type === "superfission-open-popup" || data.type === "superfission-open-options") {
+                    if (event.origin !== window.location.origin) return;
+                    if (typeof data.extId !== "string" || !data.extId) return;
+                    if (data.type === "superfission-open-popup") void this.extensionOpenPopup(data.extId);
+                    else void this.openExtensionOptions(data.extId);
+                    return;
+                }
+                if (data.ns !== "superfission-ext" || typeof data.extId !== "string") return;
+                const sourceWin = event.source as Window | null;
+                if (!sourceWin) return;
+                // (b) Registered popup/options windows first: sandboxed srcdoc
+                // frames have origin "null" and are not tab frames.
+                const registeredExtId = this.popupFrames.get(sourceWin);
+                if (registeredExtId) {
+                    if (event.origin !== "null" && event.origin !== window.location.origin) return;
+                    if (data.extId !== registeredExtId) return;
+                    void host.handleExtMessage?.(data, (reply) => {
+                        try { sourceWin.postMessage(reply, "*"); } catch {}
+                    }, null, { fallbackExtId: registeredExtId, fromRegisteredFrame: true });
+                    return;
+                }
+                // (a) Any tab iframe or descendant frame of one.
+                if (event.origin !== window.location.origin) return;
+                const seen = new Set<Window>();
+                let hit: { tab: BrowserTab; url: string; frameId: number; document: Document | null } | undefined;
+                for (const tab of this.tabs) {
+                    for (const [frameIndex, frame] of this.enumerateFrames(tab).entries()) {
+                        if (!frame.window || seen.has(frame.window)) continue;
+                        seen.add(frame.window);
+                        if (frame.window === sourceWin) {
+                            hit = { tab, url: frame.url, frameId: frameIndex, document: frame.document };
+                            break;
+                        }
+                    }
+                    if (hit) break;
+                }
+                if (!hit?.tab.iframe) return;
+                try {
+                    host.registerExtFrame?.(data.extId, sourceWin, "tab", hit.tab.extId);
+                } catch {}
+                void host.handleExtMessage?.(data, (reply) => {
+                    try { sourceWin.postMessage(reply, window.location.origin); } catch {}
+                }, hit.document ?? undefined, {
+                    senderHint: { tabId: hit.tab.extId, url: hit.url, frameId: hit.frameId },
+                });
+            } catch {
+                // Message routing failures must not break browsing.
+            }
+        }
+
+        private async extensionSendMessageToTab(tabId: number, message: unknown, frameId?: number, extId?: string): Promise<unknown> {
+            const resolved = this.extensionTabById(tabId);
+            if (!resolved) throw new Error(`No tab with id: ${tabId}.`);
+            const frames = this.enumerateFrames(resolved.tab);
+            const frame = frames[frameId ?? 0];
+            const win = frame?.window;
+            if (!win) throw new Error("Receiving end does not exist.");
+            const id = `sf-tabmsg-${++this.tabMessageCounter}`;
+            return new Promise<unknown>((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    this.pendingTabMessages.delete(id);
+                    reject(new Error("Receiving end does not exist."));
+                }, 10000);
+                this.pendingTabMessages.set(id, { resolve, reject, sourceWin: win, timer });
+                try {
+                    win.postMessage({
+                        ns: "superfission-ext",
+                        extId: extId ?? "",
+                        kind: "runtime-message",
+                        id,
+                        payload: { message, sender: { id: extId ?? "" } },
+                    }, window.location.origin);
+                } catch {
+                    this.pendingTabMessages.delete(id);
+                    clearTimeout(timer);
+                    reject(new Error("Receiving end does not exist."));
+                }
+            });
+        }
+
         private extensionTabInfo(tab: BrowserTab, index: number): ChromeTabLike {
-            // v1 uses the tab's position (+1) as its numeric extension id.
+            const active = tab.id === this.activeId;
             return {
-                id: index + 1,
+                id: tab.extId ?? index + 1,
                 windowId: 1,
                 index,
                 url: tab.url,
                 title: tab.title,
-                active: tab.id === this.activeId,
-                status: tab.loading ? "loading" : tab.failed ? "error" : "complete",
+                active,
+                selected: active,
+                pinned: tab.pinned ?? false,
+                discarded: tab.discarded ?? false,
+                status: tab.discarded ? "unloaded" : tab.loading ? "loading" : tab.failed ? "error" : "complete",
             };
         }
 
         private extensionTabById(id: number | string): { tab: BrowserTab; index: number } | undefined {
             const numeric = typeof id === "string" ? Number(id) : id;
-            if (!Number.isInteger(numeric) || numeric < 1 || numeric > this.tabs.length) return undefined;
-            return { tab: this.tabs[numeric - 1], index: numeric - 1 };
+            if (!Number.isInteger(numeric)) return undefined;
+            const index = this.tabs.findIndex((tab) => tab.extId === numeric);
+            if (index < 0) return undefined;
+            return { tab: this.tabs[index], index };
+        }
+
+        private subFrameUrl(tab: BrowserTab, el: HTMLIFrameElement, win: Window): string {
+            let src = "";
+            try { src = el.getAttribute("src") ?? ""; } catch {}
+            try {
+                const location = new URL(win.location.href);
+                const prefix = tab.frame?.prefix;
+                if (prefix && location.origin === window.location.origin && location.pathname.startsWith(prefix)) {
+                    try {
+                        const decoded = tab.frame!.controller.config.codec.decode(location.pathname.slice(prefix.length)) + location.search + location.hash;
+                        return webUrl(decoded) ?? decoded;
+                    } catch {}
+                }
+                if (location.href) return location.href;
+            } catch {}
+            if (src) {
+                const prefix = tab.frame?.prefix;
+                if (prefix && src.includes(prefix)) {
+                    try {
+                        const resolved = new URL(src, window.location.href);
+                        const decoded = tab.frame!.controller.config.codec.decode(resolved.pathname.slice(prefix.length)) + resolved.search + resolved.hash;
+                        return webUrl(decoded) ?? decoded;
+                    } catch {}
+                }
+                return src;
+            }
+            return "";
+        }
+
+        // Top frame (index 0) plus recursive same-origin subframes in
+        // breadth-first document order; cross-origin frames are skipped.
+        private enumerateFrames(tab: BrowserTab): ExtensionFrameInfo[] {
+            const frames: ExtensionFrameInfo[] = [];
+            if (!tab.iframe) return frames;
+            let topWin: Window | null = null;
+            let topDoc: Document | null = null;
+            try { topWin = tab.iframe.contentWindow; } catch { topWin = null; }
+            try { topDoc = tab.iframe.contentDocument; } catch { topDoc = null; }
+            if (!topWin) return frames;
+            frames.push({
+                window: topWin,
+                document: topDoc,
+                url: tab.url,
+                frameWindow: topWin,
+                frameDocument: topDoc,
+            });
+            const visited = new Set<Window>([topWin]);
+            const walk = (doc: Document | null): void => {
+                if (!doc) return;
+                let subframes: NodeListOf<HTMLIFrameElement>;
+                try {
+                    subframes = doc.querySelectorAll<HTMLIFrameElement>("iframe");
+                } catch {
+                    return;
+                }
+                for (const el of Array.from(subframes)) {
+                    let win: Window | null = null;
+                    let childDoc: Document | null = null;
+                    try { win = el.contentWindow; } catch { win = null; }
+                    if (!win || visited.has(win)) continue;
+                    visited.add(win);
+                    try { childDoc = el.contentDocument; } catch { childDoc = null; }
+                    if (!childDoc) continue;
+                    frames.push({
+                        window: win,
+                        document: childDoc,
+                        url: this.subFrameUrl(tab, el, win),
+                        frameWindow: win,
+                        frameDocument: childDoc,
+                    });
+                    walk(childDoc);
+                }
+            };
+            walk(topDoc);
+            return frames;
         }
 
         private extensionPatternMatches(value: string, pattern: string, caseInsensitive: boolean): boolean {
@@ -1255,44 +1579,110 @@ export function defineBrowserWorkspace(): void {
             return new RegExp(`^${source}$`, caseInsensitive ? "i" : "").test(value);
         }
 
-        private extensionQueryTabs(info: ExtensionTabQueryInfo): ChromeTabLike[] {
-            if (info.id !== undefined) {
-                const found = this.extensionTabById(info.id);
+        private async loadMatchPattern(): Promise<((pattern: string, url: string) => boolean) | undefined> {
+            if (this.matchPatternFn) return this.matchPatternFn;
+            try {
+                const mod = await import("./extensions/matchPattern");
+                if (typeof mod.matchPattern === "function") {
+                    this.matchPatternFn = mod.matchPattern;
+                    return this.matchPatternFn;
+                }
+            } catch {
+                // Fall back to the local glob matcher below.
+            }
+            return undefined;
+        }
+
+        private async extensionQueryTabs(info: ExtensionTabQueryInfo): Promise<ChromeTabLike[]> {
+            const query = info ?? {};
+            // tabs.get() shortcut: only when id is the sole query key.
+            if (query.id !== undefined && Object.keys(query).length === 1) {
+                const found = this.extensionTabById(query.id);
                 return found ? [this.extensionTabInfo(found.tab, found.index)] : [];
             }
-            if (info.currentWindow === false) return [];
-            if (typeof info.windowId === "number" && info.windowId !== 1) return [];
+            if (query.currentWindow === false) return [];
+            if (typeof query.windowId === "number" && query.windowId !== 1) return [];
             let tabs = this.tabs.map((tab, index) => this.extensionTabInfo(tab, index));
-            if (typeof info.active === "boolean") tabs = tabs.filter((tab) => tab.active === info.active);
-            if (typeof info.index === "number") tabs = tabs.filter((tab) => tab.index === info.index);
-            if (typeof info.status === "string" && info.status) tabs = tabs.filter((tab) => tab.status === info.status);
-            if (typeof info.title === "string" && info.title) tabs = tabs.filter((tab) => this.extensionPatternMatches(tab.title, info.title as string, true));
-            if (info.url !== undefined) {
-                const patterns = Array.isArray(info.url) ? info.url : [info.url];
-                tabs = tabs.filter((tab) => patterns.some((pattern) => typeof pattern === "string" && this.extensionPatternMatches(tab.url, pattern, false)));
+            if (query.id !== undefined) {
+                const numeric = typeof query.id === "string" ? Number(query.id) : query.id;
+                tabs = tabs.filter((tab) => tab.id === numeric);
+            }
+            if (typeof query.active === "boolean") tabs = tabs.filter((tab) => tab.active === query.active);
+            if (typeof query.highlighted === "boolean") tabs = tabs.filter((tab) => tab.active === query.highlighted);
+            if (typeof query.selected === "boolean") tabs = tabs.filter((tab) => tab.active === query.selected);
+            if (query.lastFocusedWindow === true) tabs = tabs.filter((tab) => tab.active);
+            if (typeof query.pinned === "boolean") tabs = tabs.filter((tab) => tab.pinned === query.pinned);
+            if (typeof query.discarded === "boolean") tabs = tabs.filter((tab) => tab.discarded === query.discarded);
+            if (typeof query.index === "number") tabs = tabs.filter((tab) => tab.index === query.index);
+            if (typeof query.status === "string" && query.status) tabs = tabs.filter((tab) => tab.status === query.status);
+            if (typeof query.title === "string" && query.title) {
+                const titlePattern = query.title as string;
+                tabs = tabs.filter((tab) => titlePattern.includes("*")
+                    ? this.extensionPatternMatches(tab.title, titlePattern, true)
+                    : tab.title.toLocaleLowerCase().includes(titlePattern.toLocaleLowerCase()));
+            }
+            if (query.url !== undefined) {
+                const patterns = (Array.isArray(query.url) ? query.url : [query.url])
+                    .filter((pattern): pattern is string => typeof pattern === "string");
+                const matcher = await this.loadMatchPattern();
+                tabs = tabs.filter((tab) => patterns.some((pattern) => {
+                    if (matcher) {
+                        try { return matcher(pattern, tab.url); } catch { return false; }
+                    }
+                    return this.extensionPatternMatches(tab.url, pattern, false);
+                }));
             }
             return tabs;
         }
 
-        private extensionCreateTab(props: ExtensionTabCreateProps): ChromeTabLike | undefined {
+        private extensionValidateUrl(url: unknown): string | undefined {
+            if (url === undefined || url === null || url === "") return undefined;
+            if (typeof url !== "string") throw new Error(`Invalid url: ${String(url)}`);
+            if (url === "about:blank") return url;
+            if (!webUrl(url)) throw new Error(`Invalid url: ${url}`);
+            return url;
+        }
+
+        private async extensionCreateTab(props: ExtensionTabCreateProps): Promise<ChromeTabLike | undefined> {
             if (!this.isConnected) return undefined;
+            if (this.tabs.length >= MAX_TABS) throw new Error("Maximum tabs exceeded.");
+            const rawUrl = this.extensionValidateUrl(props?.url);
+            const discarded = props?.discarded === true;
+            const aboutBlank = rawUrl === "about:blank";
             const previousId = this.activeId;
-            const tab = this.newTab();
-            if (!tab) return undefined;
-            if (props.url) void this.navigate(props.url, tab);
-            if (props.active === false && previousId && this.tabs.some((item) => item.id === previousId)) {
+            const tab = this.newTab(props?.index, {
+                pinned: props?.pinned === true,
+                discarded,
+                url: discarded ? (rawUrl ?? "") : aboutBlank ? "about:blank" : "",
+            });
+            if (!tab) throw new Error("Maximum tabs exceeded.");
+            if (!discarded && !aboutBlank && rawUrl) {
+                await this.navigate(rawUrl, tab);
+            }
+            if (props?.active === false && previousId && this.tabs.some((item) => item.id === previousId)) {
                 this.select(previousId);
             }
             return this.extensionTabInfo(tab, this.tabs.indexOf(tab));
         }
 
-        private extensionUpdateTab(id: number, props: ExtensionTabUpdateProps): ChromeTabLike | undefined {
-            if (!this.isConnected) return undefined;
+        private async extensionUpdateTab(id: number, props: ExtensionTabUpdateProps): Promise<ChromeTabLike | undefined> {
             const found = this.extensionTabById(id);
-            if (!found) return undefined;
-            if (props.active) this.select(found.tab.id);
-            if (props.url) void this.navigate(props.url, found.tab);
-            return this.extensionTabInfo(found.tab, found.index);
+            if (!found) throw new Error(`No tab with id: ${id}.`);
+            if (!this.isConnected) return undefined;
+            if (typeof props?.pinned === "boolean") found.tab.pinned = props.pinned;
+            if (typeof props?.discarded === "boolean") found.tab.discarded = props.discarded;
+            const rawUrl = props?.url !== undefined ? this.extensionValidateUrl(props.url) : undefined;
+            if (props?.active) this.select(found.tab.id);
+            if (rawUrl === "about:blank") {
+                found.tab.url = "about:blank";
+                found.tab.loading = false;
+                this.renderTabs();
+            } else if (rawUrl && !found.tab.discarded) {
+                await this.navigate(rawUrl, found.tab);
+            } else if (rawUrl && found.tab.discarded) {
+                found.tab.url = rawUrl;
+            }
+            return this.extensionTabInfo(found.tab, this.tabs.indexOf(found.tab));
         }
 
         private extensionRemoveTab(id: number): void {
@@ -1307,8 +1697,14 @@ export function defineBrowserWorkspace(): void {
         }
 
         private closeExtensionPopup(): void {
+            const hadPopup = !!this.extensionPopup || this.popupFrames.size > 0;
             this.extensionPopupGeneration++;
             this.extensionPopupExtId = "";
+            // Unregister popup and embedded-options frames hosted in the panel.
+            for (const win of [...this.popupFrames.keys()]) {
+                try { this.extensionHost?.unregisterExtFrame?.(win); } catch {}
+            }
+            this.popupFrames.clear();
             try {
                 this.extensionPopupAbort?.abort();
             } catch {
@@ -1321,6 +1717,28 @@ export function defineBrowserWorkspace(): void {
                 // Panel teardown is best-effort.
             }
             this.extensionPopup = undefined;
+            if (hadPopup) void this.renderExtensionToolbarButtons();
+        }
+
+        private async registerPanelFrame(
+            panel: HTMLElement,
+            extId: string,
+            kind: "popup" | "options",
+        ): Promise<void> {
+            for (let attempt = 0; attempt < 5; attempt++) {
+                try {
+                    if (!panel.isConnected || this.extensionPopup !== panel) return;
+                    const iframe = panel.querySelector<HTMLIFrameElement>("iframe");
+                    let win: Window | null = null;
+                    try { win = iframe?.contentWindow ?? null; } catch { win = null; }
+                    if (win) {
+                        if (!this.popupFrames.has(win)) this.popupFrames.set(win, extId);
+                        try { this.extensionHost?.registerExtFrame?.(extId, win, kind); } catch {}
+                        return;
+                    }
+                } catch {}
+                await new Promise((resolve) => { setTimeout(resolve, 100); });
+            }
         }
 
         private ensureExtensionPopupPanel(): HTMLElement {
@@ -1384,7 +1802,7 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
-        private async extensionOpenPopup(extId: string): Promise<void> {
+        private async extensionOpenPopup(extId: string, popupOverride?: string): Promise<void> {
             let panel: HTMLElement | undefined;
             let generation = -1;
             try {
@@ -1421,7 +1839,14 @@ export function defineBrowserWorkspace(): void {
                         };
                         const title = candidate.manifest?.action?.default_title ?? candidate.name ?? candidate.manifest?.name;
                         if (typeof title === "string" && title.trim()) popupTitle = title;
-                        rendered = await renderExtensionPopup(body, ext);
+                        if (popupOverride) {
+                            // popup.ts honors opts.popupOverride over the manifest.
+                            rendered = await (renderExtensionPopup as unknown as (
+                                c: HTMLElement, e: unknown, opts?: Record<string, unknown>,
+                            ) => Promise<boolean>)(body, ext, { popupOverride });
+                        } else {
+                            rendered = await renderExtensionPopup(body, ext);
+                        }
                     }
                 } catch {
                     rendered = false;
@@ -1436,6 +1861,7 @@ export function defineBrowserWorkspace(): void {
                 if (popupTitle) {
                     try { panel.setAttribute("aria-label", popupTitle); } catch {}
                 }
+                void this.registerPanelFrame(panel, id, "popup");
             } catch {
                 try {
                     if ((panel && this.extensionPopup === panel) || (generation >= 0 && generation === this.extensionPopupGeneration && this.extensionPopup)) {
@@ -1448,52 +1874,335 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
-        private extensionScriptingTarget(tabId: number): { tab: BrowserTab; win: Window; doc: Document } {
-            const unavailable = (): Error => new Error("Extension scripting is unavailable for this tab (unsupported: no readable frame).");
-            const found = this.extensionTabById(tabId);
-            const iframe = found?.tab.iframe;
-            if (!found || !iframe) throw unavailable();
-            let win: Window | null = null;
-            let doc: Document | null = null;
-            try { win = iframe.contentWindow; } catch { win = null; }
-            try { doc = iframe.contentDocument; } catch { doc = null; }
-            if (!win || !doc) throw unavailable();
-            return { tab: found.tab, win, doc };
+        private extensionDisplayName(extId: string, candidate?: unknown): string {
+            const record = (candidate ?? {}) as {
+                name?: unknown;
+                manifest?: { name?: unknown; action?: { default_title?: unknown } };
+            };
+            const raw = record.manifest?.action?.default_title ?? record.name ?? record.manifest?.name;
+            if (typeof raw === "string" && raw.trim() && !/^__MSG_.*__$/.test(raw.trim())) return raw.trim();
+            return extId;
         }
 
-        private async extensionExecuteInTab(tabId: number, code: string): Promise<unknown> {
-            // Validate before loading the scripting module so tabs without a
-            // readable frame reject promptly (and the import can fail gracefully).
-            this.extensionScriptingTarget(tabId);
-            let scripting: typeof import("./extensions/scripting");
+        private async extensionConfirmPermissions(
+            extId: string,
+            permissions: string[],
+            hostPatterns: string[],
+        ): Promise<boolean> {
+            let name = this.extensionNames.get(extId) ?? extId;
+            if (!this.extensionNames.has(extId)) {
+                try {
+                    const { getExtension } = await import("./extensions/store");
+                    const ext = typeof getExtension === "function" ? await getExtension(extId) : null;
+                    if (ext) name = this.extensionDisplayName(extId, ext);
+                } catch {}
+            }
+            const requested = [
+                ...(Array.isArray(permissions) ? permissions.map((entry) => String(entry)) : []),
+                ...(Array.isArray(hostPatterns) && hostPatterns.length
+                    ? [`host access: ${hostPatterns.map((entry) => String(entry)).join(", ")}`]
+                    : []),
+            ];
             try {
-                scripting = await import("./extensions/scripting");
+                return window.confirm(`"${name}" wants additional permissions: ${requested.join(", ")}. Allow?`);
+            } catch {
+                return false;
+            }
+        }
+
+        private async renderExtensionToolbarButtons(): Promise<void> {
+            try {
+                if (!this.isConnected) return;
+                const slot = this.querySelector<HTMLElement>("[data-ext-actions]");
+                if (!slot) return;
+                let records: unknown[] | undefined;
+                const hostAny = this.extensionHost as unknown as {
+                    listExtensions?: () => Promise<unknown[]>;
+                    extensions?: () => Promise<unknown[]>;
+                } | undefined;
+                if (hostAny && typeof hostAny.listExtensions === "function") {
+                    records = await hostAny.listExtensions();
+                } else if (hostAny && typeof hostAny.extensions === "function") {
+                    records = await hostAny.extensions();
+                } else {
+                    const { listExtensions } = await import("./extensions/store");
+                    records = await listExtensions();
+                }
+                if (!this.isConnected || this.querySelector("[data-ext-actions]") !== slot) return;
+                const fragment = document.createDocumentFragment();
+                for (const record of Array.isArray(records) ? records : []) {
+                    const ext = (record ?? {}) as {
+                        id?: unknown; extId?: unknown; enabled?: unknown;
+                    };
+                    const extId = typeof ext.id === "string" && ext.id ? ext.id
+                        : typeof ext.extId === "string" && ext.extId ? ext.extId : "";
+                    if (!extId || ext.enabled === false) continue;
+                    const name = this.extensionDisplayName(extId, record);
+                    this.extensionNames.set(extId, name);
+                    const letterSource = name.replace(/^__MSG_/i, "").replace(/__$/, "").trim();
+                    const button = document.createElement("button");
+                    button.type = "button";
+                    button.className = "workspace-icon-button workspace-ext-action";
+                    button.dataset.action = "extension-action";
+                    button.dataset.extId = extId;
+                    button.title = name;
+                    button.setAttribute("aria-label", name);
+                    button.textContent = (letterSource.slice(0, 1) || "?").toLocaleUpperCase();
+                    fragment.append(button);
+                }
+                slot.replaceChildren(fragment);
+            } catch {
+                // Toolbar buttons are best-effort; the extensions page remains.
+            }
+        }
+
+        private handleExtensionToolbarAction(extId: string): void {
+            if (!extId) return;
+            const activeTab = this.active();
+            let popupPath: string | undefined | null;
+            try {
+                popupPath = this.extensionHost?.extensionActionPopupFor?.(extId, activeTab?.extId);
+            } catch {
+                popupPath = undefined;
+            }
+            if (popupPath) {
+                void this.extensionOpenPopup(extId, typeof popupPath === "string" ? popupPath : undefined);
+                return;
+            }
+            try {
+                if (typeof this.extensionHost?.dispatchActionClicked === "function") {
+                    const info = activeTab
+                        ? this.extensionTabInfo(activeTab, this.tabs.indexOf(activeTab))
+                        : undefined;
+                    this.extensionHost.dispatchActionClicked(extId, info);
+                    return;
+                }
+            } catch {}
+            // Older hosts without dispatch: fall back to rendering the popup.
+            void this.extensionOpenPopup(extId);
+        }
+
+        private openBlobTab(blobUrl: string, title: string, extId: string): BrowserTab | undefined {
+            try {
+                const tab = this.newTab();
+                if (!tab || !tab.extId) return undefined;
+                const signal = this.events?.signal;
+                tab.blobUrl = blobUrl;
+                tab.url = "about:blank";
+                tab.title = title;
+                tab.loading = true;
+                tab.failed = false;
+                if (!tab.iframe) {
+                    const iframe = document.createElement("iframe");
+                    iframe.title = title;
+                    iframe.referrerPolicy = "same-origin";
+                    iframe.allowFullscreen = true;
+                    tab.iframe = iframe;
+                    iframe.addEventListener("load", () => {
+                        if (signal && !this.current(signal)) return;
+                        if (!this.tabs.includes(tab)) return;
+                        tab.loading = false;
+                        tab.failed = false;
+                        this.renderTabs();
+                    }, signal ? { signal } : undefined);
+                    this.element("[data-stage]").append(iframe);
+                }
+                let win: Window | null = null;
+                try { win = tab.iframe.contentWindow; } catch { win = null; }
+                if (win) {
+                    try { this.extensionHost?.registerExtFrame?.(extId, win, "options", tab.extId); } catch {}
+                }
+                tab.iframe.src = blobUrl;
+                this.select(tab.id);
+                return tab;
+            } catch {
+                return undefined;
+            }
+        }
+
+        private async openExtensionOptions(extId: string): Promise<void> {
+            let panel: HTMLElement | undefined;
+            let generation = -1;
+            try {
+                if (!this.isConnected) return;
+                const id = typeof extId === "string" ? extId.trim() : String(extId ?? "").trim();
+                if (!id) {
+                    this.status("Extension options are unavailable. Opening Extensions.");
+                    return;
+                }
+                const [storeMod, optionsMod] = await Promise.all([
+                    import("./extensions/store"),
+                    import("./extensions/options"),
+                ]);
+                if (!this.isConnected) return;
+                const ext = typeof storeMod.getExtension === "function" ? await storeMod.getExtension(id) : null;
+                if (!ext) {
+                    this.status("This extension has no options page.");
+                    return;
+                }
+                const name = this.extensionDisplayName(id, ext);
+                this.extensionNames.set(id, name);
+                let html: string | null = null;
+                let openInTab = false;
+                const optionsAny = optionsMod as unknown as {
+                    extensionOptionsHtml?: (e: unknown) => Promise<{ html: string; openInTab: boolean } | null>;
+                    resolveOptionsPage?: (e: unknown) => { page: string; openInTab: boolean } | null;
+                    renderExtensionOptions?: (c: HTMLElement, e: unknown) => Promise<boolean>;
+                };
+                if (typeof optionsAny.extensionOptionsHtml === "function") {
+                    const resolved = await optionsAny.extensionOptionsHtml(ext);
+                    if (resolved) {
+                        html = resolved.html;
+                        openInTab = resolved.openInTab === true;
+                    }
+                } else if (typeof optionsAny.resolveOptionsPage === "function") {
+                    // Landed options.ts resolves from the extension record.
+                    const resolved = optionsAny.resolveOptionsPage(ext);
+                    if (resolved) openInTab = resolved.openInTab === true;
+                }
+                if (!this.isConnected) return;
+                if (!html) {
+                    this.status("This extension has no options page.");
+                    return;
+                }
+                if (openInTab) {
+                    const blob = new Blob([html], { type: "text/html" });
+                    const blobUrl = URL.createObjectURL(blob);
+                    const tab = this.openBlobTab(blobUrl, `${name} options`, id);
+                    if (!tab) {
+                        try { URL.revokeObjectURL(blobUrl); } catch {}
+                        this.status("Extension options could not be opened.");
+                    }
+                    return;
+                }
+                // Embedded: reuse the popup panel for the options iframe.
+                if (this.extensionPopup) this.closeExtensionPopup();
+                generation = ++this.extensionPopupGeneration;
+                panel = this.ensureExtensionPopupPanel();
+                this.extensionPopupExtId = id;
+                panel.setAttribute("aria-label", `${name} options`);
+                const body = panel.querySelector<HTMLElement>(".workspace-ext-popup-body") ?? panel;
+                let rendered = false;
+                if (typeof optionsAny.renderExtensionOptions === "function") {
+                    rendered = await optionsAny.renderExtensionOptions(body, ext);
+                }
+                if (generation !== this.extensionPopupGeneration || this.extensionPopup !== panel || !this.isConnected) return;
+                if (!rendered) {
+                    this.closeExtensionPopup();
+                    this.status("This extension has no options page.");
+                    return;
+                }
+                void this.registerPanelFrame(panel, id, "options");
+            } catch {
+                try {
+                    if ((panel && this.extensionPopup === panel) || (generation >= 0 && generation === this.extensionPopupGeneration && this.extensionPopup)) {
+                        this.closeExtensionPopup();
+                    }
+                    this.status("Extension options could not be opened.");
+                } catch {}
+            }
+        }
+
+        private extensionScriptingTarget(
+            tabId: number,
+            frameId?: number,
+        ): { tab: BrowserTab; win: Window; doc: Document; url: string } {
+            const unavailable = (): Error => new Error("Extension scripting is unavailable for this tab (unsupported: no readable frame).");
+            const found = this.extensionTabById(tabId);
+            if (!found?.tab.iframe) throw unavailable();
+            const frames = this.enumerateFrames(found.tab);
+            if (frames.length === 0) throw unavailable();
+            const wanted = frameId === undefined ? 0 : frameId;
+            if (!Number.isInteger(wanted) || wanted < 0) {
+                throw new Error(`No frame with id ${String(frameId)} for tab ${tabId}.`);
+            }
+            const frame = frames[wanted];
+            if (!frame) throw new Error(`No frame with id ${wanted} for tab ${tabId}.`);
+            if (!frame.window || !frame.document) throw unavailable();
+            return { tab: found.tab, win: frame.window, doc: frame.document, url: frame.url };
+        }
+
+        private async loadExtensionScripting(): Promise<typeof import("./extensions/scripting")> {
+            if (this.scriptingModuleCache) return this.scriptingModuleCache;
+            try {
+                const scripting = await import("./extensions/scripting");
+                this.scriptingModuleCache = scripting;
+                return scripting;
             } catch {
                 throw new Error("Extension scripting is unavailable (unsupported: scripting module could not be loaded).");
             }
-            if (typeof scripting.executeScriptInDocument !== "function") {
+        }
+
+        private async extensionExecuteInTab(tabId: number, code: string, frameId?: number): Promise<unknown> {
+            // Validate before loading the scripting module so tabs without a
+            // readable frame reject promptly (and the import can fail gracefully).
+            this.extensionScriptingTarget(tabId, frameId);
+            const scripting = await this.loadExtensionScripting();
+            const execute = (scripting as unknown as {
+                executeScriptInDocument?: (...args: unknown[]) => Promise<unknown> | unknown;
+            }).executeScriptInDocument;
+            if (typeof execute !== "function") {
                 throw new Error("Extension scripting is unavailable (unsupported: scripting module could not be loaded).");
             }
             // Re-resolve after the import: the tab/frame may have changed.
-            const target = this.extensionScriptingTarget(tabId);
+            const target = this.extensionScriptingTarget(tabId, frameId);
             const source = typeof code === "string" ? code : String(code ?? "");
-            return scripting.executeScriptInDocument(target.doc, target.win, [{ code: source }]);
+            // Pinned scripting.ts resolves VALUES from executeScriptInDocument
+            // (doc, scripts); the older landed signature was (doc, win,
+            // scripts). Probe the new call first: the old one returns []
+            // for a scripts array passed as `win`, so fall back then.
+            const fresh = await execute(target.doc, [{ code: source }]);
+            if (Array.isArray(fresh)) {
+                if (fresh.length === 1) return fresh[0];
+            } else if (fresh !== undefined) {
+                return fresh;
+            }
+            const legacy = await execute(target.doc, target.win, [{ code: source }]);
+            return Array.isArray(legacy) ? legacy[0] : legacy;
         }
 
-        private async extensionInsertCssInTab(tabId: number, css: string[]): Promise<void> {
-            this.extensionScriptingTarget(tabId);
-            let scripting: typeof import("./extensions/scripting");
-            try {
-                scripting = await import("./extensions/scripting");
-            } catch {
+        private async extensionInsertCssInTab(
+            tabId: number,
+            css: string[],
+            frameId?: number,
+            origin?: string,
+        ): Promise<void> {
+            this.extensionScriptingTarget(tabId, frameId);
+            const scripting = await this.loadExtensionScripting();
+            const insert = (scripting as unknown as {
+                insertCssIntoDocument?: (...args: unknown[]) => Promise<unknown> | unknown;
+            }).insertCssIntoDocument;
+            if (typeof insert !== "function") {
                 throw new Error("Extension scripting is unavailable (unsupported: scripting module could not be loaded).");
             }
-            if (typeof scripting.insertCssIntoDocument !== "function") {
-                throw new Error("Extension scripting is unavailable (unsupported: scripting module could not be loaded).");
-            }
-            const target = this.extensionScriptingTarget(tabId);
+            const target = this.extensionScriptingTarget(tabId, frameId);
             const cssTexts = Array.isArray(css) ? css.map((entry) => (typeof entry === "string" ? entry : String(entry ?? ""))) : [];
-            await scripting.insertCssIntoDocument(target.doc, cssTexts);
+            await insert(target.doc, cssTexts, origin);
+        }
+
+        private async extensionRemoveCssInTab(
+            tabId: number,
+            css: string[],
+            frameId?: number,
+        ): Promise<void> {
+            this.extensionScriptingTarget(tabId, frameId);
+            const scripting = await this.loadExtensionScripting() as unknown as {
+                removeCssFromDocument?: (...args: unknown[]) => Promise<unknown> | unknown;
+            };
+            const target = this.extensionScriptingTarget(tabId, frameId);
+            const cssTexts = Array.isArray(css) ? css.map((entry) => (typeof entry === "string" ? entry : String(entry ?? ""))) : [];
+            if (typeof scripting.removeCssFromDocument === "function") {
+                await scripting.removeCssFromDocument(target.doc, cssTexts);
+                return;
+            }
+            // Older scripting builds without a removal helper: drop style
+            // elements whose text matches exactly.
+            const wanted = new Set(cssTexts);
+            try {
+                for (const el of Array.from(target.doc.querySelectorAll("style"))) {
+                    if (wanted.has(el.textContent ?? "")) el.remove();
+                }
+            } catch {}
         }
 
         private async shareTabToAi(): Promise<void> {
@@ -1539,10 +2248,17 @@ export function defineBrowserWorkspace(): void {
         private applyExtensionContentScripts(tab: BrowserTab): void {
             try {
                 if (!tab.frame || !tab.iframe) return;
+                if (!this.extensionHostReady) {
+                    this.pendingExtensionTabs.add(tab);
+                    return;
+                }
+                const frames = this.enumerateFrames(tab);
+                const top = frames[0];
                 void Promise.resolve(this.extensionHost?.applyContentScripts({
                     url: tab.url,
-                    frameWindow: tab.iframe.contentWindow,
-                    frameDocument: tab.iframe.contentDocument,
+                    frameWindow: top?.window ?? tab.iframe.contentWindow,
+                    frameDocument: top?.document ?? tab.iframe.contentDocument,
+                    subFrames: frames.slice(1),
                 })).catch(() => {});
             } catch {
                 // Content scripts are best-effort (e.g. unreadable frames).
@@ -1583,6 +2299,28 @@ export function defineBrowserWorkspace(): void {
         }
 
         private dispose(tab: BrowserTab): void {
+            // Capture the stable ext id and announce removal before any
+            // caller splices the tab out of this.tabs.
+            const removedExtId = tab.extId;
+            if (removedExtId !== undefined) {
+                this.broadcastTabsEvent({
+                    name: "removed",
+                    tabId: removedExtId,
+                    removeInfo: { isWindowClosing: false, windowId: 1 },
+                });
+            }
+            this.pendingExtensionTabs.delete(tab);
+            try {
+                const win = tab.iframe?.contentWindow;
+                if (win) {
+                    this.popupFrames.delete(win);
+                    try { this.extensionHost?.unregisterExtFrame?.(win); } catch {}
+                }
+            } catch {}
+            if (tab.blobUrl) {
+                try { URL.revokeObjectURL(tab.blobUrl); } catch {}
+                tab.blobUrl = undefined;
+            }
             tab.attempt++;
             if (tab.frame) {
                 const frames = tab.frame.controller.frames;
@@ -1770,6 +2508,7 @@ export function defineBrowserWorkspace(): void {
             } else if (action === "focus-address") this.element<HTMLInputElement>("[data-address]").focus();
             else if (action === "bookmark") this.toggleBookmark();
             else if (action === "open-extensions") void this.navigate("sf://extensions");
+            else if (action === "extension-action") this.handleExtensionToolbarAction(target.dataset.extId ?? "");
             else if (action === "share-to-ai") void this.shareTabToAi();
             else if (action === "bookmarks" || action === "history") {
                 if (!this.element("[data-library]").hidden && this.library === action) this.closeLibrary();
