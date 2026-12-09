@@ -1,0 +1,1 @@
+var p="https://gointospace.app";export{p as t};

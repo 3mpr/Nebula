@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "Nebula",
-  "short_name": "Nebula",
+  "name": "Superfission",
+  "short_name": "Superfission",
   "description": "A stunning and sleek web proxy with support for hundreds of popular sites.",
   "start_url": "/",
   "scope": "/",
