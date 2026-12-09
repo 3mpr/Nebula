@@ -75,7 +75,7 @@ test('a production static build contains every requested route format', { skip: 
         }
     };
     visit(root);
-    assert.equal(routes.length, 25, 'all localized and root SVG routes should have format mirrors');
+    assert.equal(routes.length, 27, 'all localized and root SVG routes should have format mirrors');
     for (const route of routes) {
         for (const format of expectedFormats) {
             const output = readFileSync(join(root, `${route}.${format}`));

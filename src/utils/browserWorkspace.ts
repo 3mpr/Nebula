@@ -22,17 +22,71 @@ interface BrowserTab {
     sfRoute?: string;
 }
 
+// Extension host is loaded lazily (see startExtensionHost) so importing this
+// module never pulls in the MV3 runtime. These local shapes mirror the
+// host's public surface without a static import.
+interface ChromeTabLike {
+    id: number;
+    windowId: number;
+    index: number;
+    url: string;
+    title: string;
+    active: boolean;
+    status: string;
+}
+
+interface ExtensionTabQueryInfo {
+    id?: number | string;
+    active?: boolean;
+    currentWindow?: boolean;
+    windowId?: number;
+    index?: number;
+    status?: string;
+    title?: string;
+    url?: string | string[];
+    [key: string]: unknown;
+}
+
+interface ExtensionTabCreateProps {
+    url?: string;
+    active?: boolean;
+    index?: number;
+    windowId?: number;
+    [key: string]: unknown;
+}
+
+interface ExtensionTabUpdateProps {
+    url?: string;
+    active?: boolean;
+    [key: string]: unknown;
+}
+
+interface ExtensionHostLike {
+    start(): Promise<void>;
+    dispose(): void;
+    handleExtMessage?(
+        msg: unknown,
+        reply: (response: unknown) => void,
+        sourceDocument?: Document | null
+    ): Promise<void>;
+    applyContentScripts(tab: {
+        url: string;
+        frameWindow?: Window | null;
+        frameDocument?: Document | null;
+    }): Promise<void>;
+}
+
 // Internal Superfission addresses: sf://ai, sf://games, sf://catalog, …
 // Keys are canonical route keys under /<locale>/ ("" is the locale home).
 const SF_ROUTES: Record<string, string> = {
-    "": "", home: "", ai: "ai", games: "games", catalog: "catalog",
+    "": "", home: "", ai: "ai", games: "games", catalog: "catalog", extensions: "extensions",
     settings: "settings/appearance", appearance: "settings/appearance",
     connection: "settings/pr", proxy: "settings/pr", tab: "settings/tab",
     misc: "settings/misc", credits: "settings/credits", browser: "browser",
 };
 const SF_CANONICAL_ROUTES = new Set(Object.values(SF_ROUTES));
 const SF_TITLES: Record<string, string> = {
-    "": "Superfission home", ai: "AI chat", games: "Games", catalog: "Catalog",
+    "": "Superfission home", ai: "AI chat", games: "Games", catalog: "Catalog", extensions: "Extensions",
     "settings/appearance": "Appearance", "settings/pr": "Connection settings",
     "settings/tab": "Tab settings", "settings/misc": "Miscellaneous",
     "settings/credits": "Credits", browser: "Browser",
@@ -84,6 +138,7 @@ export function defineBrowserWorkspace(): void {
         private pendingPersist?: string;
         private persisting = false;
         private aiSourceMoved = false;
+        private extensionHost?: ExtensionHostLike;
 
         private element<T extends HTMLElement>(selector: string): T {
             return this.querySelector<T>(selector)!;
@@ -100,6 +155,12 @@ export function defineBrowserWorkspace(): void {
             this.events = undefined;
             clearInterval(this.interval);
             this.interval = undefined;
+            try {
+                this.extensionHost?.dispose();
+            } catch {
+                // Extension shutdown is best-effort; tabs are disposed below regardless.
+            }
+            this.extensionHost = undefined;
             for (const tab of this.tabs) this.dispose(tab);
             this.tabs = [];
             this.activeId = "";
@@ -194,6 +255,9 @@ export function defineBrowserWorkspace(): void {
             this.interval = setInterval(() => {
                 for (const tab of this.tabs) this.syncFrame(tab);
             }, 1500);
+            // Extensions are optional: load their host lazily, after all
+            // listeners are bound, and never let it break the workspace.
+            void this.startExtensionHost(signal);
             // Explicit browser links (for example, the AI partner CTA) use the
             // same proxied navigation path as the address bar, never a raw src.
             // First-party AI destinations arrive root-relative and resolve
@@ -475,6 +539,7 @@ export function defineBrowserWorkspace(): void {
                         target.loading = false;
                         target.failed = false;
                         this.syncFrame(target);
+                        this.applyExtensionContentScripts(target);
                         if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
                     }, { signal });
                     this.element("[data-stage]").append(iframe);
@@ -546,7 +611,7 @@ export function defineBrowserWorkspace(): void {
             try {
                 const parsed = new URL(url);
                 return parsed.origin === window.location.origin
-                    && /(?:^|\/)(?:en_US|jp)(?:\/(?:ai|catalog|settings\/(?:appearance|pr|tab|misc|credits)))?\/?$/.test(parsed.pathname);
+                    && /(?:^|\/)(?:en_US|jp)(?:\/(?:ai|catalog|extensions|settings\/(?:appearance|pr|tab|misc|credits)))?\/?$/.test(parsed.pathname);
             } catch {
                 return false;
             }
@@ -556,7 +621,7 @@ export function defineBrowserWorkspace(): void {
             try {
                 const parsed = new URL(url);
                 return parsed.origin === window.location.origin
-                    && /(?:^|\/)(?:en_US|jp)\/(?:browser|ai|games|catalog|settings)(?:\/|$)/.test(parsed.pathname);
+                    && /(?:^|\/)(?:en_US|jp)\/(?:browser|ai|games|catalog|extensions|settings)(?:\/|$)/.test(parsed.pathname);
             } catch {
                 return false;
             }
@@ -676,10 +741,143 @@ export function defineBrowserWorkspace(): void {
                 this.renderTabs();
                 if (this.active() === tab) this.updateSiteIcon(tab);
                 this.updateBookmark();
-                if (changedUrl) this.record(tab);
-                else this.persist();
+                if (changedUrl) {
+                    this.record(tab);
+                    this.applyExtensionContentScripts(tab);
+                } else this.persist();
             } catch {
                 // Cross-origin/error pages are not readable; keep the last verified address.
+            }
+        }
+
+        private async startExtensionHost(signal: AbortSignal): Promise<void> {
+            try {
+                const { ExtensionHost } = await import("./extensions/host");
+                if (!this.current(signal)) return;
+                const host = new ExtensionHost({
+                    queryTabs: async (info: ExtensionTabQueryInfo): Promise<ChromeTabLike[]> => this.extensionQueryTabs(info ?? {}),
+                    createTab: async (props: ExtensionTabCreateProps): Promise<ChromeTabLike | undefined> => this.extensionCreateTab(props ?? {}),
+                    updateTab: async (id: number, props: ExtensionTabUpdateProps): Promise<ChromeTabLike | undefined> => this.extensionUpdateTab(id, props ?? {}),
+                    removeTab: async (id: number): Promise<void> => { this.extensionRemoveTab(id); },
+                    openPopup: (_extId: string): void => { this.extensionOpenPopup(); },
+                });
+                if (!this.current(signal)) {
+                    try { host.dispose(); } catch {}
+                    return;
+                }
+                this.extensionHost = host;
+                // Content-script chrome.* calls arrive as window messages
+                // from proxied tab documents; route them to the host, which
+                // validates the sender against scripts it injected.
+                window.addEventListener("message", (event) => {
+                    const data = event.data as { ns?: unknown; extId?: unknown } | null;
+                    if (!data || data.ns !== "superfission-ext" || typeof data.extId !== "string") return;
+                    if (event.origin !== window.location.origin) return;
+                    const tab = this.tabs.find((item) => item.iframe?.contentWindow === event.source);
+                    if (!tab?.iframe) return;
+                    void host.handleExtMessage?.(data, (reply) => {
+                        try { (event.source as Window).postMessage(reply, window.location.origin); } catch {}
+                    }, tab.iframe.contentDocument ?? undefined);
+                }, { signal });
+                await host.start();
+            } catch {
+                // A missing or unavailable extension runtime must not break browsing.
+            }
+        }
+
+        private extensionTabInfo(tab: BrowserTab, index: number): ChromeTabLike {
+            // v1 uses the tab's position (+1) as its numeric extension id.
+            return {
+                id: index + 1,
+                windowId: 1,
+                index,
+                url: tab.url,
+                title: tab.title,
+                active: tab.id === this.activeId,
+                status: tab.loading ? "loading" : tab.failed ? "error" : "complete",
+            };
+        }
+
+        private extensionTabById(id: number | string): { tab: BrowserTab; index: number } | undefined {
+            const numeric = typeof id === "string" ? Number(id) : id;
+            if (!Number.isInteger(numeric) || numeric < 1 || numeric > this.tabs.length) return undefined;
+            return { tab: this.tabs[numeric - 1], index: numeric - 1 };
+        }
+
+        private extensionPatternMatches(value: string, pattern: string, caseInsensitive: boolean): boolean {
+            if (!pattern.includes("*")) {
+                return caseInsensitive ? value.toLocaleLowerCase() === pattern.toLocaleLowerCase() : value === pattern;
+            }
+            const source = pattern.split("*").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+            return new RegExp(`^${source}$`, caseInsensitive ? "i" : "").test(value);
+        }
+
+        private extensionQueryTabs(info: ExtensionTabQueryInfo): ChromeTabLike[] {
+            if (info.id !== undefined) {
+                const found = this.extensionTabById(info.id);
+                return found ? [this.extensionTabInfo(found.tab, found.index)] : [];
+            }
+            if (info.currentWindow === false) return [];
+            if (typeof info.windowId === "number" && info.windowId !== 1) return [];
+            let tabs = this.tabs.map((tab, index) => this.extensionTabInfo(tab, index));
+            if (typeof info.active === "boolean") tabs = tabs.filter((tab) => tab.active === info.active);
+            if (typeof info.index === "number") tabs = tabs.filter((tab) => tab.index === info.index);
+            if (typeof info.status === "string" && info.status) tabs = tabs.filter((tab) => tab.status === info.status);
+            if (typeof info.title === "string" && info.title) tabs = tabs.filter((tab) => this.extensionPatternMatches(tab.title, info.title as string, true));
+            if (info.url !== undefined) {
+                const patterns = Array.isArray(info.url) ? info.url : [info.url];
+                tabs = tabs.filter((tab) => patterns.some((pattern) => typeof pattern === "string" && this.extensionPatternMatches(tab.url, pattern, false)));
+            }
+            return tabs;
+        }
+
+        private extensionCreateTab(props: ExtensionTabCreateProps): ChromeTabLike | undefined {
+            if (!this.isConnected) return undefined;
+            const previousId = this.activeId;
+            const tab = this.newTab();
+            if (!tab) return undefined;
+            if (props.url) void this.navigate(props.url, tab);
+            if (props.active === false && previousId && this.tabs.some((item) => item.id === previousId)) {
+                this.select(previousId);
+            }
+            return this.extensionTabInfo(tab, this.tabs.indexOf(tab));
+        }
+
+        private extensionUpdateTab(id: number, props: ExtensionTabUpdateProps): ChromeTabLike | undefined {
+            if (!this.isConnected) return undefined;
+            const found = this.extensionTabById(id);
+            if (!found) return undefined;
+            if (props.active) this.select(found.tab.id);
+            if (props.url) void this.navigate(props.url, found.tab);
+            return this.extensionTabInfo(found.tab, found.index);
+        }
+
+        private extensionRemoveTab(id: number): void {
+            if (!this.isConnected) return;
+            const found = this.extensionTabById(id);
+            if (!found) return;
+            this.dispose(found.tab);
+            this.tabs.splice(found.index, 1);
+            if (!this.tabs.length) this.newTab();
+            else this.select(this.active() ? this.activeId : this.tabs[Math.min(found.index, this.tabs.length - 1)].id);
+            this.persist();
+        }
+
+        private extensionOpenPopup(): void {
+            this.status("Extension popups are not available in this browser yet. Opening Extensions.");
+            void this.navigate("sf://extensions");
+        }
+
+        private applyExtensionContentScripts(tab: BrowserTab): void {
+            try {
+                if (!tab.frame || !tab.iframe) return;
+                void Promise.resolve(this.extensionHost?.applyContentScripts({
+                    url: tab.url,
+                    frameWindow: tab.iframe.contentWindow,
+                    frameDocument: tab.iframe.contentDocument,
+                })).catch(() => {});
+            } catch {
+                // Content scripts are best-effort (e.g. unreadable frames).
             }
         }
 
@@ -887,6 +1085,7 @@ export function defineBrowserWorkspace(): void {
                 } catch { this.status("This page could not be navigated. Try entering its address again."); }
             } else if (action === "focus-address") this.element<HTMLInputElement>("[data-address]").focus();
             else if (action === "bookmark") this.toggleBookmark();
+            else if (action === "open-extensions") void this.navigate("sf://extensions");
             else if (action === "bookmarks" || action === "history") {
                 if (!this.element("[data-library]").hidden && this.library === action) this.closeLibrary();
                 else this.showLibrary(action);

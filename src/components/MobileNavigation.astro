@@ -27,6 +27,12 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
       class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color md:h-6 md:w-6"
     />
   </HeaderButton>
+  <HeaderButton text="Extensions" route={sfDestUrl(lang, 'extensions')} reload>
+    <Icon
+      name="ph:puzzle-piece"
+      class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color md:h-6 md:w-6"
+    />
+  </HeaderButton>
   <HeaderButton
     text={t("header.settings")}
     route={`/${lang}/settings/appearance/`}

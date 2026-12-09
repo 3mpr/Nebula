@@ -21,7 +21,7 @@
     "format:imports": "biome check . --write",
     "format": "npm run format:code && npm run format:imports",
     "test:font-lifecycle": "node --test build/font/lifecycle.test.mjs",
-    "test": "node --import tsx --test src/utils/*.test.mjs server/*.test.mjs 'src/pages/*/index.test.mjs' 'src/pages/*/settings/*.test.mjs' build/config-validation.test.mjs build/marketplace-validation.test.mjs build/i18n-paths.test.mjs build/repo-layout.test.mjs build/copyProxyContext.test.mjs build/svgHost.test.mjs build/staticFormats.test.mjs build/assetIntegrity.test.mjs build/modulePreload.test.mjs build/svgControls.test.mjs build/staticPublish.test.mjs build/analytics-scrub.test.mjs build/font/lifecycle.test.mjs",
+    "test": "node --import tsx --test src/utils/*.test.mjs src/utils/extensions/*.test.mjs server/*.test.mjs 'src/pages/*/index.test.mjs' 'src/pages/*/settings/*.test.mjs' build/config-validation.test.mjs build/marketplace-validation.test.mjs build/i18n-paths.test.mjs build/repo-layout.test.mjs build/copyProxyContext.test.mjs build/svgHost.test.mjs build/staticFormats.test.mjs build/assetIntegrity.test.mjs build/modulePreload.test.mjs build/svgControls.test.mjs build/staticPublish.test.mjs build/analytics-scrub.test.mjs build/font/lifecycle.test.mjs",
     "test:proxy-integration": "node --import tsx --test build/proxyContext.test.mjs",
     "test:smoke": "node build/server-smoke.mjs",
     "audit:prod": "pnpm audit --prod",

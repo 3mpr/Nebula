@@ -28,5 +28,5 @@ test("localized pages return independent path tables for Astro's route-specific 
         }
     }
     await verify(decodeURIComponent(directory.pathname));
-    assert.equal(checked, 12);
+    assert.equal(checked, 13);
 });

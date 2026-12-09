@@ -43,6 +43,9 @@ const locale = lang === "jp" ? "jp" : "en_US";
     <button class="workspace-icon-button" type="button" data-action="bookmarks" aria-label="Bookmarks" title="Bookmarks" aria-controls="workspace-library" aria-expanded="false">
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2" /><path d="M14 4v16M7 8h4m-4 4h4" /></svg>
     </button>
+    <button class="workspace-icon-button" type="button" data-action="open-extensions" aria-label="Extensions" title="Extensions">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h6c0-1.1.9-2 2-2s2 .9 2 2h6v4c-1.1 0-2 .9-2 2s.9 2 2 2v6h-6c0 1.1-.9 2-2 2s-2-.9-2-2H4v-4c1.1 0 2-.9 2-2s-.9-2-2-2V6z" /></svg>
+    </button>
     <button class="workspace-icon-button workspace-history" type="button" data-action="history" aria-label="History" title="History" aria-controls="workspace-library" aria-expanded="false">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v5h5M3.5 10a9 9 0 1 1 .5 6M12 7v5l3 2" /></svg>
     </button>
@@ -58,6 +61,7 @@ const locale = lang === "jp" ? "jp" : "en_US";
         <button type="button" data-action="open-app" data-sf="ai"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4zM8 10h.01M12 10h.01M16 10h.01" /></svg>AI chat</button>
         <button type="button" data-action="open-app" data-sf="games"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="11" rx="5.5" /><path d="M7.5 10.5v4M5.5 12.5h4M16 11h.01M18.5 13.5h.01" /></svg>Games</button>
         <button type="button" data-action="open-app" data-sf="catalog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9ZM12 12 4 7.5m8 4.5 8-4.5M12 12v9" /></svg>Catalog</button>
+        <button type="button" data-action="open-app" data-sf="extensions"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h6c0-1.1.9-2 2-2s2 .9 2 2h6v4c-1.1 0-2 .9-2 2s.9 2 2 2v6h-6c0 1.1-.9 2-2 2s-2-.9-2-2H4v-4c1.1 0 2-.9 2-2s-.9-2-2-2V6z" /></svg>Extensions</button>
         <a href={`/${locale}/settings/pr/`}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h7m4 0h5M4 16h3m4 0h9" /><circle cx="13" cy="8" r="2" /><circle cx="9" cy="16" r="2" /></svg>Connection settings</a>
         <a href={`/${locale}/settings/appearance/`}><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" /><path d="M8.5 10h.01M12 7.5h.01M15.5 10h.01M12 15.5c1.5 0 2-.8 2-1.8 0-.7-.4-1.2-1-1.7" /></svg>Appearance</a>
       </nav>
