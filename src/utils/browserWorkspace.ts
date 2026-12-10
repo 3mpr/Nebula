@@ -37,6 +37,7 @@ interface BrowserTab {
     failed?: boolean;
     pinned?: boolean;
     muted?: boolean;
+    zoom?: number;
     groupColor?: TabGroupColor;
     muteObserver?: MutationObserver;
     discarded?: boolean;
@@ -49,8 +50,24 @@ interface BrowserTab {
 
 const VERTICAL_TABS_KEY = "superfission-vertical-tabs";
 const MAX_CLOSED_TABS = 15;
+const ZOOM_LEVELS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200] as const;
 const TAB_GROUP_COLORS = new Set<TabGroupColor>(["blue", "cyan", "purple", "green", "yellow", "red"]);
 const MEDIA_PREV_MUTED = new WeakMap<HTMLMediaElement, boolean>();
+
+interface OmniboxSuggestion {
+    kind: "tab" | "bookmark" | "history" | "sf" | "shortcut";
+    label: string;
+    sub: string;
+    value: string;
+    tabId?: string;
+}
+
+interface DownloadItem {
+    id: string;
+    filename: string;
+    url: string;
+    visitedAt: number;
+}
 
 type AgentExecutorResult = { tabId?: string | number; url?: string; title?: string; host?: string; target?: string; requiresApproval?: boolean; output?: unknown; error?: string };
 type AgentExecutor = (call: { id: string; name: string; args: Record<string, unknown> }, phase: 'describe' | 'execute') => Promise<AgentExecutorResult>;
@@ -172,14 +189,27 @@ const SF_ROUTES: Record<string, string> = {
     settings: "settings/appearance", appearance: "settings/appearance",
     connection: "settings/pr", proxy: "settings/pr", tab: "settings/tab",
     misc: "settings/misc", credits: "settings/credits", browser: "browser",
+    downloads: "downloads",
 };
 const SF_CANONICAL_ROUTES = new Set(Object.values(SF_ROUTES));
 const SF_TITLES: Record<string, string> = {
     "": "Superfission home", ai: "AI chat", games: "Games", catalog: "Catalog", extensions: "Extensions",
     "settings/appearance": "Appearance", "settings/pr": "Connection settings",
     "settings/tab": "Tab settings", "settings/misc": "Miscellaneous",
-    "settings/credits": "Credits", browser: "Browser",
+    "settings/credits": "Credits", browser: "Browser", downloads: "Downloads",
 };
+const SF_OMNIBOX_PAGES: Array<{ value: string; title: string }> = [
+    { value: "sf://ai", title: "AI chat" },
+    { value: "sf://games", title: "Games" },
+    { value: "sf://extensions", title: "Extensions" },
+    { value: "sf://catalog", title: "Catalog" },
+    { value: "sf://connection", title: "Connection settings" },
+    { value: "sf://settings", title: "Appearance & Tab Layout" },
+    { value: "sf://tab", title: "Tab cloak settings" },
+    { value: "sf://misc", title: "Miscellaneous settings" },
+    { value: "sf://credits", title: "Credits" },
+    { value: "sf://downloads", title: "Downloads" },
+];
 
 const GLOBE_PATH = "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM3 12h18M12 3a18 18 0 0 1 0 18 18 18 0 0 1 0-18Z";
 const COMPASS_PATH = "M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM8 16l3-7 5-1-3 7-5 1Z";
@@ -244,7 +274,17 @@ export function defineBrowserWorkspace(): void {
         private activeId = "";
         private data: BrowserData = readBrowserData(null);
         private restorable: SavedPage[] = [];
-        private library: "bookmarks" | "history" = "bookmarks";
+        private library: "bookmarks" | "history" | "downloads" = "bookmarks";
+        private downloads: DownloadItem[] = [];
+        private findOpen = false;
+        private findCaseSensitive = false;
+        private findMatches: Range[] = [];
+        private findIndex = -1;
+        private findDoc?: Document;
+        private omniboxItems: OmniboxSuggestion[] = [];
+        private omniboxIndex = -1;
+        private tabSearchOpen = false;
+        private siteInfoOpen = false;
         private events?: AbortController;
         private interval?: ReturnType<typeof setInterval>;
         private pendingPersist?: string;
@@ -316,6 +356,10 @@ export function defineBrowserWorkspace(): void {
             this.pendingExtensionTabs.clear();
             this.cancelLens();
             this.closeTabContextMenu();
+            this.closeFindBar();
+            this.closeTabSearch();
+            this.closeSiteInfo();
+            this.hideOmniboxSuggestions();
             this.lensDocked = false;
             try {
                 this.closeExtensionPopup();
@@ -450,7 +494,64 @@ export function defineBrowserWorkspace(): void {
             }, { signal });
             this.element("[data-address-form]").addEventListener("submit", (event) => {
                 event.preventDefault();
+                if (this.omniboxIndex >= 0 && this.omniboxItems[this.omniboxIndex]) {
+                    this.activateOmniboxSuggestion(this.omniboxItems[this.omniboxIndex]);
+                    return;
+                }
+                this.hideOmniboxSuggestions();
                 void this.navigate(this.element<HTMLInputElement>("[data-address]").value);
+            }, { signal });
+            const addressInput = this.element<HTMLInputElement>("[data-address]");
+            addressInput.addEventListener("input", () => this.renderOmniboxSuggestions(addressInput.value), { signal });
+            addressInput.addEventListener("keydown", (event) => {
+                if (!this.omniboxItems.length) return;
+                if (event.key === "ArrowDown") {
+                    event.preventDefault();
+                    this.omniboxIndex = (this.omniboxIndex + 1) % this.omniboxItems.length;
+                    this.highlightOmniboxSelection();
+                } else if (event.key === "ArrowUp") {
+                    event.preventDefault();
+                    this.omniboxIndex = (this.omniboxIndex - 1 + this.omniboxItems.length) % this.omniboxItems.length;
+                    this.highlightOmniboxSelection();
+                } else if (event.key === "Escape") {
+                    event.preventDefault();
+                    this.hideOmniboxSuggestions();
+                }
+            }, { signal });
+            addressInput.addEventListener("blur", () => {
+                setTimeout(() => this.hideOmniboxSuggestions(), 120);
+            }, { signal });
+            this.querySelector<HTMLElement>("[data-omnibox-list]")?.addEventListener("mousedown", (event) => {
+                const btn = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-omnibox-index]");
+                if (!btn) return;
+                event.preventDefault();
+                const idx = Number(btn.dataset.omniboxIndex);
+                if (Number.isInteger(idx) && this.omniboxItems[idx]) {
+                    this.activateOmniboxSuggestion(this.omniboxItems[idx]);
+                }
+            }, { signal });
+            const findInput = this.querySelector<HTMLInputElement>("[data-find-input]");
+            findInput?.addEventListener("input", () => this.runFindInPage(findInput.value), { signal });
+            findInput?.addEventListener("keydown", (event) => {
+                if (event.key === "Enter") {
+                    event.preventDefault();
+                    this.stepFind(event.shiftKey ? -1 : 1);
+                } else if (event.key === "Escape") {
+                    event.preventDefault();
+                    this.closeFindBar();
+                }
+            }, { signal });
+            const tabSearchInput = this.querySelector<HTMLInputElement>("[data-tab-search-input]");
+            tabSearchInput?.addEventListener("input", () => this.renderTabSearch(), { signal });
+            tabSearchInput?.addEventListener("keydown", (event) => {
+                if (event.key === "Enter") {
+                    event.preventDefault();
+                    const first = this.querySelector<HTMLButtonElement>("[data-tab-search-list] button[data-action]");
+                    first?.click();
+                } else if (event.key === "Escape") {
+                    event.preventDefault();
+                    this.closeTabSearch();
+                }
             }, { signal });
             this.element("[data-newtab-form]").addEventListener("submit", (event) => {
                 event.preventDefault();
@@ -478,24 +579,96 @@ export function defineBrowserWorkspace(): void {
                         return;
                     }
                 } catch {}
-                if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "l") {
+                const mod = event.ctrlKey || event.metaKey;
+                const key = event.key.toLowerCase();
+                const rawTarget = event.target as (Element | null);
+                const inEditable = !!(rawTarget && typeof rawTarget.closest === "function" && rawTarget.closest("input, textarea, select, [contenteditable]"));
+                if (mod && event.shiftKey && key === "l") {
                     event.preventDefault();
                     if (this.lensActive) this.cancelLens();
                     else this.startLens();
-                } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "t") {
+                } else if (mod && event.shiftKey && key === "t") {
                     event.preventDefault();
                     this.reopenClosedTab();
-                } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "v") {
+                } else if (mod && event.shiftKey && key === "v") {
                     event.preventDefault();
                     this.applyVerticalTabs(!this.verticalTabs, true);
-                } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+                } else if (mod && event.shiftKey && key === "a") {
+                    event.preventDefault();
+                    this.toggleTabSearch();
+                } else if (mod && event.shiftKey && key === "o") {
+                    event.preventDefault();
+                    this.showLibrary("bookmarks");
+                } else if (mod && !event.shiftKey && (key === "k" || key === "l")) {
                     event.preventDefault();
                     const address = this.element<HTMLInputElement>("[data-address]");
                     address.focus();
                     address.select();
+                } else if (mod && !event.shiftKey && key === "f" && this.active()?.iframe) {
+                    event.preventDefault();
+                    this.openFindBar();
+                } else if (event.key === "F3" && this.findOpen) {
+                    event.preventDefault();
+                    this.stepFind(event.shiftKey ? -1 : 1);
+                } else if (mod && !event.shiftKey && key === "j") {
+                    event.preventDefault();
+                    this.showLibrary("downloads");
+                } else if (mod && !event.shiftKey && key === "h") {
+                    event.preventDefault();
+                    this.showLibrary("history");
+                } else if (mod && !event.shiftKey && key === "p" && this.active()?.iframe) {
+                    event.preventDefault();
+                    this.printActiveTab();
+                } else if (mod && !event.shiftKey && key === "u" && this.active()?.iframe) {
+                    event.preventDefault();
+                    this.viewPageSource();
+                } else if (((mod && !event.shiftKey && key === "r") || event.key === "F5") && this.active()?.iframe) {
+                    event.preventDefault();
+                    const active = this.active();
+                    try {
+                        if (active?.frame) active.frame.reload();
+                        else active?.iframe?.contentWindow?.location.reload();
+                    } catch {}
+                } else if (mod && !event.shiftKey && (event.key === "=" || event.key === "+") && this.active()?.iframe) {
+                    event.preventDefault();
+                    this.stepZoom(1);
+                } else if (mod && !event.shiftKey && event.key === "-" && this.active()?.iframe) {
+                    event.preventDefault();
+                    this.stepZoom(-1);
+                } else if (mod && !event.shiftKey && event.key === "0" && this.active()?.iframe) {
+                    event.preventDefault();
+                    const active = this.active();
+                    if (active) this.setTabZoom(active, 100);
+                } else if (mod && !event.shiftKey && /^[1-9]$/.test(event.key) && this.tabs.length > 0) {
+                    event.preventDefault();
+                    const n = Number(event.key);
+                    const targetTab = n === 9 ? this.tabs[this.tabs.length - 1] : this.tabs[n - 1];
+                    if (targetTab) this.select(targetTab.id);
+                } else if (!inEditable && ((event.altKey && event.key === "ArrowLeft") || (event.metaKey && event.key === "["))) {
+                    event.preventDefault();
+                    const active = this.active();
+                    try {
+                        if (active?.frame) active.frame.back();
+                        else active?.iframe?.contentWindow?.history.back();
+                    } catch {}
+                } else if (!inEditable && ((event.altKey && event.key === "ArrowRight") || (event.metaKey && event.key === "]"))) {
+                    event.preventDefault();
+                    const active = this.active();
+                    try {
+                        if (active?.frame) active.frame.forward();
+                        else active?.iframe?.contentWindow?.history.forward();
+                    } catch {}
                 } else if (event.key === "Escape") {
                     if (this.tabMenuTargetId) {
                         this.closeTabContextMenu();
+                    } else if (this.tabSearchOpen) {
+                        this.closeTabSearch();
+                    } else if (this.siteInfoOpen) {
+                        this.closeSiteInfo();
+                    } else if (this.omniboxItems.length) {
+                        this.hideOmniboxSuggestions();
+                    } else if (this.findOpen) {
+                        this.closeFindBar();
                     } else if (this.lensActive) {
                         this.cancelLens();
                     } else if (this.extensionPopup) {
@@ -703,8 +876,11 @@ export function defineBrowserWorkspace(): void {
 
         private select(id: string): void {
             const previousId = this.activeId;
-            if (previousId && previousId !== id && this.lensActive) {
-                this.cancelLens();
+            if (previousId && previousId !== id) {
+                if (this.lensActive) this.cancelLens();
+                if (this.findOpen) this.closeFindBar();
+                if (this.siteInfoOpen) this.closeSiteInfo();
+                this.hideOmniboxSuggestions();
             }
             this.activeId = id;
             const active = this.active();
@@ -725,6 +901,7 @@ export function defineBrowserWorkspace(): void {
                     btn.disabled = !active?.iframe;
                 }
             }
+            this.syncZoomIndicator(active);
             this.updateSiteIcon(active);
             const stage = this.element("[data-stage]");
             if (active) stage.setAttribute("aria-labelledby", `workspace-tab-${active.id}`);
@@ -1348,6 +1525,10 @@ export function defineBrowserWorkspace(): void {
                 if (!current()) return;
                 const template = engine && Object.prototype.hasOwnProperty.call(SearchEngines, engine) ? SearchEngines[engine] : SearchEngines.ddg;
                 let url = direct ?? (sf !== undefined ? this.internalUrl(sf) : resolveAddress(input, template));
+                if (sf === "downloads") {
+                    this.showLibrary("downloads");
+                    return;
+                }
                 if (sf === "browser" || sf === "") {
                     // Superfission IS the browser (no separate landing page):
                     // sf://browser and sf://home open or focus a new-tab view
@@ -1434,6 +1615,7 @@ export function defineBrowserWorkspace(): void {
                     target.failed = false;
                     this.syncFrame(target);
                     if (target.muted) this.applyTabMute(target);
+                    if (target.zoom && target.zoom !== 100) this.applyTabZoom(target);
                     this.applyExtensionContentScripts(target);
                     if (target.extId !== undefined && target.url) {
                         try {
@@ -4233,7 +4415,561 @@ export function defineBrowserWorkspace(): void {
             this.status(exists ? "Bookmark removed." : "Bookmark saved on this device.");
         }
 
-        private showLibrary(kind: "bookmarks" | "history"): void {
+        private applyTabZoom(tab: BrowserTab): void {
+            const zoom = tab.zoom ?? 100;
+            try {
+                const root = tab.iframe?.contentDocument?.documentElement;
+                if (root) {
+                    (root.style as unknown as { zoom?: string }).zoom = zoom === 100 ? "" : `${zoom}%`;
+                }
+            } catch {}
+        }
+
+        private syncZoomIndicator(tab = this.active()): void {
+            const zoom = tab?.zoom ?? 100;
+            const badge = this.querySelector<HTMLButtonElement>("[data-zoom-badge]");
+            if (badge) {
+                badge.hidden = !tab?.iframe || zoom === 100;
+                badge.textContent = `${zoom}%`;
+            }
+            const menuVal = this.querySelector<HTMLElement>("[data-menu-zoom-value]");
+            if (menuVal) menuVal.textContent = `${zoom}%`;
+        }
+
+        private setTabZoom(tab: BrowserTab, percent: number): void {
+            const clamped = Math.max(ZOOM_LEVELS[0], Math.min(ZOOM_LEVELS[ZOOM_LEVELS.length - 1], Math.round(percent)));
+            tab.zoom = clamped;
+            this.applyTabZoom(tab);
+            if (this.active() === tab) {
+                this.syncZoomIndicator(tab);
+                this.status(`Page zoom: ${clamped}%`);
+            }
+        }
+
+        private stepZoom(delta: 1 | -1): void {
+            const tab = this.active();
+            if (!tab?.iframe) {
+                this.status("Open a webpage tab first to zoom.");
+                return;
+            }
+            const current = tab.zoom ?? 100;
+            let next: number = current;
+            if (delta > 0) {
+                next = ZOOM_LEVELS.find((lvl) => lvl > current) ?? ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
+            } else {
+                for (let i = ZOOM_LEVELS.length - 1; i >= 0; i--) {
+                    if (ZOOM_LEVELS[i] < current) {
+                        next = ZOOM_LEVELS[i];
+                        break;
+                    }
+                }
+            }
+            this.setTabZoom(tab, next);
+        }
+
+        private clearFindHighlights(doc = this.findDoc): void {
+            try {
+                const win = doc?.defaultView as (Window & { CSS?: { highlights?: Map<string, unknown> } }) | null | undefined;
+                win?.CSS?.highlights?.delete("sf-find");
+                win?.CSS?.highlights?.delete("sf-find-active");
+            } catch {}
+            this.findMatches = [];
+            this.findIndex = -1;
+            this.findDoc = undefined;
+        }
+
+        private openFindBar(): void {
+            const tab = this.active();
+            if (!tab?.iframe) {
+                this.status("Open a webpage tab first to find text on the page.");
+                return;
+            }
+            const bar = this.querySelector<HTMLElement>("[data-find-bar]");
+            const input = this.querySelector<HTMLInputElement>("[data-find-input]");
+            if (!bar || !input) return;
+            bar.hidden = false;
+            this.findOpen = true;
+            input.focus();
+            input.select();
+            if (input.value) this.runFindInPage(input.value);
+            else this.updateFindCount();
+        }
+
+        private closeFindBar(): void {
+            this.clearFindHighlights();
+            const bar = this.querySelector<HTMLElement>("[data-find-bar]");
+            if (bar) bar.hidden = true;
+            this.findOpen = false;
+            this.updateFindCount();
+        }
+
+        private updateFindCount(): void {
+            const el = this.querySelector<HTMLElement>("[data-find-count]");
+            if (!el) return;
+            const total = this.findMatches.length;
+            const current = total > 0 && this.findIndex >= 0 ? this.findIndex + 1 : 0;
+            el.textContent = `${current} / ${total}`;
+        }
+
+        private highlightFindMatches(): void {
+            const doc = this.findDoc;
+            if (!doc) return;
+            const activeRange = this.findIndex >= 0 ? this.findMatches[this.findIndex] : undefined;
+            try {
+                const win = doc.defaultView as (Window & {
+                    CSS?: { highlights?: Map<string, unknown> };
+                    Highlight?: new (...ranges: Range[]) => unknown;
+                }) | null;
+                if (win?.CSS?.highlights && typeof win.Highlight === "function") {
+                    if (!doc.getElementById("sf-find-highlight-style")) {
+                        const style = doc.createElement("style");
+                        style.id = "sf-find-highlight-style";
+                        style.textContent = "::highlight(sf-find){background-color:#fde047;color:#111}::highlight(sf-find-active){background-color:#fb923c;color:#111}";
+                        (doc.head ?? doc.documentElement)?.append(style);
+                    }
+                    win.CSS.highlights.set("sf-find", new win.Highlight(...this.findMatches));
+                    if (activeRange) {
+                        win.CSS.highlights.set("sf-find-active", new win.Highlight(activeRange));
+                    } else {
+                        win.CSS.highlights.delete("sf-find-active");
+                    }
+                } else if (activeRange) {
+                    const sel = doc.defaultView?.getSelection?.();
+                    if (sel) {
+                        sel.removeAllRanges();
+                        sel.addRange(activeRange);
+                    }
+                }
+            } catch {}
+            if (activeRange) {
+                try {
+                    const parentEl = activeRange.startContainer.nodeType === 1
+                        ? (activeRange.startContainer as Element)
+                        : activeRange.startContainer.parentElement;
+                    parentEl?.scrollIntoView?.({ block: "center", inline: "nearest" });
+                } catch {}
+            }
+            this.updateFindCount();
+        }
+
+        private runFindInPage(rawQuery: string): void {
+            this.clearFindHighlights();
+            const query = rawQuery;
+            const tab = this.active();
+            if (!query || !tab?.iframe) {
+                this.updateFindCount();
+                return;
+            }
+            let doc: Document | null = null;
+            try { doc = tab.iframe.contentDocument; } catch { doc = null; }
+            const root = doc?.body ?? doc?.documentElement;
+            if (!doc || !root) {
+                this.updateFindCount();
+                return;
+            }
+            const needle = this.findCaseSensitive ? query : query.toLocaleLowerCase();
+            const skipTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "TEXTAREA", "INPUT", "SELECT"]);
+            const matches: Range[] = [];
+            try {
+                const walker = doc.createTreeWalker(root, 4 /* SHOW_TEXT */);
+                let node: Node | null;
+                while ((node = walker.nextNode()) && matches.length < 500) {
+                    const text = node.nodeValue ?? "";
+                    if (!text) continue;
+                    const parent = node.parentElement;
+                    if (!parent || skipTags.has(parent.tagName.toUpperCase())) continue;
+                    const hay = this.findCaseSensitive ? text : text.toLocaleLowerCase();
+                    let pos = 0;
+                    while (matches.length < 500) {
+                        const hit = hay.indexOf(needle, pos);
+                        if (hit < 0) break;
+                        const range = doc.createRange();
+                        range.setStart(node, hit);
+                        range.setEnd(node, hit + query.length);
+                        matches.push(range);
+                        pos = hit + Math.max(1, query.length);
+                    }
+                }
+            } catch {}
+            this.findDoc = doc;
+            this.findMatches = matches;
+            this.findIndex = matches.length > 0 ? 0 : -1;
+            this.highlightFindMatches();
+        }
+
+        private stepFind(delta: 1 | -1): void {
+            if (!this.findMatches.length) {
+                const val = this.querySelector<HTMLInputElement>("[data-find-input]")?.value ?? "";
+                if (val) this.runFindInPage(val);
+                return;
+            }
+            this.findIndex = (this.findIndex + delta + this.findMatches.length) % this.findMatches.length;
+            this.highlightFindMatches();
+        }
+
+        private hideOmniboxSuggestions(): void {
+            this.omniboxItems = [];
+            this.omniboxIndex = -1;
+            const list = this.querySelector<HTMLElement>("[data-omnibox-list]");
+            if (list) {
+                list.hidden = true;
+                list.replaceChildren();
+            }
+        }
+
+        private highlightOmniboxSelection(): void {
+            const list = this.querySelector<HTMLElement>("[data-omnibox-list]");
+            if (!list) return;
+            for (const btn of Array.from(list.querySelectorAll<HTMLElement>("[data-omnibox-index]"))) {
+                btn.classList.toggle("is-selected", Number(btn.dataset.omniboxIndex) === this.omniboxIndex);
+            }
+        }
+
+        private activateOmniboxSuggestion(item: OmniboxSuggestion): void {
+            this.hideOmniboxSuggestions();
+            if (item.kind === "tab" && item.tabId) {
+                this.select(item.tabId);
+                return;
+            }
+            this.element<HTMLInputElement>("[data-address]").value = item.value;
+            void this.navigate(item.value);
+        }
+
+        private renderOmniboxSuggestions(rawInput: string): void {
+            const list = this.querySelector<HTMLElement>("[data-omnibox-list]");
+            if (!list) return;
+            const q = rawInput.trim().toLocaleLowerCase();
+            if (!q) {
+                this.hideOmniboxSuggestions();
+                return;
+            }
+            const items: OmniboxSuggestion[] = [];
+            const seenValues = new Set<string>();
+            const push = (item: OmniboxSuggestion) => {
+                if (items.length >= 7) return;
+                const key = item.kind === "tab" ? `tab:${item.tabId}` : item.value.toLocaleLowerCase();
+                if (seenValues.has(key)) return;
+                seenValues.add(key);
+                items.push(item);
+            };
+            // 1. Matching open tabs (Chrome "Switch to tab")
+            for (const t of this.tabs) {
+                if (t.id === this.activeId || !t.url) continue;
+                const display = this.sfDisplay(t) ?? t.url;
+                if (`${t.title} ${display}`.toLocaleLowerCase().includes(q)) {
+                    push({ kind: "tab", label: t.title || display, sub: display, value: display, tabId: t.id });
+                }
+            }
+            // 2. Internal sf:// pages
+            for (const sf of SF_OMNIBOX_PAGES) {
+                if (`${sf.value} ${sf.title}`.toLocaleLowerCase().includes(q)) {
+                    push({ kind: "sf", label: sf.title, sub: sf.value, value: sf.value });
+                }
+            }
+            // 3. Bookmarks
+            for (const bm of this.data.bookmarks) {
+                if (`${bm.title} ${bm.url}`.toLocaleLowerCase().includes(q)) {
+                    push({ kind: "bookmark", label: bm.title || bm.url, sub: bm.url, value: bm.url });
+                }
+            }
+            // 4. History
+            for (const h of this.data.history) {
+                if (`${h.title} ${h.url}`.toLocaleLowerCase().includes(q)) {
+                    push({ kind: "history", label: h.title || h.url, sub: h.url, value: h.url });
+                }
+            }
+            // 5. Default shortcuts
+            for (const sc of DEFAULT_SHORTCUTS) {
+                if (`${sc.title} ${sc.url}`.toLocaleLowerCase().includes(q)) {
+                    push({ kind: "shortcut", label: sc.title, sub: sc.url, value: sc.url });
+                }
+            }
+
+            this.omniboxItems = items;
+            this.omniboxIndex = -1;
+            if (!items.length) {
+                this.hideOmniboxSuggestions();
+                return;
+            }
+            const badges: Record<OmniboxSuggestion["kind"], string> = {
+                tab: "Switch to tab",
+                sf: "Superfission",
+                bookmark: "Bookmark",
+                history: "History",
+                shortcut: "Site",
+            };
+            const fragment = document.createDocumentFragment();
+            items.forEach((item, index) => {
+                const li = document.createElement("li");
+                li.setAttribute("role", "option");
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "workspace-omnibox-item";
+                btn.dataset.omniboxIndex = String(index);
+                const kind = document.createElement("span");
+                kind.className = "workspace-omnibox-kind";
+                kind.textContent = badges[item.kind];
+                const text = document.createElement("span");
+                text.className = "workspace-omnibox-text";
+                text.textContent = item.label;
+                const sub = document.createElement("span");
+                sub.className = "workspace-omnibox-sub";
+                sub.textContent = item.sub;
+                btn.append(kind, text, sub);
+                li.append(btn);
+                fragment.append(li);
+            });
+            list.replaceChildren(fragment);
+            list.hidden = false;
+        }
+
+        private toggleTabSearch(): void {
+            if (this.tabSearchOpen) this.closeTabSearch();
+            else this.openTabSearch();
+        }
+
+        private openTabSearch(): void {
+            const box = this.querySelector<HTMLElement>("[data-tab-search]");
+            const input = this.querySelector<HTMLInputElement>("[data-tab-search-input]");
+            if (!box || !input) return;
+            this.closeSiteInfo();
+            this.closeTabContextMenu();
+            box.hidden = false;
+            this.tabSearchOpen = true;
+            this.querySelector<HTMLButtonElement>('[data-action="toggle-tab-search"]')?.setAttribute("aria-expanded", "true");
+            input.value = "";
+            this.renderTabSearch();
+            input.focus();
+        }
+
+        private closeTabSearch(): void {
+            const box = this.querySelector<HTMLElement>("[data-tab-search]");
+            if (box) box.hidden = true;
+            this.tabSearchOpen = false;
+            this.querySelector<HTMLButtonElement>('[data-action="toggle-tab-search"]')?.setAttribute("aria-expanded", "false");
+        }
+
+        private renderTabSearch(): void {
+            const list = this.querySelector<HTMLElement>("[data-tab-search-list]");
+            if (!list) return;
+            const q = (this.querySelector<HTMLInputElement>("[data-tab-search-input]")?.value ?? "").trim().toLocaleLowerCase();
+            const frag = document.createDocumentFragment();
+            const openMatches = this.tabs.filter((t) => !q || `${t.title} ${this.sfDisplay(t) ?? t.url} ${t.groupColor ?? ""}`.toLocaleLowerCase().includes(q));
+            const openHead = document.createElement("p");
+            openHead.className = "workspace-tab-search-section";
+            openHead.textContent = `Open tabs (${openMatches.length})`;
+            frag.append(openHead);
+            for (const t of openMatches) {
+                const row = document.createElement("div");
+                row.className = "workspace-tab-search-row";
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.dataset.action = "tab-search-select";
+                btn.dataset.id = t.id;
+                const labelWrap = document.createElement("div");
+                labelWrap.style.minWidth = "0";
+                const title = document.createElement("span");
+                title.textContent = `${t.pinned ? "📌 " : ""}${t.muted ? "🔇 " : ""}${t.title}`;
+                const sub = document.createElement("small");
+                sub.textContent = this.sfDisplay(t) ?? (t.url || "New tab");
+                labelWrap.append(title, sub);
+                btn.append(labelWrap);
+                row.append(btn);
+                if (!t.pinned) {
+                    const closeBtn = document.createElement("button");
+                    closeBtn.type = "button";
+                    closeBtn.className = "workspace-icon-button";
+                    closeBtn.dataset.action = "tab-search-close";
+                    closeBtn.dataset.id = t.id;
+                    closeBtn.setAttribute("aria-label", `Close ${t.title}`);
+                    closeBtn.append(this.icon("m6 6 12 12M6 18 18 6"));
+                    row.append(closeBtn);
+                }
+                frag.append(row);
+            }
+            const closedMatches = [...this.closedTabs].reverse().filter((c) => !q || `${c.title} ${c.url}`.toLocaleLowerCase().includes(q));
+            if (closedMatches.length) {
+                const closedHead = document.createElement("p");
+                closedHead.className = "workspace-tab-search-section";
+                closedHead.textContent = `Recently closed (${closedMatches.length})`;
+                frag.append(closedHead);
+                closedMatches.forEach((entry, revIdx) => {
+                    const origIdx = this.closedTabs.length - 1 - revIdx;
+                    const row = document.createElement("div");
+                    row.className = "workspace-tab-search-row";
+                    const btn = document.createElement("button");
+                    btn.type = "button";
+                    btn.dataset.action = "tab-search-reopen";
+                    btn.dataset.index = String(origIdx);
+                    const labelWrap = document.createElement("div");
+                    labelWrap.style.minWidth = "0";
+                    const title = document.createElement("span");
+                    title.textContent = entry.title || entry.url;
+                    const sub = document.createElement("small");
+                    sub.textContent = entry.url;
+                    labelWrap.append(title, sub);
+                    btn.append(labelWrap);
+                    row.append(btn);
+                    frag.append(row);
+                });
+            }
+            list.replaceChildren(frag);
+        }
+
+        private toggleSiteInfo(): void {
+            if (this.siteInfoOpen) this.closeSiteInfo();
+            else this.openSiteInfo();
+        }
+
+        private openSiteInfo(): void {
+            const box = this.querySelector<HTMLElement>("[data-site-info]");
+            if (!box) return;
+            this.closeTabSearch();
+            this.closeTabContextMenu();
+            const tab = this.active();
+            const sf = tab ? this.sfDisplay(tab) : null;
+            const hostEl = box.querySelector<HTMLElement>("[data-site-info-host]");
+            const descEl = box.querySelector<HTMLElement>("[data-site-info-desc]");
+            const muteBtn = box.querySelector<HTMLButtonElement>("[data-site-mute-btn]");
+            const copyBtn = box.querySelector<HTMLButtonElement>('[data-action="site-copy-url"]');
+            if (sf) {
+                if (hostEl) hostEl.textContent = sf;
+                if (descEl) descEl.textContent = "Built-in Superfission page running locally in your workspace.";
+            } else if (tab?.url) {
+                let host = tab.url;
+                let secure = false;
+                try {
+                    const parsed = new URL(tab.url);
+                    host = parsed.hostname;
+                    secure = parsed.protocol === "https:";
+                } catch {}
+                if (hostEl) hostEl.textContent = host;
+                if (descEl) {
+                    descEl.textContent = secure
+                        ? "HTTPS page proxied through your Superfission Wisp connection."
+                        : "HTTP page proxied through your Superfission Wisp connection.";
+                }
+            } else {
+                if (hostEl) hostEl.textContent = "Superfission";
+                if (descEl) descEl.textContent = "New tab page — enter any web address or search query.";
+            }
+            if (muteBtn) {
+                muteBtn.hidden = !tab?.iframe;
+                muteBtn.textContent = tab?.muted ? "Unmute site" : "Mute site";
+            }
+            if (copyBtn) copyBtn.disabled = !tab?.url;
+            const anchor = this.querySelector<HTMLElement>("[data-site-icon]")?.getBoundingClientRect();
+            if (anchor && anchor.width > 0) {
+                box.style.left = `${Math.max(8, Math.min((window.innerWidth || 1024) - 310, Math.round(anchor.left)))}px`;
+                box.style.top = `${Math.round(anchor.bottom + 8)}px`;
+            }
+            box.hidden = false;
+            this.siteInfoOpen = true;
+            this.querySelector<HTMLElement>("[data-site-icon]")?.setAttribute("aria-expanded", "true");
+        }
+
+        private closeSiteInfo(): void {
+            const box = this.querySelector<HTMLElement>("[data-site-info]");
+            if (box) box.hidden = true;
+            this.siteInfoOpen = false;
+            this.querySelector<HTMLElement>("[data-site-icon]")?.setAttribute("aria-expanded", "false");
+        }
+
+        private printActiveTab(): void {
+            const tab = this.active();
+            if (!tab?.iframe?.contentWindow) {
+                this.status("Open a webpage tab first to print it.");
+                return;
+            }
+            try {
+                tab.iframe.contentWindow.focus();
+                tab.iframe.contentWindow.print();
+            } catch {
+                this.status("Could not open the print dialog for this page.");
+            }
+        }
+
+        private viewPageSource(): void {
+            const tab = this.active();
+            if (!tab?.iframe?.contentDocument?.documentElement) {
+                this.status("Open a webpage tab first to view its page source.");
+                return;
+            }
+            let html = "";
+            try {
+                html = tab.iframe.contentDocument.documentElement.outerHTML;
+            } catch {
+                this.status("Page source is not readable for this tab.");
+                return;
+            }
+            const escaped = html
+                .slice(0, 500_000)
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;");
+            const sourceUrl = this.sfDisplay(tab) ?? tab.url;
+            const safeTitle = `view-source:${sourceUrl.replace(/[<>&"]/g, "")}`;
+            const docHtml = [
+                "<!doctype html>",
+                "<" + "html>",
+                "<" + "head><meta charset=\"utf-8\"><" + "title>", safeTitle, "</" + "title>",
+                "<" + "style>body{margin:0;padding:16px 20px;background:#14171f;color:#e2e8f0;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;}</" + "style>",
+                "</" + "head>",
+                "<" + "body><pre>", escaped, "</pre></" + "body>",
+                "</" + "html>",
+            ].join("");
+            let blobUrl: string | undefined;
+            try {
+                if (typeof URL.createObjectURL === "function") {
+                    blobUrl = URL.createObjectURL(new Blob([docHtml], { type: "text/html;charset=utf-8" }));
+                }
+            } catch {
+                blobUrl = undefined;
+            }
+            const created = this.newTab(Math.max(this.pinnedCount(), this.tabs.indexOf(tab) + 1));
+            if (!created) {
+                if (blobUrl) try { URL.revokeObjectURL(blobUrl); } catch {}
+                return;
+            }
+            const iframe = document.createElement("iframe");
+            iframe.title = `view-source:${sourceUrl}`;
+            if (blobUrl) iframe.src = blobUrl;
+            else iframe.srcdoc = docHtml;
+            created.iframe = iframe;
+            created.blobUrl = blobUrl;
+            created.url = `view-source:${sourceUrl}`;
+            created.title = `view-source:${tab.title || sourceUrl}`;
+            this.element("[data-stage]").append(iframe);
+            this.select(created.id);
+            this.status(`Viewing source of ${sourceUrl}.`);
+        }
+
+        private async toggleFullscreen(): Promise<void> {
+            try {
+                if (document.fullscreenElement) {
+                    await document.exitFullscreen();
+                } else if (document.documentElement.requestFullscreen) {
+                    await document.documentElement.requestFullscreen();
+                }
+            } catch {
+                this.status("Fullscreen mode is not available in this browser.");
+            }
+        }
+
+        private recordDownload(filename: string, url: string): void {
+            this.downloads.unshift({
+                id: crypto.randomUUID(),
+                filename,
+                url,
+                visitedAt: Date.now(),
+            });
+            if (this.downloads.length > 100) this.downloads.length = 100;
+            if (this.library === "downloads" && !this.element("[data-library]").hidden) {
+                this.renderLibrary();
+            }
+        }
+
+        private showLibrary(kind: "bookmarks" | "history" | "downloads"): void {
             this.library = kind;
             this.element("[data-library]").hidden = false;
             this.element<HTMLInputElement>("[data-filter]").value = "";
@@ -4246,23 +4982,67 @@ export function defineBrowserWorkspace(): void {
             this.element("[data-library]").hidden = true;
             this.libraryExpanded();
             const compact = window.matchMedia?.("(max-width: 480px)").matches;
-            const fallback = compact && this.library === "history" ? "bookmarks" : this.library;
-            this.element(`[data-action="${fallback}"]`).focus();
+            const fallback = this.library === "downloads" || (compact && this.library === "history") ? "bookmarks" : this.library;
+            this.querySelector<HTMLElement>(`[data-action="${fallback}"]`)?.focus();
         }
 
         private libraryExpanded(): void {
+            const open = !this.element("[data-library]").hidden;
             for (const kind of ["bookmarks", "history"]) {
-                this.element(`[data-action="${kind}"]`).setAttribute("aria-expanded", String(!this.element("[data-library]").hidden && kind === this.library));
+                this.element(`[data-action="${kind}"]`).setAttribute("aria-expanded", String(open && kind === this.library));
+            }
+            for (const btn of Array.from(this.querySelectorAll<HTMLElement>("[data-library-tab]"))) {
+                btn.setAttribute("aria-selected", String(btn.dataset.libraryTab === this.library));
             }
         }
 
         private renderLibrary(): void {
-            this.element("[data-library-title]").textContent = this.library === "bookmarks" ? "Bookmarks" : "History";
+            const titles = { bookmarks: "Bookmarks", history: "History", downloads: "Downloads" };
+            this.element("[data-library-title]").textContent = titles[this.library];
+            for (const btn of Array.from(this.querySelectorAll<HTMLElement>("[data-library-tab]"))) {
+                btn.setAttribute("aria-selected", String(btn.dataset.libraryTab === this.library));
+            }
             const query = this.element<HTMLInputElement>("[data-filter]").value.trim().toLocaleLowerCase();
-            const pages = query ? this.data[this.library].filter((page) => `${page.title} ${page.url}`.toLocaleLowerCase().includes(query)) : this.data[this.library];
             const root = this.element("[data-library-items]");
             const focusInList = root.contains(document.activeElement);
             const fragment = document.createDocumentFragment();
+            if (this.library === "downloads") {
+                const items = query
+                    ? this.downloads.filter((d) => `${d.filename} ${d.url}`.toLocaleLowerCase().includes(query))
+                    : this.downloads;
+                if (!items.length) {
+                    const empty = document.createElement("li");
+                    empty.textContent = query ? "No matching downloads." : "No downloads in this session yet.";
+                    fragment.append(empty);
+                }
+                for (const dl of items) {
+                    const item = document.createElement("li");
+                    const open = document.createElement("button");
+                    open.type = "button";
+                    open.dataset.action = "open-page";
+                    open.dataset.url = dl.url;
+                    const title = document.createElement("span");
+                    title.textContent = dl.filename;
+                    const url = document.createElement("small");
+                    url.textContent = dl.url;
+                    open.append(title, url);
+                    item.append(open);
+                    const remove = document.createElement("button");
+                    remove.type = "button";
+                    remove.dataset.action = "remove-download";
+                    remove.dataset.id = dl.id;
+                    remove.append(this.icon("m6 6 12 12M6 18 18 6"));
+                    remove.setAttribute("aria-label", `Remove ${dl.filename}`);
+                    item.append(remove);
+                    fragment.append(item);
+                }
+                root.replaceChildren(fragment);
+                if (focusInList && !root.contains(document.activeElement)) {
+                    this.element<HTMLInputElement>("[data-filter]").focus();
+                }
+                return;
+            }
+            const pages = query ? this.data[this.library].filter((page) => `${page.title} ${page.url}`.toLocaleLowerCase().includes(query)) : this.data[this.library];
             if (!pages.length) {
                 const empty = document.createElement("li");
                 empty.textContent = query ? "No matching saved pages." : this.library === "history" && !this.data.saveVisits ? "History saving is off." : "No saved pages yet.";
@@ -4325,8 +5105,9 @@ export function defineBrowserWorkspace(): void {
             const url = URL.createObjectURL(blob);
             const link = document.createElement("a");
             link.href = url;
-            link.download = "nebula-bookmarks.json";
+            link.download = "superfission-bookmarks.json";
             link.click();
+            this.recordDownload("superfission-bookmarks.json", "sf://bookmarks");
             setTimeout(() => URL.revokeObjectURL(url), 1000);
             this.status("Bookmark export prepared. It includes saved page addresses; share it carefully.");
         }
@@ -4412,9 +5193,12 @@ export function defineBrowserWorkspace(): void {
             const openMenu = this.querySelector<HTMLDetailsElement>(".workspace-menu[open]");
             if (openMenu && !rawTarget.closest(".workspace-menu")) openMenu.open = false;
             if (this.tabMenuTargetId && !rawTarget.closest("[data-tab-menu]")) this.closeTabContextMenu();
+            if (this.tabSearchOpen && !rawTarget.closest('[data-tab-search], [data-action="toggle-tab-search"]')) this.closeTabSearch();
+            if (this.siteInfoOpen && !rawTarget.closest('[data-site-info], [data-action="toggle-site-info"]')) this.closeSiteInfo();
             if (!target || !this.contains(target)) return;
             const menu = target.closest<HTMLDetailsElement>(".workspace-menu");
-            if (menu) menu.open = false;
+            const keepMenuOpen = target.dataset.action === "zoom-in" || target.dataset.action === "zoom-out" || target.dataset.action === "zoom-reset";
+            if (menu && !keepMenuOpen) menu.open = false;
             const action = target.dataset.action;
             const tab = this.active();
             if (action?.startsWith("tab-ctx-")) {
@@ -4508,9 +5292,63 @@ export function defineBrowserWorkspace(): void {
             }
             else if (action === "show-bookmarks") this.showLibrary("bookmarks");
             else if (action === "show-history") this.showLibrary("history");
+            else if (action === "show-downloads") this.showLibrary("downloads");
             else if (action === "close-library") this.closeLibrary();
-            else if (action === "close-extension-popup") this.closeExtensionPopup();
+            else if (action === "open-find") this.openFindBar();
+            else if (action === "find-next") this.stepFind(1);
+            else if (action === "find-prev") this.stepFind(-1);
+            else if (action === "find-close") this.closeFindBar();
+            else if (action === "find-case") {
+                this.findCaseSensitive = !this.findCaseSensitive;
+                target.setAttribute("aria-pressed", String(this.findCaseSensitive));
+                const val = this.querySelector<HTMLInputElement>("[data-find-input]")?.value ?? "";
+                this.runFindInPage(val);
+            } else if (action === "zoom-in") this.stepZoom(1);
+            else if (action === "zoom-out") this.stepZoom(-1);
+            else if (action === "zoom-reset") {
+                if (tab) this.setTabZoom(tab, 100);
+            } else if (action === "toggle-fullscreen") void this.toggleFullscreen();
+            else if (action === "print-page") this.printActiveTab();
+            else if (action === "view-source") this.viewPageSource();
+            else if (action === "toggle-tab-search") this.toggleTabSearch();
+            else if (action === "close-tab-search") this.closeTabSearch();
+            else if (action === "tab-search-select" && target.dataset.id) {
+                this.select(target.dataset.id);
+                this.closeTabSearch();
+            } else if (action === "tab-search-close" && target.dataset.id) {
+                this.closeTabById(target.dataset.id);
+                this.renderTabSearch();
+            } else if (action === "tab-search-reopen") {
+                const idx = Number(target.dataset.index);
+                if (Number.isInteger(idx) && idx >= 0 && idx < this.closedTabs.length) {
+                    const [entry] = this.closedTabs.splice(idx, 1);
+                    const created = this.newTab(undefined, {
+                        pinned: entry.pinned,
+                        muted: entry.muted,
+                        groupColor: entry.groupColor,
+                    });
+                    if (created) void this.navigate(entry.url, created);
+                }
+                this.closeTabSearch();
+            } else if (action === "toggle-site-info") this.toggleSiteInfo();
+            else if (action === "close-site-info") this.closeSiteInfo();
+            else if (action === "site-copy-url") {
+                const url = tab ? (this.sfDisplay(tab) ?? tab.url) : "";
+                if (url) {
+                    void navigator.clipboard?.writeText?.(url)
+                        .then(() => this.status("URL copied to clipboard."))
+                        .catch(() => this.status("Could not copy URL."));
+                }
+                this.closeSiteInfo();
+            } else if (action === "site-toggle-mute" && tab) {
+                this.toggleMuteTab(tab.id);
+                this.closeSiteInfo();
+            } else if (action === "remove-download" && target.dataset.id) {
+                this.downloads = this.downloads.filter((d) => d.id !== target.dataset.id);
+                this.renderLibrary();
+            } else if (action === "close-extension-popup") this.closeExtensionPopup();
             else if (action === "open-app") {
+                this.closeSiteInfo();
                 void this.navigate(target.dataset.sf ? `sf://${target.dataset.sf}` : new URL(target.dataset.path!, window.location.href).href);
             } else if (action === "open-page" || action === "open-shortcut" || action === "open-bookmark") {
                 void this.navigate(target.dataset.url!);
@@ -4518,11 +5356,13 @@ export function defineBrowserWorkspace(): void {
                 this.libraryExpanded();
                 this.element<HTMLInputElement>("[data-address]").focus();
             } else if (action === "remove-page") {
-                this.data[this.library] = this.data[this.library].filter((page) => page.url !== target.dataset.url);
-                this.persist();
-                this.updateBookmark();
-                this.renderSavedPages();
-                this.renderLibrary();
+                if (this.library === "bookmarks" || this.library === "history") {
+                    this.data[this.library] = this.data[this.library].filter((page) => page.url !== target.dataset.url);
+                    this.persist();
+                    this.updateBookmark();
+                    this.renderSavedPages();
+                    this.renderLibrary();
+                }
             } else if (action === "clear-history") {
                 this.data.history = [];
                 this.persist();

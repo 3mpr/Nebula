@@ -1129,6 +1129,88 @@ test("Chrome tab features: pinning, real media muting, grouping, duplicating, cl
     } finally { app.close(); }
 });
 
+test("Chrome Find in Page, per-tab Zoom, Omnibox autocomplete, Tab Search, Site Info, Downloads, View Source, and Ctrl+1..9 shortcuts", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://alpha.example/article");
+        const iframe = app.query("iframe");
+        const doc = app.window.document.implementation.createHTMLDocument("Alpha Article");
+        doc.body.innerHTML = "<p>Superfission splits atoms. Superfission is fast. superfission!</p>";
+        Object.defineProperty(iframe, "contentDocument", { configurable: true, value: doc });
+
+        // 1. Find in Page via Ctrl+F: counts case-insensitive vs case-sensitive matches and cycles cleanly.
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+        await settle();
+        assert.equal(app.query("[data-find-bar]").hidden, false);
+        const findInput = app.query("[data-find-input]");
+        findInput.value = "Superfission";
+        findInput.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+        assert.equal(app.query("[data-find-count]").textContent, "1 / 3");
+        await app.click("find-next");
+        assert.equal(app.query("[data-find-count]").textContent, "2 / 3");
+        await app.click("find-case");
+        assert.equal(app.query("[data-find-count]").textContent, "1 / 2", "case-sensitive excludes lowercase match");
+        await app.click("find-close");
+        assert.equal(app.query("[data-find-bar]").hidden, true);
+
+        // 2. Per-tab Zoom via Ctrl+= / badge reset.
+        assert.equal(app.query("[data-zoom-badge]").hidden, true);
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "=", ctrlKey: true, bubbles: true }));
+        assert.equal(app.query("[data-zoom-badge]").hidden, false);
+        assert.equal(app.query("[data-zoom-badge]").textContent, "110%");
+        assert.equal(doc.documentElement.style.zoom, "110%");
+        await app.click("zoom-reset");
+        assert.equal(app.query("[data-zoom-badge]").hidden, true);
+        assert.equal(doc.documentElement.style.zoom, "");
+
+        // 3. Site Info popover opens from the address bar icon.
+        await app.click("toggle-site-info");
+        assert.equal(app.query("[data-site-info]").hidden, false);
+        assert.equal(app.query("[data-site-info-host]").textContent, "alpha.example");
+        await app.click("close-site-info");
+        assert.equal(app.query("[data-site-info]").hidden, true);
+
+        // 4. View Page Source (Ctrl+U) opens a safe view-source tab.
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "u", ctrlKey: true, bubbles: true }));
+        await settle();
+        assert.equal(app.root.querySelectorAll('[role="tab"]').length, 2);
+        assert.match(app.query("[data-address]").value, /^view-source:https:\/\/alpha\.example\/article/);
+
+        // 5. Omnibox autocomplete offers "Switch to tab" for other open tabs and sf:// pages.
+        const address = app.query("[data-address]");
+        address.value = "alpha";
+        address.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+        assert.equal(app.query("[data-omnibox-list]").hidden, false);
+        assert.match(app.query("[data-omnibox-list]").textContent, /Switch to tab/);
+        address.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+        app.query("[data-address-form]").dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+        await settle();
+        assert.equal(app.query("[data-address]").value, "https://alpha.example/article", "selecting Switch to tab focuses tab 1");
+
+        // 6. Ctrl+2 switches straight to tab 2; Ctrl+1 switches back to tab 1.
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "2", ctrlKey: true, bubbles: true }));
+        assert.match(app.query("[data-address]").value, /^view-source:/);
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "1", ctrlKey: true, bubbles: true }));
+        assert.equal(app.query("[data-address]").value, "https://alpha.example/article");
+
+        // 7. Tab Search (Ctrl+Shift+A) filters open tabs and switches on Enter.
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "A", ctrlKey: true, shiftKey: true, bubbles: true }));
+        assert.equal(app.query("[data-tab-search]").hidden, false);
+        const tsInput = app.query("[data-tab-search-input]");
+        tsInput.value = "view-source";
+        tsInput.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+        tsInput.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+        await settle();
+        assert.equal(app.query("[data-tab-search]").hidden, true);
+        assert.match(app.query("[data-address]").value, /^view-source:/);
+
+        // 8. Downloads Manager via sf://downloads & Ctrl+J.
+        await app.go("sf://downloads");
+        assert.equal(app.query("[data-library]").hidden, false);
+        assert.equal(app.query("[data-library-title]").textContent, "Downloads");
+    } finally { app.close(); }
+});
+
 test("internal destinations preserve CDN package prefix even when hosted at root or locale root", async () => {
     for (const hostUrl of [
         "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/index.svg",
