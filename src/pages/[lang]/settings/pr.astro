@@ -381,6 +381,11 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
               testButton.disabled = false;
           }
           if (customUrl) custom.value = customUrl;
+          try {
+              if (window.parent && window.parent !== window) {
+                  window.parent.postMessage({ type: "superfission-connection-updated" }, location.origin);
+              }
+          } catch {}
           setFeedback("Wisp server selection saved.", "success");
           try { toast(".wispUrlMessage"); } catch { /* Inline feedback is available before toast hydration. */ }
       });
@@ -434,8 +439,13 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
       const button = Elements.exists<HTMLButtonElement>(await vals.next());
       const selectEl = Elements.exists<HTMLSelectElement>(await vals.next());
       selectEl.value = await defaultStore.getVal(SettingsVals.proxy.transport.key) ?? "";
-      Elements.attachEvent(button, "click", () => {
-          Settings.proxy.transport(selectEl.value as "libcurl" | "epoxy");
+      Elements.attachEvent(button, "click", async () => {
+          await Settings.proxy.transport(selectEl.value as "libcurl" | "epoxy");
+          try {
+              if (window.parent && window.parent !== window) {
+                  window.parent.postMessage({ type: "superfission-connection-updated" }, location.origin);
+              }
+          } catch {}
           toast(".transportMessage");
       });
   };

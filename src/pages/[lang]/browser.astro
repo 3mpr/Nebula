@@ -6,6 +6,6 @@ export const getStaticPaths = () => STATIC_PATHS.map(({ params }) => ({ params: 
 const lang = getLangFromUrl(Astro.url);
 ---
 
-<Layout title="Browser" noHeader="browser">
+<Layout title="Superfission" noHeader="browser">
   <BrowserWorkspace lang={lang} />
 </Layout>

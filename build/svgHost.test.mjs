@@ -326,8 +326,8 @@ test(
 		);
 		const svg = buildLocalizedStaticSvg(html, 'en_US/index.html', true);
 		parseSvg(svg);
-		assert.match(svg, /href="\.\/en_US\/browser\/index\.svg\?url=sf%3A%2F%2Fgames"/);
-		assert.match(svg, /href="\.\/en_US\/browser\/index\.svg\?url=sf%3A%2F%2Fai"/);
+		assert.match(svg, /<nebula-browser\b/);
+		assert.match(svg, /data-sf="connection"/);
 		assert.match(svg, /href="\.\/favicon\.svg"/);
 		assert.match(svg, /href="\.\/nebula\.css"/);
 		assert.doesNotMatch(svg, /href="(?:\.\.\/)?en_US\/(?:games\/)?"/);
@@ -598,9 +598,10 @@ test(
 			'utf8'
 		);
 		parseSvg(svg);
-		assert.match(svg, /id="nebula-input"/);
-		assert.match(svg, /src="\.\/loading\/(?:index\.html)?"/);
-		assert.match(svg, /href="\.\/en_US\/settings\/appearance\/index\.svg"/);
+		assert.match(svg, /<nebula-browser\b/);
+		assert.match(svg, /<sf-connection-settings\b/);
+		assert.match(svg, /data-sf="connection"/);
+		assert.doesNotMatch(svg, /id="nebula-input"/);
 		assert.doesNotMatch(svg, /Loading\s*Superfission/);
 		assert.doesNotMatch(svg, /(?:location\.replace|navigate\()/);
 		assert.doesNotMatch(svg, /id="app-frame"/);

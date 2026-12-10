@@ -20,6 +20,7 @@ interface BrowserTab {
     frame?: Frame;
     iframe?: HTMLIFrameElement;
     panel?: HTMLElement;
+    panelKind?: "ai" | "connection";
     attempt: number;
     loading?: boolean;
     failed?: boolean;
@@ -227,6 +228,7 @@ export function defineBrowserWorkspace(): void {
         private pendingPersist?: string;
         private persisting = false;
         private aiSourceMoved = false;
+        private connectionSourceMoved = false;
         private extensionHost?: ExtensionHostLike;
         private extensionPopup?: HTMLElement;
         private extensionPopupExtId = "";
@@ -328,6 +330,14 @@ export function defineBrowserWorkspace(): void {
             // Capture phase + stopPropagation keep Astro's router and the
             // anchor's own target=_blank from firing.
             this.addEventListener("click", (event) => this.handleLinkClick(event), { signal, capture: true });
+            // Native in-workspace panels (e.g. Connection Settings) request
+            // other internal sf:// tabs through a bubbling custom event.
+            this.addEventListener("sf:open-internal", (event) => {
+                const sf = (event as CustomEvent<{ sf?: unknown }>).detail?.sf;
+                if (typeof sf === "string" && sf.trim()) {
+                    void this.navigate(`sf://${sf.trim()}`);
+                }
+            }, { signal });
             // Embedded first-party pages post external-link clicks here
             // (see browserLinks.ts); open them as workspace tabs.
             window.addEventListener("message", (event) => {
@@ -348,6 +358,19 @@ export function defineBrowserWorkspace(): void {
                         // workspace tab).
                         const extId = typeof data.extId === "string" && data.extId ? data.extId : undefined;
                         void this.handleExtReloadMessage(extId);
+                        return;
+                    }
+                    if (data.type === "superfission-connection-updated") {
+                        // Embedded settings/pr saved Wisp server or transport:
+                        // hot-swap the live proxy transport without reloading.
+                        void import("./liveConnection")
+                            .then((mod) => mod.applyLiveProxyConnection(window))
+                            .then((live) => {
+                                if (live.applied) {
+                                    this.status(`Connection updated (${live.transportType} via ${live.wispUrl}).`);
+                                }
+                            })
+                            .catch(() => {});
                         return;
                     }
                     if (data.type === "superfission-navigate-frame") {
@@ -437,10 +460,10 @@ export function defineBrowserWorkspace(): void {
                 void this.navigate(destination);
             } else if (destination !== null) {
                 const relativeAi = /^\/(?:en_US|jp)\/ai\/?$/.test(destination);
-                // Resolve against this document (not the origin root) so
-                // package prefixes such as a jsDelivr /gh/…/dist/ base survive.
+                // Resolve against the package root so package prefixes such as
+                // a jsDelivr /gh/…/dist/ base survive at any route depth.
                 const url = webUrl(destination)
-                    ?? (relativeAi ? new URL(`../../${destination.replace(/^\//, "")}`, window.location.href).href : null);
+                    ?? (relativeAi ? new URL(destination.replace(/^\//, ""), this.packageBaseUrl()).href : null);
                 if (url) void this.navigate(url);
                 else this.status("This browser link is invalid. Use an HTTP or HTTPS address without embedded credentials.");
             }
@@ -737,12 +760,19 @@ export function defineBrowserWorkspace(): void {
                 if (!current()) return;
                 const template = engine && Object.prototype.hasOwnProperty.call(SearchEngines, engine) ? SearchEngines[engine] : SearchEngines.ddg;
                 let url = direct ?? (sf !== undefined ? this.internalUrl(sf) : resolveAddress(input, template));
-                if (sf === "browser") {
+                if (sf === "browser" || sf === "") {
+                    // Superfission IS the browser (no separate landing page):
+                    // sf://browser and sf://home open or focus a new-tab view
+                    // instead of nesting a second browser inside an iframe.
                     this.openBrowserHomeTab(target);
                     return;
                 }
                 if (sf !== undefined && sf !== "games") {
                     this.openInternal(url, signal, sf, target, opts?.inPlace);
+                    return;
+                }
+                if (sf === undefined && this.routeKeyForUrl(url) === "" && depth < 3) {
+                    this.openBrowserHomeTab(target);
                     return;
                 }
                 if (sf === undefined && this.routeKeyForUrl(url) === "games" && depth < 3) {
@@ -913,11 +943,30 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
+        private packageBaseUrl(): string {
+            const ddx = (globalThis as { __ddxBase?: unknown }).__ddxBase;
+            if (typeof ddx === "string" && ddx) {
+                try { return new URL(ddx, window.location.href).href; } catch {}
+            }
+            const parsed = new URL(window.location.href);
+            const match = /^(.*?\/)(?:en_US|jp)(?:\/|$)/.exec(parsed.pathname);
+            if (match) {
+                parsed.pathname = match[1];
+                parsed.search = "";
+                parsed.hash = "";
+                return parsed.href;
+            }
+            parsed.pathname = parsed.pathname.replace(/[^/]*$/, "");
+            parsed.search = "";
+            parsed.hash = "";
+            return parsed.href;
+        }
+
         private internalUrl(route: string): string {
             const locale = /(?:^|\/)(en_US|jp)(?:\/|$)/.test(window.location.pathname)
                 ? window.location.pathname.match(/(?:^|\/)(en_US|jp)(?:\/|$)/)?.[1]
                 : "en_US";
-            const resolved = new URL(`../../${locale}/${route ? `${route}/` : ""}`, window.location.href);
+            const resolved = new URL(`${locale}/${route ? `${route}/` : ""}`, this.packageBaseUrl());
             if (route === "catalog") resolved.search = "?page=1";
             return resolved.href;
         }
@@ -995,13 +1044,13 @@ export function defineBrowserWorkspace(): void {
             return true;
         }
 
-        // Resolve a destination against this document (not the origin root)
-        // so package prefixes on CDN-hosted builds survive.
+        // Resolve a destination against the package root (not the origin root)
+        // so package prefixes on CDN-hosted builds survive at any route depth.
         private resolveAppDestination(dest: string): string {
             const trimmed = dest.trim();
             if (/^(?:https?|sf):\/\//i.test(trimmed)) return trimmed;
             if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
-                try { return new URL(`../../${trimmed.slice(1)}`, window.location.href).href; } catch { return trimmed; }
+                try { return new URL(trimmed.slice(1), this.packageBaseUrl()).href; } catch { return trimmed; }
             }
             try { return new URL(trimmed, window.location.href).href; } catch { return trimmed; }
         }
@@ -1039,7 +1088,8 @@ export function defineBrowserWorkspace(): void {
 
         private tabShowsRoute(tab: BrowserTab, route: string | null | undefined, url: string): boolean {
             try {
-                if (route === "ai" && tab.panel) return true;
+                if (route === "ai" && tab.panel && tab.panelKind === "ai") return true;
+                if (route === "settings/pr" && tab.panel && tab.panelKind === "connection") return true;
                 if (route && tab.sfRoute && tab.sfRoute === route && !tab.frame) return true;
                 if (tab.frame || !tab.url) return false;
                 if (route !== null && route !== undefined) return this.routeKeyForUrl(tab.url) === route;
@@ -1057,7 +1107,8 @@ export function defineBrowserWorkspace(): void {
             const normalized = this.normalizeInternalUrl(url);
             for (const tab of this.tabs) {
                 if (exclude && tab === exclude) continue;
-                if (route === "ai" && tab.panel) return tab;
+                if (route === "ai" && tab.panel && tab.panelKind === "ai") return tab;
+                if (route === "settings/pr" && tab.panel && tab.panelKind === "connection") return tab;
                 if (route && tab.sfRoute && tab.sfRoute === route) return tab;
                 if (tab.frame || !tab.url) continue;
                 if (route !== null && route !== undefined) {
@@ -1159,10 +1210,8 @@ export function defineBrowserWorkspace(): void {
 
             // AI chat lives in a single panel: reuse the existing panel tab
             // (preserving chat state) instead of cloning it into a new tab.
-            // The clone path below only runs when there is no reusable panel
-            // tab (source moved/destroyed or an explicit background tab).
             if (routeKey === "ai" && mayReuseExisting) {
-                const existingPanelTab = this.tabs.find((tab) => tab.panel);
+                const existingPanelTab = this.tabs.find((tab) => tab.panel && tab.panelKind === "ai");
                 if (existingPanelTab?.panel?.isConnected) {
                     const agentHost = existingPanelTab.panel.firstElementChild;
                     if (agentHost) registerAgentExecutor(agentHost, (call, phase) => this.executeAgentTool(call, phase));
@@ -1173,6 +1222,22 @@ export function defineBrowserWorkspace(): void {
                     existingPanelTab.failed = false;
                     this.record(existingPanelTab);
                     this.select(existingPanelTab.id);
+                    return;
+                }
+            }
+            // Connection settings also lives in a dedicated native panel so
+            // Wisp/transport changes apply live inside the browser without an
+            // iframe reload or outer app chrome.
+            if (routeKey === "settings/pr" && mayReuseExisting) {
+                const existingConnTab = this.tabs.find((tab) => tab.panel && tab.panelKind === "connection");
+                if (existingConnTab?.panel?.isConnected) {
+                    existingConnTab.url = normalizedUrl;
+                    existingConnTab.title = SF_TITLES["settings/pr"];
+                    existingConnTab.sfRoute = undefined;
+                    existingConnTab.loading = false;
+                    existingConnTab.failed = false;
+                    this.record(existingConnTab);
+                    this.select(existingConnTab.id);
                     return;
                 }
             }
@@ -1211,6 +1276,11 @@ export function defineBrowserWorkspace(): void {
             // AI chat gets a dedicated panel (the AIChat component itself)
             // instead of an embedded page, so no app chrome comes with it.
             if (routeKey === "ai") {
+                if (target.panel && target.panelKind !== "ai") {
+                    try { target.panel.remove(); } catch {}
+                    target.panel = undefined;
+                    target.panelKind = undefined;
+                }
                 if (target.panel && !target.panel.isConnected) {
                     try { this.element("[data-stage]").append(target.panel); } catch {}
                 }
@@ -1229,10 +1299,16 @@ export function defineBrowserWorkspace(): void {
                         }
                         if (panel.childNodes.length) {
                             target.panel = panel;
+                            target.panelKind = "ai";
                             this.element("[data-stage]").append(panel);
                         }
                     }
                     if (target.panel) {
+                        if (target.iframe) {
+                            try { target.iframe.remove(); } catch {}
+                            target.iframe = undefined;
+                        }
+                        if (target.frame) this.detachProxiedFrame(target);
                         const agentHost = target.panel.firstElementChild;
                         // WeakMap registry, never a DOM property: same-origin
                         // proxied page scripts must not reach the executor.
@@ -1249,9 +1325,59 @@ export function defineBrowserWorkspace(): void {
                 }
                 // No AI source available: fall through to the embedded page.
             }
+            // Connection settings gets a dedicated native panel inside the
+            // browser workspace so Wisp/transport settings live directly inside
+            // Superfission and apply immediately to the live proxy controller.
+            if (routeKey === "settings/pr") {
+                if (target.panel && target.panelKind !== "connection") {
+                    try { target.panel.remove(); } catch {}
+                    target.panel = undefined;
+                    target.panelKind = undefined;
+                }
+                if (target.panel && !target.panel.isConnected) {
+                    try { this.element("[data-stage]").append(target.panel); } catch {}
+                }
+                const source = this.querySelector<HTMLElement>("[data-connection-source] > *");
+                if (source || target.panel) {
+                    if (!target.panel) {
+                        const panel = document.createElement("div");
+                        panel.className = "workspace-connection-panel";
+                        if (!this.connectionSourceMoved && source) {
+                            this.connectionSourceMoved = true;
+                            panel.append(source);
+                        } else {
+                            const existing = this.querySelector<HTMLElement>(".workspace-connection-panel > *");
+                            const cloneSource = existing ?? source;
+                            if (cloneSource) panel.append(cloneSource.cloneNode(true) as HTMLElement);
+                        }
+                        if (panel.childNodes.length) {
+                            target.panel = panel;
+                            target.panelKind = "connection";
+                            this.element("[data-stage]").append(panel);
+                        }
+                    }
+                    if (target.panel) {
+                        if (target.iframe) {
+                            try { target.iframe.remove(); } catch {}
+                            target.iframe = undefined;
+                        }
+                        if (target.frame) this.detachProxiedFrame(target);
+                        target.url = url;
+                        target.title = title;
+                        target.sfRoute = undefined;
+                        target.loading = false;
+                        target.failed = false;
+                        this.record(target);
+                        this.select(target.id);
+                        return;
+                    }
+                }
+                // No connection source available: fall through to the embedded page.
+            }
             if (target.panel) {
                 try { target.panel.remove(); } catch {}
                 target.panel = undefined;
+                target.panelKind = undefined;
             }
             if (target.frame) this.detachProxiedFrame(target);
             if (target.blobUrl) {
@@ -2948,7 +3074,7 @@ export function defineBrowserWorkspace(): void {
                 return;
             }
             if (!this.current(signal)) return;
-            let target = this.tabs.find((item) => item.panel);
+            let target = this.tabs.find((item) => item.panel && item.panelKind === "ai");
             if (target) {
                 this.select(target.id);
             } else {
@@ -3269,6 +3395,11 @@ export function defineBrowserWorkspace(): void {
             if (action === "new-tab") {
                 this.newTab();
                 this.element<HTMLInputElement>("[data-address]").focus();
+            } else if (action === "home") {
+                const empty = this.tabs.find((item) => !item.url && !item.iframe && !item.panel && !item.frame);
+                if (empty) this.select(empty.id);
+                else this.newTab();
+                this.element<HTMLInputElement>("[data-newtab-address]").focus();
             } else if (action === "select-tab") this.select(target.dataset.id!);
             else if (action === "close-tab") {
                 const index = this.tabs.findIndex((item) => item.id === target.dataset.id);

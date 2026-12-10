@@ -32,13 +32,14 @@ test("AI chat advertises the partnership with a browser-routed link and private 
     assert.match(markup, /Superfission does not save your chats; API providers may retain requests/);
 });
 
-test("AI chat is reachable from desktop and mobile navigation through the browser", async () => {
+test("AI chat is reachable from desktop and mobile navigation and the Superfission browser", async () => {
     for (const file of ["Header.astro", "MobileNavigation.astro"]) {
         const markup = await readFile(new URL(`../components/${file}`, import.meta.url), "utf8");
         assert.match(markup, /text="AI Chat" route=\{sfDestUrl\(lang, 'ai'\)\}/);
         assert.doesNotMatch(markup, /text="AI Chat"[^>]*reload/);
     }
     const home = await readFile(new URL("../pages/[lang]/index.astro", import.meta.url), "utf8");
-    assert.match(home, /href=\{sfDestUrl\(lang, 'ai'\)\}/);
-    assert.doesNotMatch(home, /data-astro-reload/);
+    assert.match(home, /<BrowserWorkspace\b/);
+    const workspace = await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8");
+    assert.match(workspace, /data-action="open-app"[^>]*data-sf="ai"/);
 });

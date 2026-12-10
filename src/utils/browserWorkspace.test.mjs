@@ -235,11 +235,37 @@ test("the AI chat destination opens in a dedicated panel without app chrome or p
     }
     const app = await fixture();
     try {
-        app.query('[data-action="open-app"]').click();
+        app.query('[data-action="open-app"][data-sf="ai"]').click();
         await settle();
         assert.deepEqual(app.state.navigations, []);
         assert.equal(app.state.frames.length, 0);
         assert.equal(app.query("iframe"), null);
+        assert.ok(app.query(".workspace-ai-panel"));
+    } finally { app.close(); }
+});
+
+test("connection settings open in a dedicated native panel inside the browser without proxying", async () => {
+    const app = await fixture();
+    try {
+        app.query('[data-action="open-app"][data-sf="connection"]').click();
+        await settle();
+        assert.deepEqual(app.state.navigations, []);
+        assert.equal(app.state.frames.length, 0);
+        assert.equal(app.query("iframe"), null);
+        const panel = app.query(".workspace-connection-panel");
+        assert.ok(panel, "Connection settings should open in a dedicated native panel");
+        assert.equal(app.query("[data-address]").value, "sf://connection");
+        assert.equal(app.query('[role="tab"]').getAttribute("aria-label"), "Connection settings");
+        assert.equal(app.query("[data-empty]").hidden, true);
+
+        // Re-opening sf://connection reuses the same panel instead of duplicating.
+        await app.go("sf://connection");
+        assert.equal(app.query(".workspace-connection-panel"), panel);
+
+        // Native panel can switch to another internal sf:// tab via sf:open-internal.
+        panel.dispatchEvent(new app.window.CustomEvent("sf:open-internal", { detail: { sf: "ai" }, bubbles: true }));
+        await settle();
+        assert.equal(app.query("[data-address]").value, "sf://ai");
         assert.ok(app.query(".workspace-ai-panel"));
     } finally { app.close(); }
 });
@@ -318,7 +344,7 @@ test("own Superfission sections are never proxied into a frame", async () => {
         assert.equal(gamesApp.query("[data-address]").value, "sf://games");
         assert.ok(gamesApp.state.navigations.some((u) => String(u).includes("gointospace.app")));
     } finally { gamesApp.close(); }
-    for (const path of ["/en_US/catalog/?page=1", "/jp/settings/pr/"]) {
+    for (const path of ["/en_US/catalog/?page=1", "/jp/settings/appearance/"]) {
         const app = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent(`https://nebula.example${path}`)}` });
         try {
             assert.deepEqual(app.state.navigations, []);
@@ -327,6 +353,14 @@ test("own Superfission sections are never proxied into a frame", async () => {
             assert.equal(app.query("iframe").name, "superfission-embed");
         } finally { app.close(); }
     }
+    const connApp = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent("https://nebula.example/jp/settings/pr/")}` });
+    try {
+        assert.deepEqual(connApp.state.navigations, []);
+        assert.equal(connApp.state.frames.length, 0);
+        assert.equal(connApp.query("iframe"), null);
+        assert.ok(connApp.query(".workspace-connection-panel"));
+        assert.equal(connApp.query("[data-address]").value, "sf://connection");
+    } finally { connApp.close(); }
     const aiApp = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent("https://nebula.example/en_US/ai/")}` });
     try {
         assert.deepEqual(aiApp.state.navigations, []);
@@ -813,14 +847,33 @@ test("internal links and static-format index.svg URLs stay inside the workspace 
         assert.equal(app.query("[data-address]").value, "sf://settings");
         assert.equal(app.state.frames.length, 0, "internal settings must not be proxied");
 
-        // Clicking an SVG-rewritten Home link also stays internal instead of escaping the workspace.
+        // Clicking an SVG-rewritten Home link opens/focuses the browser's own
+        // new-tab view instead of nesting a second browser or leaving the app.
         const homeLink = app.window.document.createElement("a");
         homeLink.href = "https://nebula.example/en_US/index.svg";
         homeLink.textContent = "Home";
         app.root.append(homeLink);
         homeLink.click();
         await settle();
-        assert.equal(app.query("[data-address]").value, "sf://home");
+        assert.equal(app.query("[data-empty]").hidden, false, "home opens the browser new-tab view");
         assert.equal(app.window.location.href, "https://nebula.example/en_US/browser/");
     } finally { app.close(); }
+});
+
+test("internal destinations preserve CDN package prefix even when hosted at root or locale root", async () => {
+    for (const hostUrl of [
+        "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/index.svg",
+        "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/en_US/",
+        "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/en_US/browser/",
+    ]) {
+        const app = await fixture(null, { url: hostUrl });
+        try {
+            await app.go("sf://catalog");
+            assert.equal(
+                app.query("iframe").getAttribute("src"),
+                "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/en_US/catalog/?page=1#nebula-embed",
+                `package prefix preserved from ${hostUrl}`,
+            );
+        } finally { app.close(); }
+    }
 });
