@@ -7,7 +7,16 @@ import {
     type BrowserData, type SavedPage,
 } from "./browserData";
 import { spaceGamesUrl } from "./space-origin";
-import { captureTabImage } from "./tabCapture";
+import {
+    buildLensPrompt,
+    captureLensSelection,
+    captureScreenRegion,
+    captureTabImage,
+    findLensElementAtPoint,
+    LENS_PRESETS,
+    type LensCaptureResult,
+    type LensRect,
+} from "./tabCapture";
 import { browserLinkDestination } from "./browserLink";
 import { isDestructiveText, isSensitiveField, registerAgentExecutor } from "./agentTools";
 import { SPACE_ORIGIN } from "astro:env/client";
@@ -229,7 +238,14 @@ export function defineBrowserWorkspace(): void {
         private pendingPersist?: string;
         private persisting = false;
         private aiSourceMoved = false;
+        private aiPanelElement?: HTMLElement;
         private connectionSourceMoved = false;
+        private lensDocked = false;
+        private lensActive = false;
+        private lensDragging = false;
+        private lensPointerId: number | null = null;
+        private lensStart = { x: 0, y: 0 };
+        private lensSelection?: { rect: LensRect; capture: LensCaptureResult };
         private extensionHost?: ExtensionHostLike;
         private extensionPopup?: HTMLElement;
         private extensionPopupExtId = "";
@@ -273,12 +289,16 @@ export function defineBrowserWorkspace(): void {
             this.extensionHost = undefined;
             this.extensionHostReady = false;
             this.pendingExtensionTabs.clear();
+            this.cancelLens();
+            this.lensDocked = false;
             try {
                 this.closeExtensionPopup();
             } catch {
                 // Popup teardown is best-effort; tabs are disposed below regardless.
             }
             for (const tab of this.tabs) this.dispose(tab);
+            try { this.aiPanelElement?.remove(); } catch {}
+            this.aiPanelElement = undefined;
             this.tabs = [];
             this.activeId = "";
         }
@@ -400,6 +420,21 @@ export function defineBrowserWorkspace(): void {
                 event.preventDefault();
                 void this.navigate(this.element<HTMLInputElement>("[data-newtab-address]").value);
             }, { signal });
+            const lensOverlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
+            if (lensOverlay) {
+                lensOverlay.addEventListener("pointerdown", (event) => this.handleLensPointerDown(event), { signal });
+                lensOverlay.addEventListener("pointermove", (event) => this.handleLensPointerMove(event), { signal });
+                lensOverlay.addEventListener("pointerup", (event) => this.handleLensPointerUp(event), { signal });
+                lensOverlay.addEventListener("pointercancel", () => {
+                    this.lensDragging = false;
+                    this.lensPointerId = null;
+                }, { signal });
+            }
+            this.querySelector<HTMLFormElement>("[data-lens-form]")?.addEventListener("submit", (event) => {
+                event.preventDefault();
+                const input = this.querySelector<HTMLInputElement>("[data-lens-prompt]");
+                void this.submitLensToAi(input?.value ?? "");
+            }, { signal });
             window.addEventListener("keydown", (event) => {
                 try {
                     if (this.tryExtensionCommandShortcut(event)) {
@@ -407,13 +442,19 @@ export function defineBrowserWorkspace(): void {
                         return;
                     }
                 } catch {}
-                if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+                if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "l") {
+                    event.preventDefault();
+                    if (this.lensActive) this.cancelLens();
+                    else this.startLens();
+                } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
                     event.preventDefault();
                     const address = this.element<HTMLInputElement>("[data-address]");
                     address.focus();
                     address.select();
                 } else if (event.key === "Escape") {
-                    if (this.extensionPopup) {
+                    if (this.lensActive) {
+                        this.cancelLens();
+                    } else if (this.extensionPopup) {
                         this.closeExtensionPopup();
                     } else {
                         const menu = this.querySelector<HTMLDetailsElement>(".workspace-menu[open]");
@@ -422,6 +463,8 @@ export function defineBrowserWorkspace(): void {
                             menu.querySelector<HTMLElement>("summary")?.focus();
                         } else if (!this.element("[data-library]").hidden) {
                             this.closeLibrary();
+                        } else if (this.lensDocked) {
+                            this.setLensDocked(false);
                         }
                     }
                 }
@@ -545,11 +588,20 @@ export function defineBrowserWorkspace(): void {
 
         private select(id: string): void {
             const previousId = this.activeId;
+            if (previousId && previousId !== id && this.lensActive) {
+                this.cancelLens();
+            }
             this.activeId = id;
             const active = this.active();
             for (const tab of this.tabs) {
                 if (tab.iframe) tab.iframe.hidden = tab !== active;
                 if (tab.panel) tab.panel.hidden = tab !== active;
+            }
+            if (active?.panelKind === "ai") {
+                this.setLensDocked(false);
+                if (active.panel) active.panel.hidden = false;
+            } else {
+                this.syncLensDockVisibility(active);
             }
             this.element("[data-empty]").hidden = !!active?.iframe || !!active?.panel;
             this.element<HTMLInputElement>("[data-address]").value = active ? (this.sfDisplay(active) ?? active.url) : "";
@@ -847,8 +899,7 @@ export function defineBrowserWorkspace(): void {
                     return;
                 }
                 if (target.panel) {
-                    try { target.panel.remove(); } catch {}
-                    target.panel = undefined;
+                    this.detachTabPanel(target);
                 }
                 // Extension request blocking (declarativeNetRequest static
                 // rulesets): consult the host before any proxied load.
@@ -1184,6 +1235,17 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
+        private detachTabPanel(tab: BrowserTab): void {
+            if (!tab.panel) return;
+            if (tab.panel === this.aiPanelElement) {
+                if (!this.lensDocked) tab.panel.hidden = true;
+            } else {
+                try { tab.panel.remove(); } catch {}
+            }
+            tab.panel = undefined;
+            tab.panelKind = undefined;
+        }
+
         private detachProxiedFrame(tab: BrowserTab): void {
             try {
                 if (tab.frame) {
@@ -1242,13 +1304,14 @@ export function defineBrowserWorkspace(): void {
             if (routeKey === "ai" && mayReuseExisting) {
                 const existingPanelTab = this.tabs.find((tab) => tab.panel && tab.panelKind === "ai");
                 if (existingPanelTab?.panel?.isConnected) {
-                    const agentHost = existingPanelTab.panel.firstElementChild;
+                    const agentHost = this.aiHostFromPanel(existingPanelTab.panel);
                     if (agentHost) registerAgentExecutor(agentHost, (call, phase) => this.executeAgentTool(call, phase));
                     existingPanelTab.url = normalizedUrl;
                     existingPanelTab.title = SF_TITLES.ai;
                     existingPanelTab.sfRoute = undefined;
                     existingPanelTab.loading = false;
                     existingPanelTab.failed = false;
+                    this.setLensDocked(false);
                     this.record(existingPanelTab);
                     this.select(existingPanelTab.id);
                     return;
@@ -1310,47 +1373,28 @@ export function defineBrowserWorkspace(): void {
                     target.panel = undefined;
                     target.panelKind = undefined;
                 }
-                if (target.panel && !target.panel.isConnected) {
-                    try { this.element("[data-stage]").append(target.panel); } catch {}
-                }
-                const source = this.querySelector<HTMLElement>("[data-ai-source] > *");
-                if (source || target.panel) {
-                    if (!target.panel) {
-                        const panel = document.createElement("div");
-                        panel.className = "workspace-ai-panel";
-                        if (!this.aiSourceMoved && source) {
-                            this.aiSourceMoved = true;
-                            panel.append(source);
-                        } else {
-                            const existing = this.querySelector<HTMLElement>(".workspace-ai-panel > *");
-                            const cloneSource = existing ?? source;
-                            if (cloneSource) panel.append(cloneSource.cloneNode(true) as HTMLElement);
-                        }
-                        if (panel.childNodes.length) {
-                            target.panel = panel;
-                            target.panelKind = "ai";
-                            this.element("[data-stage]").append(panel);
-                        }
+                const panel = target.panel?.isConnected ? target.panel : this.ensureAiPanel();
+                if (panel) {
+                    target.panel = panel;
+                    target.panelKind = "ai";
+                    if (target.iframe) {
+                        try { target.iframe.remove(); } catch {}
+                        target.iframe = undefined;
                     }
-                    if (target.panel) {
-                        if (target.iframe) {
-                            try { target.iframe.remove(); } catch {}
-                            target.iframe = undefined;
-                        }
-                        if (target.frame) this.detachProxiedFrame(target);
-                        const agentHost = target.panel.firstElementChild;
-                        // WeakMap registry, never a DOM property: same-origin
-                        // proxied page scripts must not reach the executor.
-                        if (agentHost) registerAgentExecutor(agentHost, (call, phase) => this.executeAgentTool(call, phase));
-                        target.url = url;
-                        target.title = title;
-                        target.sfRoute = undefined;
-                        target.loading = false;
-                        target.failed = false;
-                        this.record(target);
-                        this.select(target.id);
-                        return;
-                    }
+                    if (target.frame) this.detachProxiedFrame(target);
+                    const agentHost = this.aiHostFromPanel(panel);
+                    // WeakMap registry, never a DOM property: same-origin
+                    // proxied page scripts must not reach the executor.
+                    if (agentHost) registerAgentExecutor(agentHost, (call, phase) => this.executeAgentTool(call, phase));
+                    target.url = url;
+                    target.title = title;
+                    target.sfRoute = undefined;
+                    target.loading = false;
+                    target.failed = false;
+                    this.setLensDocked(false);
+                    this.record(target);
+                    this.select(target.id);
+                    return;
                 }
                 // No AI source available: fall through to the embedded page.
             }
@@ -1359,9 +1403,7 @@ export function defineBrowserWorkspace(): void {
             // Superfission and apply immediately to the live proxy controller.
             if (routeKey === "settings/pr") {
                 if (target.panel && target.panelKind !== "connection") {
-                    try { target.panel.remove(); } catch {}
-                    target.panel = undefined;
-                    target.panelKind = undefined;
+                    this.detachTabPanel(target);
                 }
                 if (target.panel && !target.panel.isConnected) {
                     try { this.element("[data-stage]").append(target.panel); } catch {}
@@ -1404,9 +1446,7 @@ export function defineBrowserWorkspace(): void {
                 // No connection source available: fall through to the embedded page.
             }
             if (target.panel) {
-                try { target.panel.remove(); } catch {}
-                target.panel = undefined;
-                target.panelKind = undefined;
+                this.detachTabPanel(target);
             }
             if (target.frame) this.detachProxiedFrame(target);
             if (target.blobUrl) {
@@ -3083,6 +3123,435 @@ export function defineBrowserWorkspace(): void {
             } catch {}
         }
 
+        private aiHostFromPanel(panel: HTMLElement | null | undefined): HTMLElement | null {
+            if (!panel) return null;
+            return panel.querySelector<HTMLElement>("nebula-ai-chat, aichat")
+                ?? (panel.firstElementChild as HTMLElement | null);
+        }
+
+        private ensureAiPanel(): HTMLElement | null {
+            if (this.aiPanelElement?.isConnected) return this.aiPanelElement;
+            const source = this.querySelector<HTMLElement>("[data-ai-source] > *");
+            if (!source && !this.aiPanelElement) return null;
+            const panel = this.aiPanelElement ?? document.createElement("div");
+            panel.className = "workspace-ai-panel";
+            if (!this.aiSourceMoved && source) {
+                this.aiSourceMoved = true;
+                panel.append(source);
+            } else if (!panel.querySelector("nebula-ai-chat, aichat")) {
+                const existing = this.querySelector<HTMLElement>(".workspace-ai-panel > *");
+                const cloneSource = existing ?? source;
+                if (cloneSource) panel.append(cloneSource.cloneNode(true) as HTMLElement);
+            }
+            if (!panel.childNodes.length) return null;
+            if (!panel.querySelector("[data-lens-dock-header]")) {
+                const header = document.createElement("div");
+                header.className = "workspace-lens-dock-header";
+                header.dataset.lensDockHeader = "";
+
+                const title = document.createElement("span");
+                title.className = "workspace-lens-dock-title";
+                title.append(this.icon("M4 9V6a2 2 0 0 1 2-2h3M15 4h3a2 2 0 0 1 2 2v3M20 15v3a2 2 0 0 1-2 2h-3M9 20H6a2 2 0 0 1-2-2v-3"));
+                const label = document.createElement("span");
+                label.textContent = "Superfission Lens";
+                title.append(label);
+
+                const actions = document.createElement("div");
+                actions.className = "workspace-lens-dock-actions";
+                const reselect = document.createElement("button");
+                reselect.type = "button";
+                reselect.className = "workspace-lens-pill";
+                reselect.dataset.action = "lens-start";
+                reselect.textContent = "Select area";
+
+                const expand = document.createElement("button");
+                expand.type = "button";
+                expand.className = "workspace-lens-pill";
+                expand.dataset.action = "lens-expand";
+                expand.textContent = "Full tab";
+
+                const close = document.createElement("button");
+                close.type = "button";
+                close.className = "workspace-icon-button";
+                close.dataset.action = "lens-close-dock";
+                close.setAttribute("aria-label", "Close Lens panel");
+                close.title = "Close Lens panel";
+                close.append(this.icon("m6 6 12 12M6 18 18 6"));
+
+                actions.append(reselect, expand, close);
+                header.append(title, actions);
+                // Append AFTER the AI host so `.workspace-ai-panel > *` still
+                // resolves to the AI chat element; CSS `order: -1` places it at
+                // the top in docked mode.
+                panel.append(header);
+            }
+            if (!panel.isConnected) {
+                panel.hidden = true;
+                this.element("[data-stage]").append(panel);
+            }
+            const host = this.aiHostFromPanel(panel);
+            if (host) {
+                registerAgentExecutor(host, (call, phase) => this.executeAgentTool(call, phase));
+            }
+            this.aiPanelElement = panel;
+            return panel;
+        }
+
+        private syncLensDockVisibility(active = this.active()): void {
+            const stage = this.querySelector<HTMLElement>("[data-stage]");
+            const panel = this.aiPanelElement;
+            const showDocked = Boolean(
+                this.lensDocked &&
+                panel &&
+                active?.panelKind !== "ai" &&
+                active?.panelKind !== "connection",
+            );
+            stage?.classList.toggle("is-lens-docked", showDocked);
+            if (panel) {
+                panel.classList.toggle("is-docked", showDocked);
+                if (active?.panelKind !== "ai") {
+                    panel.hidden = !showDocked;
+                }
+            }
+        }
+
+        private setLensDocked(docked: boolean): void {
+            this.lensDocked = docked;
+            this.syncLensDockVisibility();
+        }
+
+        private startLens(): void {
+            const tab = this.active();
+            if (!tab?.iframe) {
+                this.status("Open a webpage tab first to use Superfission Lens, or click Share tab for external Chrome tabs.");
+                return;
+            }
+            const overlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
+            if (!overlay) {
+                this.status("Superfission Lens is not available right now.");
+                return;
+            }
+            try { this.closeLibrary(); } catch {}
+            try { this.closeExtensionPopup(); } catch {}
+            this.resetLensSelection();
+            overlay.hidden = false;
+            this.lensActive = true;
+            this.querySelector<HTMLButtonElement>('[data-action="lens-start"]')?.setAttribute("aria-pressed", "true");
+            this.status("Superfission Lens active. Drag over anything on this page or click an element to ask AI.");
+        }
+
+        private resetLensSelection(): void {
+            this.lensDragging = false;
+            this.lensPointerId = null;
+            this.lensSelection = undefined;
+            const overlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
+            const box = this.querySelector<HTMLElement>("[data-lens-box]");
+            const actions = this.querySelector<HTMLElement>("[data-lens-actions]");
+            const thumb = this.querySelector<HTMLImageElement>("[data-lens-thumb]");
+            const promptInput = this.querySelector<HTMLInputElement>("[data-lens-prompt]");
+            overlay?.classList.remove("has-selection");
+            if (box) box.hidden = true;
+            if (actions) actions.hidden = true;
+            if (thumb) {
+                thumb.hidden = true;
+                thumb.removeAttribute("src");
+            }
+            if (promptInput) promptInput.value = "";
+        }
+
+        private cancelLens(): void {
+            this.resetLensSelection();
+            const overlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
+            if (overlay) overlay.hidden = true;
+            this.lensActive = false;
+            this.querySelector<HTMLButtonElement>('[data-action="lens-start"]')?.setAttribute("aria-pressed", "false");
+        }
+
+        private positionLensBox(rect: LensRect): void {
+            const overlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
+            const box = this.querySelector<HTMLElement>("[data-lens-box]");
+            if (!overlay || !box) return;
+            box.hidden = false;
+            box.style.left = `${Math.round(rect.x)}px`;
+            box.style.top = `${Math.round(rect.y)}px`;
+            box.style.width = `${Math.round(rect.width)}px`;
+            box.style.height = `${Math.round(rect.height)}px`;
+            overlay.classList.add("has-selection");
+        }
+
+        private positionLensActions(rect: LensRect): void {
+            const overlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
+            const actions = this.querySelector<HTMLElement>("[data-lens-actions]");
+            if (!overlay || !actions) return;
+            actions.hidden = false;
+            const oBox = overlay.getBoundingClientRect();
+            const ow = oBox.width || 800;
+            const oh = oBox.height || 600;
+            const aw = Math.min(440, Math.max(240, ow - 24));
+            const ah = actions.offsetHeight || 176;
+            const left = Math.max(12, Math.min(ow - aw - 12, rect.x + rect.width / 2 - aw / 2));
+            let top = rect.y + rect.height + 12;
+            if (top + ah > oh - 12) {
+                top = Math.max(62, rect.y - ah - 12);
+            }
+            if (top + ah > oh - 12) {
+                top = Math.max(62, oh - ah - 12);
+            }
+            actions.style.left = `${Math.round(left)}px`;
+            actions.style.top = `${Math.round(top)}px`;
+        }
+
+        private handleLensPointerDown(event: PointerEvent): void {
+            if (!this.lensActive || event.button !== 0) return;
+            const target = event.target as HTMLElement | null;
+            if (target?.closest("[data-lens-banner], [data-lens-actions]")) return;
+            const overlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
+            if (!overlay) return;
+            event.preventDefault();
+            const oBox = overlay.getBoundingClientRect();
+            const x = Math.max(0, Math.min(oBox.width, event.clientX - oBox.left));
+            const y = Math.max(0, Math.min(oBox.height, event.clientY - oBox.top));
+            this.resetLensSelection();
+            this.lensDragging = true;
+            this.lensPointerId = event.pointerId;
+            this.lensStart = { x, y };
+            try { overlay.setPointerCapture?.(event.pointerId); } catch {}
+        }
+
+        private handleLensPointerMove(event: PointerEvent): void {
+            if (!this.lensDragging || (this.lensPointerId !== null && event.pointerId !== this.lensPointerId)) return;
+            const overlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
+            if (!overlay) return;
+            const oBox = overlay.getBoundingClientRect();
+            const cx = Math.max(0, Math.min(oBox.width, event.clientX - oBox.left));
+            const cy = Math.max(0, Math.min(oBox.height, event.clientY - oBox.top));
+            const rect: LensRect = {
+                x: Math.min(this.lensStart.x, cx),
+                y: Math.min(this.lensStart.y, cy),
+                width: Math.abs(cx - this.lensStart.x),
+                height: Math.abs(cy - this.lensStart.y),
+            };
+            if (rect.width >= 6 || rect.height >= 6) {
+                this.positionLensBox(rect);
+            }
+        }
+
+        private handleLensPointerUp(event: PointerEvent): void {
+            if (!this.lensDragging || (this.lensPointerId !== null && event.pointerId !== this.lensPointerId)) return;
+            const overlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
+            this.lensDragging = false;
+            const pid = this.lensPointerId;
+            this.lensPointerId = null;
+            if (overlay && pid !== null) {
+                try { overlay.releasePointerCapture?.(pid); } catch {}
+            }
+            if (!overlay || !this.lensActive) return;
+            const oBox = overlay.getBoundingClientRect();
+            const ow = oBox.width || 800;
+            const oh = oBox.height || 600;
+            const cx = Math.max(0, Math.min(ow, event.clientX - oBox.left));
+            const cy = Math.max(0, Math.min(oh, event.clientY - oBox.top));
+            let rect: LensRect = {
+                x: Math.min(this.lensStart.x, cx),
+                y: Math.min(this.lensStart.y, cy),
+                width: Math.abs(cx - this.lensStart.x),
+                height: Math.abs(cy - this.lensStart.y),
+            };
+
+            if (rect.width < 12 || rect.height < 12) {
+                // Single click -> tap-to-select the element underneath (like Google Lens).
+                const tab = this.active();
+                let snapped: LensRect | null = null;
+                if (tab?.iframe && typeof findLensElementAtPoint === "function") {
+                    try {
+                        const doc = tab.iframe.contentDocument;
+                        const iBox = tab.iframe.getBoundingClientRect();
+                        const ix = cx - (iBox.left - oBox.left);
+                        const iy = cy - (iBox.top - oBox.top);
+                        if (doc) {
+                            const hit = findLensElementAtPoint(doc, ix, iy, iBox.width || ow, iBox.height || oh);
+                            if (hit) {
+                                snapped = {
+                                    x: Math.max(0, hit.x + (iBox.left - oBox.left)),
+                                    y: Math.max(0, hit.y + (iBox.top - oBox.top)),
+                                    width: Math.min(ow, hit.width),
+                                    height: Math.min(oh, hit.height),
+                                };
+                            }
+                        }
+                    } catch {}
+                }
+                if (snapped) {
+                    rect = snapped;
+                } else {
+                    const w = Math.min(260, ow - 16);
+                    const h = Math.min(160, oh - 16);
+                    rect = {
+                        x: Math.max(8, Math.min(ow - w - 8, cx - w / 2)),
+                        y: Math.max(8, Math.min(oh - h - 8, cy - h / 2)),
+                        width: w,
+                        height: h,
+                    };
+                }
+            }
+            void this.finalizeLensSelection(rect);
+        }
+
+        private handleLensFullPage(): void {
+            const overlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
+            if (!overlay || !this.lensActive) return;
+            const oBox = overlay.getBoundingClientRect();
+            const width = Math.max(32, oBox.width || 800);
+            const height = Math.max(32, oBox.height || 600);
+            void this.finalizeLensSelection({ x: 0, y: 0, width, height });
+        }
+
+        private async finalizeLensSelection(rect: LensRect): Promise<void> {
+            const signal = this.events?.signal;
+            const tab = this.active();
+            const stage = this.querySelector<HTMLElement>("[data-stage]");
+            if (!signal || !this.current(signal) || !tab?.iframe || !stage || !this.lensActive) return;
+
+            this.positionLensBox(rect);
+            const titleEl = this.querySelector<HTMLElement>("[data-lens-title]");
+            const metaEl = this.querySelector<HTMLElement>("[data-lens-meta]");
+            const thumbEl = this.querySelector<HTMLImageElement>("[data-lens-thumb]");
+            const copyBtn = this.querySelector<HTMLButtonElement>("[data-lens-copy-btn]");
+            if (titleEl) titleEl.textContent = "Capturing selection…";
+            if (metaEl) metaEl.textContent = `${Math.round(rect.width)} × ${Math.round(rect.height)} px`;
+            this.positionLensActions(rect);
+
+            let capture: LensCaptureResult;
+            if (typeof captureLensSelection === "function") {
+                capture = await captureLensSelection(tab.iframe, stage, rect, {
+                    pageTitle: tab.title,
+                    pageUrl: tab.url,
+                });
+            } else {
+                capture = {
+                    dataUrl: null,
+                    extractedText: "",
+                    imageAlts: [],
+                    pageTitle: tab.title,
+                    pageUrl: tab.url,
+                    captureMode: "text-only",
+                };
+            }
+            if (!this.current(signal) || !this.lensActive) return;
+
+            this.lensSelection = { rect, capture };
+            if (thumbEl) {
+                if (capture.dataUrl) {
+                    thumbEl.src = capture.dataUrl;
+                    thumbEl.hidden = false;
+                } else {
+                    thumbEl.hidden = true;
+                }
+            }
+            if (copyBtn) copyBtn.hidden = !capture.extractedText;
+            const wordCount = capture.extractedText ? capture.extractedText.split(/\s+/).filter(Boolean).length : 0;
+            if (titleEl) titleEl.textContent = capture.dataUrl ? "Selection captured" : "Text selection ready";
+            if (metaEl) {
+                metaEl.textContent = wordCount > 0
+                    ? `${Math.round(rect.width)}×${Math.round(rect.height)} px · ${wordCount} ${wordCount === 1 ? "word" : "words"} detected`
+                    : capture.dataUrl
+                        ? `${Math.round(rect.width)}×${Math.round(rect.height)} px · Image ready for AI`
+                        : "Use HD screen crop for pixel capture, or type a question";
+            }
+            this.positionLensActions(rect);
+            this.querySelector<HTMLInputElement>("[data-lens-prompt]")?.focus();
+            this.status("Lens selection ready. Ask a question or pick a quick action.");
+        }
+
+        private async handleLensScreenCrop(): Promise<void> {
+            const signal = this.events?.signal;
+            const stage = this.querySelector<HTMLElement>("[data-stage]");
+            const overlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
+            const selection = this.lensSelection;
+            if (!signal || !this.current(signal) || !stage || !selection || typeof captureScreenRegion !== "function") return;
+
+            const titleEl = this.querySelector<HTMLElement>("[data-lens-title]");
+            const metaEl = this.querySelector<HTMLElement>("[data-lens-meta]");
+            const thumbEl = this.querySelector<HTMLImageElement>("[data-lens-thumb]");
+            if (titleEl) titleEl.textContent = "Capturing HD screen crop…";
+            // Temporarily hide the overlay chrome while capturing the pixel frame.
+            if (overlay) overlay.style.visibility = "hidden";
+            try {
+                const dataUrl = await captureScreenRegion(stage, selection.rect);
+                if (!this.current(signal) || !this.lensSelection) return;
+                this.lensSelection.capture = {
+                    ...this.lensSelection.capture,
+                    dataUrl,
+                    captureMode: "screen-crop",
+                };
+                if (thumbEl) {
+                    thumbEl.src = dataUrl;
+                    thumbEl.hidden = false;
+                }
+                if (titleEl) titleEl.textContent = "HD screen crop ready";
+                if (metaEl) metaEl.textContent = `${Math.round(selection.rect.width)}×${Math.round(selection.rect.height)} px · Pixel-perfect frame`;
+                this.status("HD screen crop captured for your Lens selection.");
+            } catch (error) {
+                if (titleEl) titleEl.textContent = "Selection captured";
+                if (this.current(signal)) {
+                    this.status(error instanceof Error ? error.message : "Could not capture HD screen crop.");
+                }
+            } finally {
+                if (overlay) overlay.style.visibility = "";
+            }
+        }
+
+        private async handleLensCopyText(): Promise<void> {
+            const text = this.lensSelection?.capture.extractedText;
+            if (!text) return;
+            try {
+                await navigator.clipboard.writeText(text);
+                this.status("Selected text copied to clipboard.");
+            } catch {
+                this.status("Could not copy text to clipboard in this browser.");
+            }
+        }
+
+        private async submitLensToAi(rawPrompt: string): Promise<void> {
+            const selection = this.lensSelection;
+            if (!selection) return;
+            const { capture } = selection;
+            const prompt = typeof buildLensPrompt === "function"
+                ? buildLensPrompt(rawPrompt, capture)
+                : (rawPrompt.trim() || "What is shown in this selection?");
+            this.cancelLens();
+            this.openLensDockWithQuery({
+                dataUrl: capture.dataUrl,
+                prompt,
+                autoSend: true,
+            });
+        }
+
+        private openLensDockWithQuery(query: {
+            dataUrl: string | null;
+            prompt: string;
+            autoSend: boolean;
+        }): void {
+            const panel = this.ensureAiPanel();
+            const host = this.aiHostFromPanel(panel) as
+                | (HTMLElement & {
+                    __sfPendingImages?: string[];
+                    __sfPendingLens?: { dataUrl: string | null; prompt: string; autoSend: boolean };
+                })
+                | null;
+            if (!panel || !host) {
+                this.status("AI chat is not available right now.");
+                return;
+            }
+            this.setLensDocked(true);
+            host.__sfPendingLens = query;
+            if (query.dataUrl) {
+                host.__sfPendingImages = [...(host.__sfPendingImages ?? []), query.dataUrl];
+            }
+            host.dispatchEvent(new CustomEvent("sf:ai-lens-query", { detail: query, bubbles: true }));
+            this.status("Sent Lens selection to AI side panel.");
+        }
+
         private async shareTabToAi(): Promise<void> {
             const signal = this.events?.signal;
             const tab = this.active();
@@ -3110,10 +3579,9 @@ export function defineBrowserWorkspace(): void {
                 this.openInternal(this.internalUrl("ai"), signal, "ai");
                 target = this.active();
             }
-            const host = target?.panel?.firstElementChild as
+            const host = this.aiHostFromPanel(target?.panel) as
                 | (HTMLElement & { __sfPendingImages?: string[] })
-                | null
-                | undefined;
+                | null;
             if (!target?.panel || !host) {
                 this.status("AI chat is not available right now.");
                 return;
@@ -3206,7 +3674,17 @@ export function defineBrowserWorkspace(): void {
                 if (index !== -1) frames.splice(index, 1);
             }
             tab.iframe?.remove();
-            tab.panel?.remove();
+            if (tab.panel) {
+                if (tab.panel === this.aiPanelElement && this.events && !this.events.signal.aborted) {
+                    // Keep the shared AI panel mounted (hidden if not docked) so
+                    // in-memory API keys and Lens side-panel state survive closing
+                    // the full AI tab.
+                    if (!this.lensDocked) tab.panel.hidden = true;
+                } else {
+                    tab.panel.remove();
+                }
+                tab.panel = undefined;
+            }
         }
 
         private updateBookmark(): void {
@@ -3451,7 +3929,25 @@ export function defineBrowserWorkspace(): void {
             else if (action === "bookmark") this.toggleBookmark();
             else if (action === "open-extensions") void this.navigate("sf://extensions");
             else if (action === "extension-action") this.handleExtensionToolbarAction(target.dataset.extId ?? "");
-            else if (action === "share-to-ai") void this.shareTabToAi();
+            else if (action === "lens-start") this.startLens();
+            else if (action === "lens-cancel") this.cancelLens();
+            else if (action === "lens-full-page") this.handleLensFullPage();
+            else if (action === "lens-reselect") {
+                this.resetLensSelection();
+                this.status("Drag over a new area or click an element.");
+            } else if (action === "lens-preset") {
+                const presetKey = target.dataset.preset ?? "explain";
+                const preset = LENS_PRESETS?.[presetKey];
+                void this.submitLensToAi(preset?.prompt ?? "Explain what is shown in this selection.");
+            } else if (action === "lens-screen-crop") void this.handleLensScreenCrop();
+            else if (action === "lens-copy-text") void this.handleLensCopyText();
+            else if (action === "lens-close-dock") {
+                this.setLensDocked(false);
+                this.status("Closed Lens side panel.");
+            } else if (action === "lens-expand") {
+                this.setLensDocked(false);
+                void this.navigate("sf://ai");
+            } else if (action === "share-to-ai") void this.shareTabToAi();
             else if (action === "bookmarks" || action === "history") {
                 if (!this.element("[data-library]").hidden && this.library === action) this.closeLibrary();
                 else this.showLibrary(action);

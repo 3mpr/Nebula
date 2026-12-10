@@ -166,6 +166,8 @@ const { lang } = Astro.props;
     .ai-composer-actions { display: flex; gap: 8px; flex-shrink: 0; }
     .ai-thread :global(.ai-message) { margin: 0 0 16px; padding: 16px; border: 1px solid var(--border-color); border-radius: 16px; background: var(--input-background-color); box-shadow: 0 8px 20px rgb(0 0 0 / 8%); }
     .ai-thread :global(.ai-message-label) { display: block; margin-bottom: 8px; font-size: 12px; font-weight: 600; color: var(--navbar-link-color); }
+    .ai-thread :global(.ai-message-images) { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    .ai-thread :global(.ai-message-thumb) { max-height: 120px; max-width: 100%; border-radius: 10px; border: 1px solid var(--border-color); object-fit: contain; background: var(--background-primary); }
     .ai-thread :global(.ai-message-content) { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.7; }
     @media (max-width: 900px) {
         .ai-chat { padding: 24px 16px; }

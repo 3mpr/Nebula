@@ -51,7 +51,10 @@ const locale = lang === "jp" ? "jp" : "en_US";
     <button class="workspace-icon-button" type="button" data-action="open-extensions" aria-label="Extensions" title="Extensions">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h6c0-1.1.9-2 2-2s2 .9 2 2h6v4c-1.1 0-2 .9-2 2s.9 2 2 2v6h-6c0 1.1-.9 2-2 2s-2-.9-2-2H4v-4c1.1 0 2-.9 2-2s-.9-2-2-2V6z" /></svg>
     </button>
-    <button class="workspace-icon-button" type="button" data-action="share-to-ai" aria-label="Share this tab to AI chat" title="Share this tab to AI chat">
+    <button class="workspace-icon-button" type="button" data-action="lens-start" aria-label="Superfission Lens" title="Superfission Lens — drag over page to ask AI (Ctrl+Shift+L)" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V6a2 2 0 0 1 2-2h3M15 4h3a2 2 0 0 1 2 2v3M20 15v3a2 2 0 0 1-2 2h-3M9 20H6a2 2 0 0 1-2-2v-3" /><circle cx="12" cy="12" r="3" /><circle cx="16.5" cy="16.5" r="1" fill="currentColor" stroke="none" /></svg>
+    </button>
+    <button class="workspace-icon-button" type="button" data-action="share-to-ai" aria-label="Share external tab or screen to AI chat" title="Share external tab or screen to AI chat">
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" /><path d="M12 13V8m0 0-2 2m2-2 2 2M8 20h8" /></svg>
     </button>
     <button class="workspace-icon-button workspace-history" type="button" data-action="history" aria-label="History" title="History" aria-controls="workspace-library" aria-expanded="false">
@@ -66,6 +69,7 @@ const locale = lang === "jp" ? "jp" : "en_US";
         <button type="button" data-action="show-history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v5h5M3.5 10a9 9 0 1 1 .5 6M12 7v5l3 2" /></svg>History</button>
         <button type="button" data-action="show-bookmarks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9L12 3Z" /></svg>Bookmarks</button>
         <button type="button" data-action="new-tab"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>New tab</button>
+        <button type="button" data-action="lens-start"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V6a2 2 0 0 1 2-2h3M15 4h3a2 2 0 0 1 2 2v3M20 15v3a2 2 0 0 1-2 2h-3M9 20H6a2 2 0 0 1-2-2v-3" /><circle cx="12" cy="12" r="3" /></svg>Superfission Lens</button>
         <button type="button" data-action="open-app" data-sf="ai"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4zM8 10h.01M12 10h.01M16 10h.01" /></svg>AI chat</button>
         <button type="button" data-action="open-app" data-sf="games"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="11" rx="5.5" /><path d="M7.5 10.5v4M5.5 12.5h4M16 11h.01M18.5 13.5h.01" /></svg>Games</button>
         <button type="button" data-action="open-app" data-sf="catalog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9ZM12 12 4 7.5m8 4.5 8-4.5M12 12v9" /></svg>Catalog</button>
@@ -123,6 +127,53 @@ const locale = lang === "jp" ? "jp" : "en_US";
           </button>
         </div>
       </section>
+      <div data-lens-overlay class="workspace-lens-overlay" hidden role="dialog" aria-label="Superfission Lens selection">
+        <div class="workspace-lens-frame" aria-hidden="true"></div>
+        <div data-lens-banner class="workspace-lens-banner">
+          <span class="workspace-lens-badge">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V6a2 2 0 0 1 2-2h3M15 4h3a2 2 0 0 1 2 2v3M20 15v3a2 2 0 0 1-2 2h-3M9 20H6a2 2 0 0 1-2-2v-3" /><circle cx="12" cy="12" r="3" /></svg>
+            <span>Superfission Lens</span>
+          </span>
+          <span class="workspace-lens-hint">Drag over anything on this page or click an item to ask AI</span>
+          <div class="workspace-lens-banner-actions">
+            <button type="button" class="workspace-lens-pill" data-action="lens-full-page">Full page</button>
+            <button type="button" class="workspace-lens-pill" data-action="lens-cancel">Cancel</button>
+          </div>
+        </div>
+        <div data-lens-box class="workspace-lens-box" hidden aria-hidden="true">
+          <span class="workspace-lens-corner workspace-lens-corner-tl"></span>
+          <span class="workspace-lens-corner workspace-lens-corner-tr"></span>
+          <span class="workspace-lens-corner workspace-lens-corner-bl"></span>
+          <span class="workspace-lens-corner workspace-lens-corner-br"></span>
+        </div>
+        <div data-lens-actions class="workspace-lens-actions" hidden>
+          <div class="workspace-lens-preview-row">
+            <img data-lens-thumb class="workspace-lens-thumb" alt="Selected page region" hidden />
+            <div class="workspace-lens-meta-wrap">
+              <strong data-lens-title>Selection ready</strong>
+              <span data-lens-meta class="workspace-lens-meta">Ask AI anything about this region</span>
+            </div>
+            <button type="button" class="workspace-icon-button workspace-lens-close-btn" data-action="lens-cancel" aria-label="Close Lens" title="Close Lens">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6" /></svg>
+            </button>
+          </div>
+          <form data-lens-form class="workspace-lens-form">
+            <label class="workspace-sr" for="workspace-lens-prompt">Ask AI about this selection</label>
+            <input id="workspace-lens-prompt" data-lens-prompt type="text" placeholder="Ask AI about this selection…" autocomplete="off" />
+            <button type="submit" class="workspace-lens-submit">Ask AI</button>
+          </form>
+          <div class="workspace-lens-chips" role="group" aria-label="Quick Lens actions">
+            <button type="button" class="workspace-lens-chip" data-action="lens-preset" data-preset="explain">Explain</button>
+            <button type="button" class="workspace-lens-chip" data-action="lens-preset" data-preset="solve">Solve</button>
+            <button type="button" class="workspace-lens-chip" data-action="lens-preset" data-preset="translate">Translate</button>
+            <button type="button" class="workspace-lens-chip" data-action="lens-preset" data-preset="extract">Extract text</button>
+            <button type="button" class="workspace-lens-chip" data-action="lens-preset" data-preset="identify">Identify</button>
+            <button type="button" class="workspace-lens-chip" data-action="lens-copy-text" data-lens-copy-btn hidden>Copy text</button>
+            <button type="button" class="workspace-lens-chip" data-action="lens-screen-crop" title="Capture pixel-perfect GPU/video frame via browser screen picker">HD screen crop</button>
+            <button type="button" class="workspace-lens-chip" data-action="lens-reselect">Reselect</button>
+          </div>
+        </div>
+      </div>
     </div>
     <aside id="workspace-library" data-library aria-label="Saved pages" hidden>
       <div class="workspace-library-heading">
@@ -350,6 +401,60 @@ const locale = lang === "jp" ? "jp" : "en_US";
   nebula-browser .workspace-ai-panel, nebula-browser .workspace-connection-panel { position: absolute; inset: 0; overflow: hidden; background: var(--workspace-surface); }
   nebula-browser .workspace-ai-panel .ai-chat, nebula-browser .workspace-connection-panel .conn-panel { height: 100% !important; }
 
+  /* Superfission Lens drag-to-select overlay & docked AI side panel */
+  nebula-browser .workspace-lens-overlay { position: absolute; inset: 0; z-index: 25; overflow: hidden; cursor: crosshair; user-select: none; touch-action: none; background: rgb(8 12 24 / 38%); }
+  nebula-browser .workspace-lens-overlay[hidden] { display: none; }
+  nebula-browser .workspace-lens-overlay.has-selection { background: transparent; }
+  nebula-browser .workspace-lens-frame { position: absolute; inset: 6px; border: 2px solid color-mix(in srgb, var(--workspace-accent) 70%, transparent); border-radius: 14px; pointer-events: none; box-shadow: inset 0 0 28px color-mix(in srgb, var(--workspace-accent) 22%, transparent); }
+  nebula-browser .workspace-lens-banner { position: absolute; top: 14px; left: 50%; z-index: 27; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; max-width: calc(100% - 28px); padding: 8px 14px; border: 1px solid var(--workspace-border); border-radius: 999px; background: color-mix(in srgb, var(--workspace-surface) 92%, black); color: var(--workspace-text); box-shadow: 0 12px 32px rgb(0 0 0 / 45%); transform: translateX(-50%); cursor: default; }
+  nebula-browser .workspace-lens-badge { display: inline-flex; align-items: center; gap: 6px; color: var(--workspace-accent); font-size: 12px; font-weight: 600; white-space: nowrap; }
+  nebula-browser .workspace-lens-badge svg { width: 16px; height: 16px; }
+  nebula-browser .workspace-lens-hint { color: var(--workspace-muted); font-size: 12px; }
+  nebula-browser .workspace-lens-banner-actions { display: inline-flex; align-items: center; gap: 6px; }
+  nebula-browser .workspace-lens-pill { min-height: 28px; padding: 4px 12px; border: 1px solid var(--workspace-border); border-radius: 999px; background: var(--workspace-toolbar); color: var(--workspace-text); font-size: 11px; font-weight: 600; cursor: pointer; }
+  nebula-browser .workspace-lens-pill:hover { border-color: var(--workspace-accent); color: var(--workspace-accent); }
+  nebula-browser .workspace-lens-box { position: absolute; z-index: 26; border: 2px solid color-mix(in srgb, var(--workspace-accent) 90%, white); border-radius: 10px; box-shadow: 0 0 0 9999px rgb(8 12 24 / 58%), 0 0 0 1px rgb(255 255 255 / 45%) inset; pointer-events: none; }
+  nebula-browser .workspace-lens-box[hidden] { display: none; }
+  nebula-browser .workspace-lens-corner { position: absolute; width: 14px; height: 14px; border-color: #fff; border-style: solid; border-width: 0; }
+  nebula-browser .workspace-lens-corner-tl { top: -3px; left: -3px; border-top-width: 3px; border-left-width: 3px; border-top-left-radius: 8px; }
+  nebula-browser .workspace-lens-corner-tr { top: -3px; right: -3px; border-top-width: 3px; border-right-width: 3px; border-top-right-radius: 8px; }
+  nebula-browser .workspace-lens-corner-bl { bottom: -3px; left: -3px; border-bottom-width: 3px; border-left-width: 3px; border-bottom-left-radius: 8px; }
+  nebula-browser .workspace-lens-corner-br { bottom: -3px; right: -3px; border-bottom-width: 3px; border-right-width: 3px; border-bottom-right-radius: 8px; }
+  nebula-browser .workspace-lens-actions { position: absolute; z-index: 28; display: flex; flex-direction: column; gap: 10px; width: min(440px, calc(100% - 24px)); padding: 12px; border: 1px solid var(--workspace-border); border-radius: 16px; background: color-mix(in srgb, var(--workspace-surface) 96%, black); color: var(--workspace-text); box-shadow: 0 16px 42px rgb(0 0 0 / 50%); cursor: default; }
+  nebula-browser .workspace-lens-actions[hidden] { display: none; }
+  nebula-browser .workspace-lens-preview-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  nebula-browser .workspace-lens-thumb { flex: 0 0 auto; width: 52px; height: 42px; border: 1px solid var(--workspace-border); border-radius: 8px; object-fit: cover; background: var(--workspace-toolbar); }
+  nebula-browser .workspace-lens-thumb[hidden] { display: none; }
+  nebula-browser .workspace-lens-meta-wrap { display: flex; flex: 1; flex-direction: column; min-width: 0; gap: 2px; }
+  nebula-browser .workspace-lens-meta-wrap strong { font-size: 12px; font-weight: 600; }
+  nebula-browser .workspace-lens-meta { overflow: hidden; color: var(--workspace-muted); font-size: 11px; white-space: nowrap; text-overflow: ellipsis; }
+  nebula-browser .workspace-lens-close-btn { flex: 0 0 auto; }
+  nebula-browser .workspace-lens-form { display: flex; align-items: center; gap: 8px; }
+  nebula-browser .workspace-lens-form input { flex: 1; min-width: 0; height: 34px; padding: 6px 12px; border: 1px solid var(--workspace-border); border-radius: 18px; background: var(--workspace-toolbar); color: var(--workspace-text); font-size: 12px; }
+  nebula-browser .workspace-lens-form input:focus { border-color: var(--workspace-accent); outline: 0; }
+  nebula-browser .workspace-lens-submit { flex: 0 0 auto; height: 34px; padding: 0 14px; border: 1px solid var(--workspace-accent); border-radius: 18px; background: var(--workspace-accent); color: var(--workspace-surface); font-size: 12px; font-weight: 600; cursor: pointer; }
+  nebula-browser .workspace-lens-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  nebula-browser .workspace-lens-chip { min-height: 28px; padding: 4px 10px; border: 1px solid var(--workspace-border); border-radius: 999px; background: var(--workspace-toolbar); color: var(--workspace-text); font-size: 11px; font-weight: 500; cursor: pointer; }
+  nebula-browser .workspace-lens-chip:hover { border-color: var(--workspace-accent); color: var(--workspace-accent); }
+  nebula-browser .workspace-lens-chip[hidden] { display: none; }
+
+  nebula-browser .workspace-stage.is-lens-docked { --lens-dock-width: clamp(320px, 37%, 480px); }
+  nebula-browser .workspace-stage.is-lens-docked > iframe,
+  nebula-browser .workspace-stage.is-lens-docked > .workspace-lens-overlay { right: var(--lens-dock-width); width: calc(100% - var(--lens-dock-width)); }
+  nebula-browser .workspace-lens-dock-header { display: none; align-items: center; justify-content: space-between; gap: 8px; flex: 0 0 auto; order: -1; padding: 8px 12px; border-bottom: 1px solid var(--workspace-border); background: var(--workspace-toolbar); color: var(--workspace-text); font-size: 12px; font-weight: 600; }
+  nebula-browser .workspace-lens-dock-title { display: inline-flex; align-items: center; gap: 6px; color: var(--workspace-accent); }
+  nebula-browser .workspace-lens-dock-title svg { width: 16px; height: 16px; }
+  nebula-browser .workspace-lens-dock-actions { display: inline-flex; align-items: center; gap: 6px; }
+  nebula-browser .workspace-ai-panel.is-docked { display: flex; flex-direction: column; left: auto; right: 0; width: var(--lens-dock-width, clamp(320px, 37%, 480px)); border-left: 1px solid var(--workspace-border); box-shadow: -8px 0 28px rgb(0 0 0 / 24%); z-index: 14; }
+  nebula-browser .workspace-ai-panel.is-docked .workspace-lens-dock-header { display: flex; }
+  nebula-browser .workspace-ai-panel.is-docked .ai-chat { flex: 1; min-height: 0; height: auto !important; padding: 12px !important; }
+  nebula-browser .workspace-ai-panel.is-docked .ai-heading { display: none; }
+  nebula-browser .workspace-ai-panel.is-docked .ai-layout { display: flex; flex-direction: column; gap: 12px; }
+  nebula-browser .workspace-ai-panel.is-docked .ai-conversation { order: -1; min-height: 360px; height: auto; padding: 14px; }
+  nebula-browser .workspace-ai-panel.is-docked .ai-sidebar { position: static; grid-template-columns: 1fr; }
+  nebula-browser .workspace-ai-panel.is-docked .ai-partner { display: none; }
+  nebula-browser .workspace-ai-panel.is-docked .ai-card { padding: 14px; border-radius: 14px; }
+
   nebula-browser .workspace-status-row { display: flex; flex: 0 0 24px; align-items: center; justify-content: space-between; gap: 16px; min-width: 0; padding: 0 12px; border-top: 1px solid var(--workspace-border); color: var(--workspace-muted); background: var(--workspace-surface); font-size: 10px; }
   nebula-browser [data-status] { overflow: hidden; margin: 0; white-space: nowrap; text-overflow: ellipsis; }
   nebula-browser [data-network] { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 6px; }
@@ -359,6 +464,9 @@ const locale = lang === "jp" ? "jp" : "en_US";
   @media (max-width: 720px) {
     nebula-browser .workspace-window-label { display: none; }
     nebula-browser [data-library] { position: absolute; inset: 0 0 0 auto; z-index: 3; box-shadow: -8px 0 24px #0003; }
+    nebula-browser .workspace-stage.is-lens-docked > iframe,
+    nebula-browser .workspace-stage.is-lens-docked > .workspace-lens-overlay { right: 0; width: 100%; }
+    nebula-browser .workspace-ai-panel.is-docked { width: min(100%, 420px); }
     nebula-browser .workspace-newtab-content { margin-top: 64px; padding-inline: 24px; }
     nebula-browser .workspace-shortcuts { max-width: 400px; }
   }

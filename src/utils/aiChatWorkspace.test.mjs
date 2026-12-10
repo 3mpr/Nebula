@@ -415,6 +415,48 @@ test("a shared tab image attaches to the next message with a preview", async () 
     } finally { app.close(); }
 });
 
+test("sf:ai-lens-query auto-sends when configured and renders the Lens thumbnail in chat history", async () => {
+    const app = await fixture();
+    try {
+        await app.configure();
+        app.root.dispatchEvent(new app.window.CustomEvent("sf:ai-lens-query", {
+            detail: {
+                dataUrl: "data:image/jpeg;base64,LENSIMG",
+                prompt: "Explain this diagram",
+                autoSend: true,
+            },
+        }));
+        await settle();
+        assert.equal(app.state.chats.length, 1);
+        const sent = app.state.chats[0].messages.at(-1);
+        assert.deepEqual(JSON.parse(JSON.stringify(sent.content)), [
+            { type: "text", text: "Explain this diagram" },
+            { type: "image_url", image_url: { url: "data:image/jpeg;base64,LENSIMG" } },
+        ]);
+        const renderedThumb = app.query(".ai-message-thumb");
+        assert.ok(renderedThumb, "renders the captured Lens image inside the user message");
+        assert.equal(renderedThumb.getAttribute("src"), "data:image/jpeg;base64,LENSIMG");
+    } finally { app.close(); }
+});
+
+test("sf:ai-lens-query queues image and prompt without failing when API key is not configured yet", async () => {
+    const app = await fixture();
+    try {
+        app.root.dispatchEvent(new app.window.CustomEvent("sf:ai-lens-query", {
+            detail: {
+                dataUrl: "data:image/jpeg;base64,LENSWAIT",
+                prompt: "Translate this selection",
+                autoSend: true,
+            },
+        }));
+        await settle();
+        assert.equal(app.state.chats.length, 0);
+        assert.equal(app.query("[data-attachments]").hidden, false);
+        assert.equal(app.query("[data-message]").value, "Translate this selection");
+        assert.match(app.query("[data-status]").textContent, /API key/i);
+    } finally { app.close(); }
+});
+
 test("duplicate sends are blocked and stopped drafts retry without a duplicate turn", async () => {
     const old = deferred();
     const next = deferred();

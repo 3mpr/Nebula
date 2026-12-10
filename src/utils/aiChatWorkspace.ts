@@ -97,12 +97,22 @@ export function defineAIChat(): void {
                 }
                 delete (this as unknown as { __sfPendingImages?: unknown }).__sfPendingImages;
             }
+            const queuedLens = (this as unknown as { __sfPendingLens?: unknown }).__sfPendingLens;
+            if (queuedLens && typeof queuedLens === "object") {
+                delete (this as unknown as { __sfPendingLens?: unknown }).__sfPendingLens;
+                this.applyLensQuery(queuedLens as { dataUrl?: unknown; prompt?: unknown; autoSend?: unknown });
+            }
             this.addEventListener("sf:ai-attach-image", (event) => {
                 const dataUrl = (event as CustomEvent<{ dataUrl?: unknown }>).detail?.dataUrl;
                 if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/")) return;
                 this.pendingImages.push(dataUrl);
                 this.renderAttachments();
                 this.status("Tab image attached. Add a message and press Send.");
+            }, { signal });
+            this.addEventListener("sf:ai-lens-query", (event) => {
+                const detail = (event as CustomEvent<{ dataUrl?: unknown; prompt?: unknown; autoSend?: unknown }>).detail;
+                if (!detail || typeof detail !== "object") return;
+                this.applyLensQuery(detail);
             }, { signal });
             this.renderAttachments();
             // Full-document navigation can put this page in the back/forward
@@ -490,10 +500,46 @@ export function defineAIChat(): void {
             status.dataset.error = String(error);
         }
 
-        private renderAttachments(): void {
+        private applyLensQuery(detail: { dataUrl?: unknown; prompt?: unknown; autoSend?: unknown }): void {
+            const dataUrl = typeof detail.dataUrl === "string" && detail.dataUrl.startsWith("data:image/")
+                ? detail.dataUrl
+                : null;
+            const prompt = typeof detail.prompt === "string" ? detail.prompt.trim() : "";
+            if (!dataUrl && !prompt) return;
+            if (dataUrl) {
+                this.pendingImages = [...this.pendingImages.slice(-3), dataUrl];
+                this.renderAttachments("Lens selection");
+            }
+            const draft = this.element<HTMLTextAreaElement>("[data-message]");
+            if (prompt) {
+                draft.value = prompt;
+                draft.setCustomValidity("");
+            }
+            const conn = this.readConnection();
+            const readyToSend = Boolean(conn.baseUrl && conn.apiKey && conn.model);
+            if (detail.autoSend === true && readyToSend && this.canStart()) {
+                void this.send();
+                return;
+            }
+            if (!conn.apiKey) {
+                this.status("Lens selection ready. Paste your API key and choose a model, then press Send.");
+                this.element<HTMLInputElement>("[data-api-key]").focus();
+            } else if (!conn.model) {
+                this.status("Lens selection ready. Load or enter a model ID, then press Send.");
+                this.element<HTMLInputElement>("[data-model]").focus();
+            } else {
+                this.status("Lens selection attached. Edit your question or press Send.");
+                draft.focus();
+            }
+        }
+
+        private renderAttachments(labelText?: string): void {
             const box = this.querySelector<HTMLElement>("[data-attachments]");
             const thumbs = this.querySelector("[data-attachment-thumbs]");
+            const labelEl = this.querySelector<HTMLElement>(".ai-attachment-label");
             if (!box || !thumbs) return;
+            if (labelEl && labelText) labelEl.textContent = labelText;
+            else if (labelEl && this.pendingImages.length === 0) labelEl.textContent = "Shared tab image";
             box.hidden = this.pendingImages.length === 0;
             thumbs.replaceChildren(...this.pendingImages.map((url, index) => {
                 const wrap = document.createElement("span");
@@ -541,7 +587,28 @@ export function defineAIChat(): void {
                         content.textContent = message.content;
                     }
                 } else {
+                    const images = message.content.filter(
+                        (part) => part.type === "image_url" && typeof part.image_url?.url === "string" && part.image_url.url.startsWith("data:image/"),
+                    );
+                    if (images.length) {
+                        const strip = document.createElement("div");
+                        strip.className = "ai-message-images";
+                        for (const part of images) {
+                            if (part.type !== "image_url") continue;
+                            const img = document.createElement("img");
+                            img.src = part.image_url.url;
+                            img.alt = "Attached capture";
+                            img.className = "ai-message-thumb";
+                            strip.append(img);
+                        }
+                        item.append(label, strip);
+                    } else {
+                        item.append(label);
+                    }
                     content.textContent = message.content.filter((part) => part.type === "text").map((part) => part.text).join(" ") || "[Shared tab image]";
+                    item.append(content);
+                    additions.append(item);
+                    continue;
                 }
                 item.append(label, content);
                 additions.append(item);

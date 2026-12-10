@@ -9,6 +9,7 @@ import { partnerBrowserUrl } from "./aiPartner.ts";
 import { spaceGamesUrl } from "./space-origin.ts";
 import * as agentTools from "./agentTools.ts";
 import * as browserLink from "./browserLink.ts";
+import { buildLensPrompt, LENS_PRESETS } from "./tabCapture.ts";
 
 const source = await readFile(new URL("./browserWorkspace.ts", import.meta.url), "utf8");
 const markup = (await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8")).split("<script>")[0];
@@ -51,7 +52,21 @@ async function fixture(initial = null, options = {}) {
             SettingsVals: { proxy: { searchEngine: "searchEngine" } },
         },
         "./proxyContext-ready": { waitForProxyController: async () => runtime },
-        "./tabCapture": { captureTabImage: async () => "data:image/jpeg;base64,AAAA" },
+        "./tabCapture": {
+            captureTabImage: async () => "data:image/jpeg;base64,AAAA",
+            LENS_PRESETS,
+            buildLensPrompt,
+            findLensElementAtPoint: options.findLensElementAtPoint ?? (() => null),
+            captureLensSelection: options.captureLensSelection ?? (async (_iframe, _stage, _rect, meta) => ({
+                dataUrl: "data:image/jpeg;base64,LENS",
+                extractedText: "Solve 2x + 5 = 13",
+                imageAlts: [],
+                pageTitle: meta.pageTitle,
+                pageUrl: meta.pageUrl,
+                captureMode: "dom-canvas",
+            })),
+            captureScreenRegion: options.captureScreenRegion ?? (async () => "data:image/jpeg;base64,HDLENS"),
+        },
         "./browserLink": browserLink,
         "./agentTools": agentTools,
         "./space-origin": { spaceGamesUrl },
@@ -326,6 +341,63 @@ test("sharing a tab attaches its capture to the AI panel", async () => {
         const host = app.query(".workspace-ai-panel > *");
         assert.deepEqual(JSON.parse(JSON.stringify(host.__sfPendingImages)), ["data:image/jpeg;base64,AAAA"]);
         assert.equal(app.query("[data-address]").value, "sf://ai");
+    } finally { app.close(); }
+});
+
+test("Superfission Lens selects a region on the active tab and opens a docked side-by-side AI panel", async () => {
+    const app = await fixture();
+    try {
+        // Without a loaded webpage tab, Lens stays closed with a helpful status.
+        await app.click("lens-start");
+        assert.equal(app.query("[data-lens-overlay]").hidden, true);
+        assert.match(app.query("[data-status]").textContent, /Open a webpage tab first/i);
+
+        // Open a webpage tab and launch Superfission Lens.
+        await app.go("https://math.example/quiz");
+        await app.click("lens-start");
+        assert.equal(app.query("[data-lens-overlay]").hidden, false);
+        assert.equal(app.query('[data-action="lens-start"]').getAttribute("aria-pressed"), "true");
+
+        // Select full page -> floating action bar appears with thumbnail & Copy text.
+        await app.click("lens-full-page");
+        await settle();
+        assert.equal(app.query("[data-lens-actions]").hidden, false);
+        assert.equal(app.query("[data-lens-thumb]").getAttribute("src"), "data:image/jpeg;base64,LENS");
+        assert.equal(app.query("[data-lens-copy-btn]").hidden, false);
+
+        // Optional HD screen crop upgrades the selection image in place.
+        await app.click("lens-screen-crop");
+        await settle();
+        assert.equal(app.query("[data-lens-thumb]").getAttribute("src"), "data:image/jpeg;base64,HDLENS");
+
+        // Listen for the Lens query dispatched to the docked AI panel.
+        let receivedLensEvent = null;
+        app.root.addEventListener("sf:ai-lens-query", (ev) => { receivedLensEvent = ev.detail; });
+
+        // Click "Solve" -> closes Lens overlay, keeps the webpage tab active,
+        // and docks the AI panel side-by-side!
+        app.query('[data-action="lens-preset"][data-preset="solve"]').click();
+        await settle();
+        assert.equal(app.query("[data-lens-overlay]").hidden, true);
+        assert.equal(app.query("[data-address]").value, "https://math.example/quiz", "stays on the webpage tab");
+        assert.equal(app.query("[data-stage]").classList.contains("is-lens-docked"), true);
+        const panel = app.query(".workspace-ai-panel");
+        assert.ok(panel);
+        assert.equal(panel.classList.contains("is-docked"), true);
+        assert.equal(panel.hidden, false);
+        assert.ok(receivedLensEvent, "dispatches sf:ai-lens-query");
+        assert.equal(receivedLensEvent.dataUrl, "data:image/jpeg;base64,HDLENS");
+        assert.equal(receivedLensEvent.autoSend, true);
+        assert.match(receivedLensEvent.prompt, /Solve or answer/i);
+        assert.match(receivedLensEvent.prompt, /Solve 2x \+ 5 = 13/);
+
+        // Expanding to full tab reuses the exact same AI panel without reparenting.
+        await app.click("lens-expand");
+        await settle();
+        assert.equal(app.query("[data-address]").value, "sf://ai");
+        assert.equal(app.query(".workspace-ai-panel"), panel, "reuses the exact same AI panel");
+        assert.equal(panel.classList.contains("is-docked"), false);
+        assert.equal(app.query("[data-stage]").classList.contains("is-lens-docked"), false);
     } finally { app.close(); }
 });
 
