@@ -108,12 +108,20 @@ const agentInputTitle = isJp
     .ai-chat {
         display: block;
         box-sizing: border-box;
-         height: calc(100dvh - 4rem);
-         overflow-y: auto;
-         padding: clamp(20px, 4vw, 48px);
-         color: var(--input-text-color);
-         font-family: var(--font-family), Roboto, sans-serif;
-         background: radial-gradient(circle at 15% 0%, color-mix(in srgb, var(--navbar-text-color) 12%, transparent), transparent 30rem);
+        height: calc(100dvh - 4rem);
+        overflow-y: auto;
+        padding: clamp(20px, 4vw, 48px);
+        color: var(--input-text-color);
+        font-family: var(--font-family), Roboto, sans-serif;
+        background-color: var(--background-primary);
+        background-image:
+            radial-gradient(ellipse 46rem 28rem at 14% -4%, color-mix(in srgb, var(--sf-cherenkov, var(--navbar-text-color)) 24%, transparent), transparent 68%),
+            radial-gradient(ellipse 40rem 28rem at 88% 102%, color-mix(in srgb, var(--sf-plasma, var(--navbar-text-color)) 20%, transparent), transparent 68%),
+            radial-gradient(circle 22rem at 64% 16%, color-mix(in srgb, #fbbf24 8%, transparent), transparent 72%),
+            repeating-radial-gradient(circle at 82% 16%, transparent 0 92px, color-mix(in srgb, var(--sf-cherenkov, var(--navbar-text-color)) 7%, transparent) 92px 93px),
+            linear-gradient(color-mix(in srgb, var(--sf-cherenkov, var(--navbar-text-color)) 6%, transparent) 1px, transparent 1px),
+            linear-gradient(90deg, color-mix(in srgb, var(--sf-cherenkov, var(--navbar-text-color)) 6%, transparent) 1px, transparent 1px);
+        background-size: 100% 100%, 100% 100%, 100% 100%, 100% 100%, 48px 48px, 48px 48px;
     }
     .ai-heading, .ai-layout { max-width: 1400px; margin-inline: auto; }
     .ai-heading { display: flex; justify-content: space-between; align-items: flex-end; gap: 24px; margin-bottom: 28px; }
@@ -122,10 +130,10 @@ const agentInputTitle = isJp
     h2 { font-size: 20px; font-weight: 500; line-height: 1.4; }
     p { font-size: 14px; line-height: 1.6; }
     small { display: block; font-size: 12px; line-height: 1.6; opacity: 0.8; }
-    .ai-eyebrow { color: var(--navbar-link-color); font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+    .ai-eyebrow { color: var(--sf-cherenkov, var(--navbar-text-color)); font-size: 12px; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; }
     .ai-layout { display: grid; grid-template-columns: minmax(270px, 340px) minmax(0, 1fr); gap: 24px; align-items: start; }
     .ai-sidebar { display: grid; gap: 16px; }
-    .ai-card { background: color-mix(in srgb, var(--background-lighter) 92%, var(--navbar-color)); border: 1px solid color-mix(in srgb, var(--border-color) 75%, var(--navbar-link-color)); border-radius: 20px; padding: 24px; box-shadow: 0 18px 45px rgb(0 0 0 / 12%); }
+    .ai-card { background: color-mix(in srgb, var(--background-lighter) 82%, transparent); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border: 1px solid color-mix(in srgb, var(--border-color) 65%, var(--sf-cherenkov, var(--navbar-text-color))); border-radius: 20px; padding: 24px; box-shadow: 0 20px 48px rgb(0 0 0 / 24%), inset 0 1px 0 rgb(255 255 255 / 7%); }
     .ai-sidebar { position: sticky; top: 0; }
     .ai-partner { border-color: color-mix(in srgb, var(--navbar-link-color) 45%, var(--border-color)); background: linear-gradient(145deg, color-mix(in srgb, var(--navbar-color) 90%, var(--navbar-text-color)), var(--background-lighter)); }
     .ai-partner h2 { font-size: 24px; margin: 8px 0 12px; }

@@ -7,10 +7,27 @@ const lang = getLangFromUrl(Astro.url);
 
 <Layout title="Catalog">
   <div
-    class="catalog-page fixed inset-0 z-0 mt-16 flex h-[calc(100%-4rem)] w-full flex-col items-center overflow-y-auto bg-primary px-4 pb-12 font-roboto text-text-color sm:px-6"
+    class="catalog-page sf-fission-surface fixed inset-0 z-0 mt-16 flex h-[calc(100%-4rem)] w-full flex-col items-center overflow-y-auto bg-primary px-4 pb-12 font-roboto text-text-color sm:px-6"
   >
+    <div class="sf-fission-orbits" aria-hidden="true">
+      <svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" focusable="false">
+        <defs>
+          <linearGradient id="sf-cat-ring" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.3" />
+            <stop offset="55%" stop-color="#a78bfa" stop-opacity="0.18" />
+            <stop offset="100%" stop-color="#fbbf24" stop-opacity="0.22" />
+          </linearGradient>
+        </defs>
+        <g class="sf-orbit-drift">
+          <ellipse cx="720" cy="140" rx="520" ry="160" fill="none" stroke="url(#sf-cat-ring)" stroke-width="1.2" transform="rotate(-18 720 140)" />
+        </g>
+        <g class="sf-orbit-drift-reverse">
+          <ellipse cx="720" cy="140" rx="480" ry="150" fill="none" stroke="url(#sf-cat-ring)" stroke-width="1" stroke-dasharray="10 9" transform="rotate(32 720 140)" />
+        </g>
+      </svg>
+    </div>
     <div
-      class="w-full max-w-6xl pt-10 text-center sm:pt-14"
+      class="relative z-10 w-full max-w-6xl pt-10 text-center sm:pt-14"
     >
       <div class="mx-auto mb-4 inline-flex items-center gap-2 rounded-full border border-input-border-color/40 bg-navbar-color px-3 py-1 text-xs font-semibold uppercase tracking-[0.16em] text-navbar-text-color">
         <span class="h-1.5 w-1.5 rounded-full bg-navbar-text-color" aria-hidden="true"></span>

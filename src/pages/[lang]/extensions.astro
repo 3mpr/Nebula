@@ -9,9 +9,26 @@ const lang = getLangFromUrl(Astro.url);
   <div
     id="extensions-page"
     data-lang={lang}
-    class="fixed inset-0 z-0 mt-16 flex h-[calc(100%-4rem)] w-full flex-col items-center overflow-y-auto bg-primary px-4 pb-12 font-roboto text-text-color sm:px-6"
+    class="sf-fission-surface fixed inset-0 z-0 mt-16 flex h-[calc(100%-4rem)] w-full flex-col items-center overflow-y-auto bg-primary px-4 pb-12 font-roboto text-text-color sm:px-6"
   >
-    <div class="w-full max-w-4xl pt-10 sm:pt-14">
+    <div class="sf-fission-orbits" aria-hidden="true">
+      <svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" focusable="false">
+        <defs>
+          <linearGradient id="sf-ext-ring" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.3" />
+            <stop offset="55%" stop-color="#a78bfa" stop-opacity="0.18" />
+            <stop offset="100%" stop-color="#fbbf24" stop-opacity="0.22" />
+          </linearGradient>
+        </defs>
+        <g class="sf-orbit-drift">
+          <ellipse cx="1180" cy="190" rx="430" ry="155" fill="none" stroke="url(#sf-ext-ring)" stroke-width="1.2" transform="rotate(-24 1180 190)" />
+        </g>
+        <g class="sf-orbit-drift-reverse">
+          <ellipse cx="260" cy="760" rx="380" ry="140" fill="none" stroke="url(#sf-ext-ring)" stroke-width="1.1" stroke-dasharray="12 8" transform="rotate(52 260 760)" />
+        </g>
+      </svg>
+    </div>
+    <div class="relative z-10 w-full max-w-4xl pt-10 sm:pt-14">
       <div class="mx-auto mb-4 inline-flex items-center gap-2 rounded-full border border-input-border-color/40 bg-navbar-color px-3 py-1 text-xs font-semibold uppercase tracking-[0.16em] text-navbar-text-color sm:mx-0">
         <span class="h-1.5 w-1.5 rounded-full bg-navbar-text-color" aria-hidden="true"></span>
         Superfission browser

@@ -144,8 +144,68 @@ const tips = locale === "jp"
   <div class="workspace-content">
     <div id="workspace-stage" data-stage class="workspace-stage" role="tabpanel" aria-label="Active web page">
       <section data-empty class="workspace-empty" aria-label="New tab">
+        <div class="workspace-fission-bg" aria-hidden="true">
+          <div class="workspace-fission-grid"></div>
+          <div class="workspace-fission-glow workspace-fission-glow-left"></div>
+          <div class="workspace-fission-glow workspace-fission-glow-right"></div>
+          <div class="workspace-fission-glow workspace-fission-glow-core"></div>
+          <svg class="workspace-fission-svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" focusable="false">
+            <defs>
+              <radialGradient id="sf-nt-core" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#7cc4ff" stop-opacity="0.34" />
+                <stop offset="45%" stop-color="#a78bfa" stop-opacity="0.12" />
+                <stop offset="100%" stop-color="#38bdf8" stop-opacity="0" />
+              </radialGradient>
+              <linearGradient id="sf-nt-ring-a" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.48" />
+                <stop offset="50%" stop-color="#a78bfa" stop-opacity="0.22" />
+                <stop offset="100%" stop-color="#fbbf24" stop-opacity="0.36" />
+              </linearGradient>
+              <linearGradient id="sf-nt-ring-b" x1="100%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.42" />
+                <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.16" />
+                <stop offset="100%" stop-color="#7cc4ff" stop-opacity="0.44" />
+              </linearGradient>
+              <linearGradient id="sf-nt-ray" x1="0%" y1="50%" x2="100%" y2="50%">
+                <stop offset="0%" stop-color="#38bdf8" stop-opacity="0" />
+                <stop offset="50%" stop-color="#fbbf24" stop-opacity="0.28" />
+                <stop offset="100%" stop-color="#a78bfa" stop-opacity="0" />
+              </linearGradient>
+            </defs>
+            <g class="workspace-fission-rays">
+              <line x1="120" y1="300" x2="1320" y2="300" stroke="url(#sf-nt-ray)" stroke-width="1" />
+              <line x1="220" y1="115" x2="1220" y2="485" stroke="url(#sf-nt-ray)" stroke-width="0.9" opacity="0.65" />
+              <line x1="220" y1="485" x2="1220" y2="115" stroke="url(#sf-nt-ray)" stroke-width="0.9" opacity="0.65" />
+            </g>
+            <circle class="workspace-fission-pulse" cx="720" cy="300" r="240" fill="url(#sf-nt-core)" />
+            <circle cx="720" cy="300" r="168" fill="none" stroke="#7cc4ff" stroke-opacity="0.13" stroke-width="1" stroke-dasharray="4 10" />
+            <circle cx="720" cy="300" r="310" fill="none" stroke="#a78bfa" stroke-opacity="0.11" stroke-width="1" stroke-dasharray="2 12" />
+            <circle cx="720" cy="300" r="465" fill="none" stroke="#38bdf8" stroke-opacity="0.08" stroke-width="1" />
+            <g class="workspace-fission-orbit-a">
+              <ellipse cx="720" cy="300" rx="520" ry="185" fill="none" stroke="url(#sf-nt-ring-a)" stroke-width="1.3" transform="rotate(-24 720 300)" />
+              <circle cx="1195" cy="88" r="4.5" fill="#7cc4ff" fill-opacity="0.88" />
+              <circle cx="245" cy="512" r="3.5" fill="#fbbf24" fill-opacity="0.85" />
+            </g>
+            <g class="workspace-fission-orbit-b">
+              <ellipse cx="720" cy="300" rx="510" ry="190" fill="none" stroke="url(#sf-nt-ring-b)" stroke-width="1.2" stroke-dasharray="14 8" transform="rotate(52 720 300)" />
+              <circle cx="408" cy="112" r="4" fill="#a78bfa" fill-opacity="0.86" />
+              <circle cx="1032" cy="488" r="4" fill="#38bdf8" fill-opacity="0.86" />
+            </g>
+            <g fill="#7cc4ff" fill-opacity="0.35">
+              <circle cx="188" cy="176" r="2" />
+              <circle cx="1264" cy="214" r="2.2" />
+              <circle cx="1136" cy="726" r="2" />
+              <circle cx="310" cy="702" r="2.2" />
+              <circle cx="942" cy="128" r="1.8" />
+              <circle cx="512" cy="760" r="1.8" />
+            </g>
+          </svg>
+        </div>
         <div class="workspace-newtab-content">
-          <div class="workspace-newtab-logo" aria-hidden="true"><Logo /></div>
+          <div class="workspace-newtab-logo" aria-hidden="true">
+            <span class="workspace-newtab-logo-ring"></span>
+            <Logo />
+          </div>
           <h1 class="workspace-wordmark">Superfission</h1>
           <form data-newtab-form class="workspace-newtab-search" role="search" aria-label="New tab search">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4" /></svg>
@@ -260,15 +320,15 @@ const tips = locale === "jp"
 
 <style is:global>
   nebula-browser {
-    --workspace-strip: var(--navbar-color, #202124);
-    --workspace-surface: var(--background-primary, #202124);
-    --workspace-toolbar: color-mix(in srgb, var(--background-primary, #202124) 90%, var(--input-text-color, #e8eaed));
-    --workspace-input: var(--background-primary, #202124);
-    --workspace-text: var(--input-text-color, #e8eaed);
+    --workspace-strip: var(--navbar-color, #171b24);
+    --workspace-surface: var(--background-primary, #14171f);
+    --workspace-toolbar: color-mix(in srgb, var(--background-primary, #14171f) 90%, var(--input-text-color, #edf2ff));
+    --workspace-input: var(--background-primary, #14171f);
+    --workspace-text: var(--input-text-color, #edf2ff);
     --workspace-muted: color-mix(in srgb, var(--workspace-text) 65%, var(--workspace-surface));
     --workspace-border: color-mix(in srgb, var(--workspace-text) 14%, var(--workspace-surface));
     --workspace-hover: color-mix(in srgb, var(--workspace-text) 9%, transparent);
-    --workspace-accent: var(--focus-ring-color, #8ab4f8);
+    --workspace-accent: var(--focus-ring-color, #7cc4ff);
     display: flex;
     flex-direction: column;
     width: 100%;
@@ -318,8 +378,6 @@ const tips = locale === "jp"
   nebula-browser .workspace-logo { display: block; color: var(--workspace-accent); }
   nebula-browser .workspace-logo svg { width: 100%; height: 100%; fill: currentColor; stroke: none; }
   nebula-browser .workspace-app-logo { width: 23px; height: 23px; }
-  nebula-browser .workspace-newtab-logo { width: 72px; height: 72px; margin-bottom: 20px; color: var(--workspace-accent); }
-  nebula-browser .workspace-newtab-logo svg { width: 100%; height: 100%; fill: currentColor; stroke: none; }
   nebula-browser .workspace-tab-error { color: #e37455; }
   nebula-browser [data-tabs] { display: flex; align-items: flex-end; flex: 0 1 auto; gap: 4px; min-width: 0; max-width: calc(100% - 100px); overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--workspace-border) transparent; }
   nebula-browser [data-tabs]::-webkit-scrollbar { height: 3px; }
@@ -393,26 +451,114 @@ const tips = locale === "jp"
   nebula-browser .workspace-content { display: flex; position: relative; flex: 1; min-height: 0; }
   nebula-browser .workspace-stage { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; background: var(--workspace-surface); }
   nebula-browser iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: white; }
-  nebula-browser .workspace-empty { position: relative; display: flex; justify-content: center; width: 100%; height: 100%; overflow-y: auto; }
-  nebula-browser .workspace-newtab-content { display: flex; flex-direction: column; align-items: center; width: min(100%, 680px); margin-top: clamp(40px, 11vh, 120px); padding: 0 32px 40px; text-align: center; }
-  nebula-browser .workspace-wordmark { margin: 0 0 32px; color: var(--workspace-text); font-size: clamp(40px, 4.5vw, 60px); font-weight: 500; letter-spacing: -2px; line-height: 1.2; }
-  nebula-browser .workspace-newtab-search { display: flex; flex: 0 0 48px; align-items: center; gap: 12px; width: min(100%, 584px); height: 48px; padding: 0 8px 0 20px; border: 1px solid var(--workspace-border); border-radius: 28px; background: var(--workspace-toolbar); box-shadow: 0 2px 8px #0002; text-align: left; }
+  nebula-browser .workspace-empty { position: relative; isolation: isolate; display: flex; justify-content: center; width: 100%; height: 100%; overflow-y: auto; overflow-x: hidden; background: var(--workspace-surface); }
+  nebula-browser .workspace-fission-bg { pointer-events: none; position: fixed; inset: 0; z-index: 0; overflow: hidden; }
+  nebula-browser .workspace-empty > .workspace-fission-bg { position: absolute; }
+  nebula-browser .workspace-fission-grid {
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(color-mix(in srgb, var(--workspace-accent) 9%, transparent) 1px, transparent 1px),
+      linear-gradient(90deg, color-mix(in srgb, var(--workspace-accent) 9%, transparent) 1px, transparent 1px);
+    background-size: 44px 44px;
+    mask-image: radial-gradient(ellipse 78% 68% at 50% 34%, #000 18%, transparent 86%);
+    -webkit-mask-image: radial-gradient(ellipse 78% 68% at 50% 34%, #000 18%, transparent 86%);
+  }
+  nebula-browser .workspace-fission-glow { position: absolute; border-radius: 50%; filter: blur(68px); will-change: transform, opacity; }
+  nebula-browser .workspace-fission-glow-left {
+    top: -12%;
+    left: 10%;
+    width: clamp(260px, 42vw, 560px);
+    height: clamp(260px, 42vw, 560px);
+    background: radial-gradient(circle, color-mix(in srgb, var(--workspace-accent) 30%, #38bdf8) 0%, transparent 72%);
+    opacity: 0.42;
+  }
+  nebula-browser .workspace-fission-glow-right {
+    right: 8%;
+    bottom: -16%;
+    width: clamp(280px, 44vw, 600px);
+    height: clamp(280px, 44vw, 600px);
+    background: radial-gradient(circle, color-mix(in srgb, var(--workspace-accent) 22%, #a78bfa) 0%, transparent 72%);
+    opacity: 0.36;
+  }
+  nebula-browser .workspace-fission-glow-core {
+    top: 14%;
+    left: 50%;
+    width: clamp(220px, 34vw, 440px);
+    height: clamp(160px, 24vw, 300px);
+    transform: translateX(-50%);
+    background: radial-gradient(ellipse, color-mix(in srgb, #fbbf24 18%, var(--workspace-accent)) 0%, transparent 74%);
+    opacity: 0.24;
+  }
+  nebula-browser .workspace-fission-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; opacity: 0.9; fill: none; stroke: none; }
+  nebula-browser .workspace-newtab-content { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; width: min(100%, 680px); margin-top: clamp(36px, 9.5vh, 108px); padding: 0 32px 44px; text-align: center; }
+  nebula-browser .workspace-newtab-logo {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 82px;
+    height: 82px;
+    margin-bottom: 16px;
+    border-radius: 50%;
+    border: 1px solid color-mix(in srgb, var(--workspace-accent) 42%, var(--workspace-border));
+    background: radial-gradient(circle at 35% 30%, color-mix(in srgb, var(--workspace-accent) 24%, var(--workspace-toolbar)), color-mix(in srgb, var(--workspace-surface) 86%, transparent));
+    color: var(--workspace-accent);
+    box-shadow: 0 0 36px color-mix(in srgb, var(--workspace-accent) 32%, transparent), inset 0 1px 0 rgb(255 255 255 / 16%);
+  }
+  nebula-browser .workspace-newtab-logo svg { width: 52px; height: 52px; fill: currentColor; stroke: none; filter: drop-shadow(0 0 12px color-mix(in srgb, var(--workspace-accent) 52%, transparent)); }
+  nebula-browser .workspace-newtab-logo-ring {
+    position: absolute;
+    inset: -7px;
+    border-radius: 50%;
+    border: 1px dashed color-mix(in srgb, var(--workspace-accent) 44%, transparent);
+    pointer-events: none;
+  }
+  nebula-browser .workspace-wordmark {
+    margin: 0 0 28px;
+    color: var(--workspace-text);
+    background: linear-gradient(120deg, var(--workspace-text) 16%, color-mix(in srgb, var(--workspace-accent) 82%, #38bdf8) 58%, color-mix(in srgb, var(--workspace-accent) 55%, #a78bfa) 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    font-size: clamp(40px, 4.5vw, 60px);
+    font-weight: 600;
+    letter-spacing: -2px;
+    line-height: 1.15;
+    filter: drop-shadow(0 6px 24px color-mix(in srgb, var(--workspace-accent) 22%, transparent));
+  }
+  nebula-browser .workspace-newtab-search {
+    display: flex;
+    flex: 0 0 50px;
+    align-items: center;
+    gap: 12px;
+    width: min(100%, 584px);
+    height: 50px;
+    padding: 0 8px 0 20px;
+    border: 1px solid color-mix(in srgb, var(--workspace-accent) 28%, var(--workspace-border));
+    border-radius: 28px;
+    background: color-mix(in srgb, var(--workspace-toolbar) 78%, transparent);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    box-shadow: 0 10px 30px rgb(0 0 0 / 26%), inset 0 1px 0 rgb(255 255 255 / 8%);
+    text-align: left;
+  }
   nebula-browser .workspace-newtab-search > svg { color: var(--workspace-muted); }
-  nebula-browser .workspace-newtab-search:hover { box-shadow: 0 2px 12px #0003; }
-  nebula-browser .workspace-newtab-search:focus-within { outline: 2px solid var(--workspace-accent); outline-offset: 0; }
+  nebula-browser .workspace-newtab-search:hover { border-color: color-mix(in srgb, var(--workspace-accent) 52%, var(--workspace-border)); box-shadow: 0 12px 34px rgb(0 0 0 / 32%), 0 0 24px color-mix(in srgb, var(--workspace-accent) 16%, transparent); }
+  nebula-browser .workspace-newtab-search:focus-within { border-color: var(--workspace-accent); outline: 0; box-shadow: 0 0 0 2px color-mix(in srgb, var(--workspace-accent) 45%, transparent), 0 14px 36px rgb(0 0 0 / 34%), 0 0 32px color-mix(in srgb, var(--workspace-accent) 26%, transparent); }
   nebula-browser [data-newtab-address] { flex: 1; width: 100%; height: 100%; padding: 0; border: 0; outline: 0; background: transparent; font-size: 14px; }
   nebula-browser [data-newtab-address]:focus-visible { outline: 0; }
   nebula-browser .workspace-newtab-search button { color: var(--workspace-accent); }
-  nebula-browser .workspace-shortcuts { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; width: min(100%, 560px); margin-top: 24px; }
-  nebula-browser .workspace-app-pills { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; width: min(100%, 560px); margin-top: 16px; }
-  nebula-browser .workspace-app-pill { min-height: 32px; padding: 6px 14px; border: 1px solid var(--workspace-border); border-radius: 999px; background: var(--workspace-toolbar); color: var(--workspace-text); font-size: 12px; font-weight: 500; }
-  nebula-browser .workspace-app-pill:hover { border-color: var(--workspace-accent); color: var(--workspace-accent); }
-  nebula-browser .workspace-shortcut { display: flex; flex: 0 0 88px; flex-direction: column; gap: 12px; width: 88px; min-height: 104px; padding: 12px 4px; border-radius: 6px; }
-  nebula-browser .workspace-shortcut-icon { display: grid; place-items: center; flex: 0 0 48px; width: 48px; height: 48px; border-radius: 50%; background: var(--workspace-toolbar); color: var(--workspace-accent); font-size: 20px; font-weight: 600; }
+  nebula-browser .workspace-shortcuts { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; width: min(100%, 560px); margin-top: 24px; }
+  nebula-browser .workspace-app-pills { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; width: min(100%, 560px); margin-top: 18px; }
+  nebula-browser .workspace-app-pill { min-height: 33px; padding: 6px 14px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 22%, var(--workspace-border)); border-radius: 999px; background: color-mix(in srgb, var(--workspace-toolbar) 72%, transparent); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); color: var(--workspace-text); font-size: 12px; font-weight: 500; box-shadow: 0 4px 14px rgb(0 0 0 / 16%); }
+  nebula-browser .workspace-app-pill:hover { border-color: var(--workspace-accent); color: var(--workspace-accent); transform: translateY(-1px); box-shadow: 0 8px 20px color-mix(in srgb, var(--workspace-accent) 22%, transparent); }
+  nebula-browser .workspace-shortcut { display: flex; flex: 0 0 88px; flex-direction: column; gap: 10px; width: 88px; min-height: 104px; padding: 12px 4px; border: 1px solid transparent; border-radius: 14px; }
+  nebula-browser .workspace-shortcut:hover { border-color: color-mix(in srgb, var(--workspace-accent) 30%, var(--workspace-border)); background: color-mix(in srgb, var(--workspace-toolbar) 65%, transparent); backdrop-filter: blur(10px); transform: translateY(-2px); }
+  nebula-browser .workspace-shortcut-icon { display: grid; place-items: center; flex: 0 0 48px; width: 48px; height: 48px; border-radius: 50%; background: var(--workspace-toolbar); color: var(--workspace-accent); font-size: 20px; font-weight: 600; box-shadow: 0 6px 18px rgb(0 0 0 / 28%), 0 0 0 1px rgb(255 255 255 / 12%) inset; }
   nebula-browser .workspace-shortcut-label { width: 100%; overflow: hidden; color: var(--workspace-text); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
   nebula-browser .workspace-newtab-note { margin: 24px 0 0; color: var(--workspace-muted); font-size: 11px; }
-  nebula-browser .workspace-customize { display: inline-flex; align-items: center; gap: 8px; margin-top: 28px; padding: 8px 16px; border: 1px solid var(--workspace-border); border-radius: 20px; background: var(--workspace-toolbar); color: var(--workspace-accent); font-size: 12px; box-shadow: 0 2px 6px #0002; }
-  nebula-browser .workspace-customize:hover { filter: brightness(1.1); }
+  nebula-browser .workspace-customize { display: inline-flex; align-items: center; gap: 8px; margin-top: 24px; padding: 8px 16px; border: 1px solid color-mix(in srgb, var(--workspace-accent) 28%, var(--workspace-border)); border-radius: 20px; background: color-mix(in srgb, var(--workspace-toolbar) 72%, transparent); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); color: var(--workspace-accent); font-size: 12px; box-shadow: 0 6px 18px rgb(0 0 0 / 22%); }
+  nebula-browser .workspace-customize:hover { border-color: var(--workspace-accent); filter: brightness(1.12); transform: translateY(-1px); }
   nebula-browser .workspace-customize svg { width: 16px; height: 16px; }
 
   nebula-browser [data-library] { display: flex; flex: 0 0 320px; flex-direction: column; gap: 16px; width: 320px; max-width: 100%; overflow-y: auto; padding: 16px; border-left: 1px solid var(--workspace-border); background: var(--workspace-surface); scrollbar-width: thin; }
@@ -542,8 +688,18 @@ const tips = locale === "jp"
   }
 
   @media (prefers-reduced-motion: no-preference) {
-    nebula-browser button, nebula-browser a { transition: background-color 120ms ease, color 120ms ease; }
+    nebula-browser button, nebula-browser a { transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 140ms ease, box-shadow 180ms ease; }
     nebula-browser .workspace-tab-loading { animation: workspace-tab-spin 1s linear infinite; transform-origin: center; }
+    nebula-browser .workspace-newtab-logo-ring { animation: workspace-tab-spin 28s linear infinite; }
+    nebula-browser .workspace-fission-orbit-a { transform-origin: 720px 300px; animation: workspace-fission-sway-a 38s ease-in-out infinite; }
+    nebula-browser .workspace-fission-orbit-b { transform-origin: 720px 300px; animation: workspace-fission-sway-b 46s ease-in-out infinite; }
+    nebula-browser .workspace-fission-pulse { transform-origin: 720px 300px; animation: workspace-fission-breathe 10s ease-in-out infinite; }
+    nebula-browser .workspace-fission-glow-left { animation: workspace-fission-float 16s ease-in-out infinite; }
+    nebula-browser .workspace-fission-glow-right { animation: workspace-fission-float 20s ease-in-out infinite reverse; }
     @keyframes workspace-tab-spin { to { transform: rotate(360deg); } }
+    @keyframes workspace-fission-sway-a { 0%, 100% { transform: rotate(0deg) scale(1); } 50% { transform: rotate(8deg) scale(1.03); } }
+    @keyframes workspace-fission-sway-b { 0%, 100% { transform: rotate(0deg) scale(1); } 50% { transform: rotate(-9deg) scale(0.97); } }
+    @keyframes workspace-fission-breathe { 0%, 100% { opacity: 0.65; transform: scale(0.94); } 50% { opacity: 1; transform: scale(1.08); } }
+    @keyframes workspace-fission-float { 0%, 100% { transform: translate3d(0, 0, 0); } 50% { transform: translate3d(24px, -18px, 0); } }
   }
 </style>
