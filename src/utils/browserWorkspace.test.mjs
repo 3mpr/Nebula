@@ -558,6 +558,91 @@ test("a stalled internal sf:// page times out visibly and re-entering the route 
     } finally { app.close(); }
 });
 
+test("page context menu resolves proxied links and images inside the frame", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://first.example/article");
+        const iframe = app.query("iframe");
+        const prefix = "/study/science/0/";
+        const proxied = (u) => `https://nebula.example${prefix}${encodeURIComponent(u)}`;
+        const doc = iframe.contentDocument;
+        doc.body.innerHTML = `<a href="${proxied("https://target.example/page")}"><span id="linktext">go</span></a><img id="pic" src="${proxied("https://img.example/cat.png")}"><input id="field">`;
+        Object.defineProperty(iframe, "contentWindow", {
+            configurable: true,
+            value: {
+                location: {
+                    origin: "https://nebula.example",
+                    pathname: `${prefix}${encodeURIComponent("https://first.example/article")}`,
+                    href: `https://nebula.example${prefix}${encodeURIComponent("https://first.example/article")}`,
+                },
+                getSelection: () => ({ toString: () => "" }),
+            },
+        });
+        Object.defineProperty(iframe, "contentDocument", { configurable: true, value: doc });
+        // Capture the bridge listeners registered on load; JSDOM events cannot
+        // forge isTrusted, so invoke the real handler with a trusted fake event.
+        const docHandlers = {};
+        const originalAdd = doc.addEventListener.bind(doc);
+        doc.addEventListener = (type, handler, options) => {
+            (docHandlers[type] ??= []).push(handler);
+            return originalAdd(type, handler, options);
+        };
+        iframe.dispatchEvent(new app.window.Event("load"));
+        await settle();
+
+        const menu = app.query("[data-page-menu]");
+        assert.ok(menu, "page menu markup exists");
+        const contextHandlers = docHandlers["contextmenu"] ?? [];
+        assert.ok(contextHandlers.length >= 1, "frame contextmenu bridge registered on load");
+        const trustedContext = (target, trusted = true) => {
+            const evt = {
+                isTrusted: trusted,
+                defaultPrevented: false,
+                target,
+                clientX: 10,
+                clientY: 10,
+                preventDefault() { this.defaultPrevented = true; },
+                stopPropagation() {},
+                composedPath() { return [target]; },
+            };
+            for (const handler of contextHandlers) handler(evt);
+            return evt;
+        };
+
+        // Link right-click opens the menu with link actions only.
+        trustedContext(doc.getElementById("linktext"));
+        assert.equal(menu.hidden, false);
+        assert.equal(app.query("[data-page-open-link]").hidden, false);
+        assert.equal(app.query("[data-page-copy-link]").hidden, false);
+        assert.equal(app.query("[data-page-open-image]").hidden, true);
+
+        let copied = null;
+        Object.defineProperty(app.window.navigator, "clipboard", {
+            configurable: true,
+            value: { writeText: async (text) => { copied = text; } },
+        });
+        await app.click("page-ctx-copy-link");
+        assert.equal(copied, "https://target.example/page", "copies the decoded target, not the proxy URL");
+        assert.equal(menu.hidden, true);
+
+        // Image right-click shows image actions.
+        trustedContext(doc.getElementById("pic"));
+        assert.equal(menu.hidden, false);
+        assert.equal(app.query("[data-page-open-image]").hidden, false);
+        assert.equal(app.query("[data-page-open-link]").hidden, true);
+
+        // Escape closes it; an untrusted synthetic event cannot reopen it.
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        assert.equal(menu.hidden, true);
+        trustedContext(doc.getElementById("linktext"), false);
+        assert.equal(menu.hidden, true, "untrusted contextmenu events are ignored");
+
+        // Editable fields keep the native menu.
+        trustedContext(doc.getElementById("field"));
+        assert.equal(menu.hidden, true, "no page menu inside form fields");
+    } finally { app.close(); }
+});
+
 test("sf://history and sf://bookmarks open the library sections", async () => {
     const app = await fixture();
     try {

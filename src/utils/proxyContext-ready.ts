@@ -95,12 +95,18 @@ async function resolveActiveWorker(
 	}
 	let regActive: ServiceWorker | null = null;
 	try {
-		const reg =
-			typeof sw.getRegistration === 'function'
-				? await sw.getRegistration(win.location?.href)
-				: undefined;
-		if (reg?.active && reg.active.state !== 'redundant') {
-			regActive = reg.active;
+		if (typeof sw.getRegistration === 'function') {
+			// Bound the lookup: an unanswered getRegistration must not stall
+			// navigation past the caller's deadline.
+			const reg = (await Promise.race([
+				sw.getRegistration(win.location?.href),
+				new Promise<undefined>((resolve) => {
+					win.setTimeout(() => resolve(undefined), timeoutMs);
+				}),
+			])) as ServiceWorkerRegistration | undefined;
+			if (reg?.active && reg.active.state !== 'redundant') {
+				regActive = reg.active;
+			}
 		}
 	} catch {
 		// Registration lookup is best-effort.
@@ -228,6 +234,10 @@ export async function ensureControllerWorkerRouteReady(
 		return true;
 	}
 	const timeoutMs = opts?.timeoutMs ?? 2500;
+	// One absolute deadline for the whole check, anchored at entry, so the
+	// resolve + ping + retry phases share the caller's budget.
+	const deadline = Date.now() + timeoutMs;
+	const remaining = () => Math.max(0, deadline - Date.now());
 	const live = await resolveActiveWorker(win, Math.min(timeoutMs, 1500));
 	if (!live || live.state === 'redundant') return false;
 
@@ -240,23 +250,24 @@ export async function ensureControllerWorkerRouteReady(
 		live,
 		ctrl.prefix,
 		win,
-		Math.min(timeoutMs, 800),
+		Math.min(800, remaining()),
 	);
-	if (first === null) {
-		if (rebound) {
-			await new Promise<void>((resolve) => win.setTimeout(resolve, 40));
-		}
-		return true;
-	}
-	if (first.hasPrefix) return true;
+	if (first?.hasPrefix) return true;
+	// No answer yet (cold/busy worker) is not evidence the route is ready:
+	// fall through to the retry loop instead of returning true immediately.
+	if (remaining() <= 0) return false;
 
-	rebindControllerWorker(ctrl, live);
-	const deadline = Date.now() + timeoutMs;
-	while (Date.now() < deadline) {
+	if (rebound) {
+		await new Promise<void>((resolve) => win.setTimeout(resolve, 40));
+	} else {
+		rebindControllerWorker(ctrl, live);
+	}
+	while (remaining() > 0) {
 		await new Promise<void>((resolve) => win.setTimeout(resolve, 25));
-		const next = await pingWorkerRoute(live, ctrl.prefix, win, 500);
+		const next = await pingWorkerRoute(live, ctrl.prefix, win, Math.min(500, remaining()));
 		if (next?.hasPrefix) return true;
-		if (next === null) break;
+		// A null ping means "no answer yet" (cold/busy worker), not failure:
+		// keep retrying until the anchored deadline.
 	}
 	return false;
 }

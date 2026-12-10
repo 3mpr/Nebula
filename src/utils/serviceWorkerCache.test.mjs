@@ -82,6 +82,8 @@ function createWorker({
 	vm.runInNewContext(source, {
 		self,
 		caches: storage,
+		setTimeout,
+		clearTimeout,
 		importScripts() {},
 		$scramjetController: {
 			shouldRoute,

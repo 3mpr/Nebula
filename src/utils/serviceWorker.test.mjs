@@ -141,6 +141,19 @@ test('a failed proxy script rejects startup instead of waiting on readiness', as
 	});
 });
 
+test('proxy script readiness rejects after the deadline instead of polling forever', async () => {
+	await withBrowser(
+		async () => registration(new Worker()),
+		async (_, intervals, cleared) => {
+			delete globalThis.$scramjet;
+			delete globalThis.$scramjetController;
+			await assert.rejects(checkProxyScripts(30), /did not become ready in time/);
+			assert.equal(intervals.size, 1, 'one poller was running');
+			assert.ok(cleared.has([...intervals][0]), 'poller is cleared on timeout');
+		}
+	);
+});
+
 for (const missing of ['$scramjet', '$scramjetController']) {
 	test(`proxy script readiness still waits for ${missing}`, async () => {
 		await withBrowser(

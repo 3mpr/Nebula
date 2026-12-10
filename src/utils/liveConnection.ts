@@ -108,7 +108,10 @@ export async function testWispSelection(
  * new transport directly to the live proxy controller and client — no full
  * page reload required.
  */
+let applyGeneration = 0;
+
 export async function applyLiveProxyConnection(win: Window = window): Promise<LiveConnectionResult> {
+	const generation = ++applyGeneration;
 	const [savedWisp, savedTransport] = await Promise.all([
 		defaultStore.getVal(SettingsVals.proxy.wispServer),
 		defaultStore.getVal(SettingsVals.proxy.transport.key),
@@ -124,6 +127,11 @@ export async function applyLiveProxyConnection(win: Window = window): Promise<Li
 		transportType === 'epoxy'
 			? await import('@mercuryworkshop/epoxy-transport')
 			: await import('@mercuryworkshop/libcurl-transport');
+	// A newer apply started while this one was resolving/importing: discard
+	// this stale snapshot instead of overwriting the newer transport.
+	if (generation !== applyGeneration) {
+		return { applied: false, transportType, wispChoice, wispUrl };
+	}
 	const transport: ProxyTransport = new Transport({ wisp: wispUrl });
 
 	let applied = false;

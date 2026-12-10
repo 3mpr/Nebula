@@ -335,25 +335,70 @@ function isProxiedFramePath(url) {
 	return /^study\/science\/[a-z0-9]+\/[a-z0-9]+\/.+/i.test(rest);
 }
 
-async function reviveAndRoute(event) {
-	try {
-		const windowClients = await self.clients.matchAll({
-			includeUncontrolled: true,
-			type: 'window'
-		});
-		for (const client of windowClients) {
-			try {
-				client.postMessage({
-					$controller$swrevive: {},
-					superfissionRevive: true
-				});
-			} catch {
-				// Ignore clients that closed before receiving the revive ping.
+const ROUTE_TIMEOUT_MS = 25000;
+
+function routeWithTimeout(event) {
+	let timer;
+	const routed = Promise.resolve().then(() => $scramjetController.route(event));
+	const timeout = new Promise(resolve => {
+		timer = setTimeout(() => {
+			resolve(
+				new Response(
+					'Proxy service worker is reconnecting. Proxy request timed out. Please retry loading this page.',
+					{
+						status: 504,
+						headers: {
+							'cache-control': 'no-store',
+							'content-type': 'text/plain; charset=utf-8'
+						}
+					}
+				)
+			);
+		}, ROUTE_TIMEOUT_MS);
+	});
+	return Promise.race([routed, timeout]).finally(() => clearTimeout(timer));
+}
+
+// Coalesce revive broadcasts: a document and its subresources can each hit an
+// unregistered proxied prefix in the same burst, and every broadcast makes
+// clients rebind their MessagePort (closing the previous one), which would
+// orphan RPCs already in flight. One broadcast per burst is enough to wake
+// every client; later fetches share the same wake-up.
+let reviveBroadcastAt = 0;
+let reviveBroadcastPromise = null;
+
+function broadcastRevive() {
+	const now = Date.now();
+	if (reviveBroadcastPromise) return reviveBroadcastPromise;
+	if (now - reviveBroadcastAt < 1000) return Promise.resolve();
+	reviveBroadcastAt = now;
+	reviveBroadcastPromise = (async () => {
+		try {
+			const windowClients = await self.clients.matchAll({
+				includeUncontrolled: true,
+				type: 'window'
+			});
+			for (const client of windowClients) {
+				try {
+					client.postMessage({
+						$controller$swrevive: {},
+						superfissionRevive: true
+					});
+				} catch {
+					// Ignore clients that closed before receiving the revive ping.
+				}
 			}
+		} catch {
+			// Best-effort client wake-up; fall through to waiting briefly.
+		} finally {
+			reviveBroadcastPromise = null;
 		}
-	} catch {
-		// Best-effort client wake-up; fall through to waiting briefly.
-	}
+	})();
+	return reviveBroadcastPromise;
+}
+
+async function reviveAndRoute(event) {
+	await broadcastRevive();
 
 	if (!$scramjetController.shouldRoute(event)) {
 		await new Promise(resolve => {
@@ -376,7 +421,7 @@ async function reviveAndRoute(event) {
 	}
 
 	if ($scramjetController.shouldRoute(event)) {
-		return $scramjetController.route(event);
+		return routeWithTimeout(event);
 	}
 	return new Response(
 		'Proxy service worker is reconnecting. Please retry loading this page.',
@@ -402,7 +447,7 @@ self.addEventListener('fetch', function (event) {
 		return;
 	}
 	if ($scramjetController.shouldRoute(event)) {
-		event.respondWith($scramjetController.route(event));
+		event.respondWith(routeWithTimeout(event));
 		return;
 	}
 	if (isProxiedFramePath(url)) {

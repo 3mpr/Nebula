@@ -108,6 +108,28 @@ test('sw.js intercepts /study/science/<cid>/<fid>/<payload>, revives the control
 	);
 });
 
+test('sw.js coalesces concurrent revive broadcasts into one wake-up', async () => {
+	const sw = createSwHarness();
+	const base =
+		'https://cdn.jsdelivr.net/gh/3mpr/Superfission/dist/study/science/5b0qewku/7opnxx28/';
+	const pending = [
+		sw.dispatchFetch(`${base}AAAA`),
+		sw.dispatchFetch(`${base}BBBB`),
+		sw.dispatchFetch(`${base}CCCC`),
+	];
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(sw.clientMessages.length, 1, 'one revive broadcast per burst, not one per fetch');
+
+	sw.dispatchMessage({
+		$controller$init: {
+			id: '5b0qewku',
+			prefix: '/gh/3mpr/Superfission/dist/study/science/5b0qewku/',
+		},
+	});
+	const responses = await Promise.all(pending);
+	assert.deepEqual(responses.map((r) => r.status), [200, 200, 200]);
+});
+
 test('sw.js responds to superfission:sw-ping with whether the controller prefix is registered', () => {
 	const sw = createSwHarness();
 	const prefix = '/gh/3mpr/Superfission/dist/study/science/5b0qewku/';

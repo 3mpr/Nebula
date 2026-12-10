@@ -56,19 +56,26 @@ function* createProxyScripts() {
  * @example
  * checkProxyScripts().then(() => { // Do something });
  */
-const checkProxyScripts = (): Promise<void> => {
+const checkProxyScripts = (timeoutMs = 15000): Promise<void> => {
 	const ready = () =>
 		typeof $scramjet !== 'undefined' &&
 		typeof $scramjetController !== 'undefined';
 	// Scripts commonly finish loading before this check; avoid a polling tick.
 	if (ready()) return Promise.resolve();
-	return new Promise(resolve => {
+	return new Promise((resolve, reject) => {
 		const checkScript = setInterval(() => {
 			if (ready()) {
 				clearInterval(checkScript);
+				clearTimeout(deadline);
 				resolve();
 			}
 		}, 100);
+		// Never poll forever: a missing global must fail startup visibly
+		// instead of leaving the workspace waiting indefinitely.
+		const deadline = setTimeout(() => {
+			clearInterval(checkScript);
+			reject(new Error('Proxy scripts did not become ready in time.'));
+		}, timeoutMs);
 	});
 };
 

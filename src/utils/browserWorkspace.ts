@@ -308,6 +308,8 @@ export function defineBrowserWorkspace(): void {
         private verticalRailCollapsed = false;
         private closedTabs: Array<{ url: string; title: string; pinned?: boolean; muted?: boolean; groupColor?: TabGroupColor; zoom?: number }> = [];
         private frameKeyboardDocs = new WeakSet<Document>();
+        private frameContextDocs = new WeakSet<Document>();
+        private pageMenuTarget?: { tabId: string; linkUrl: string | null; imageUrl: string | null; linkProxyUrl: string | null; imageProxyUrl: string | null; downloadName?: string; selectionText?: string };
         private tabMenuTargetId = "";
         private draggingTabId = "";
         private extensionHost?: ExtensionHostLike;
@@ -363,6 +365,7 @@ export function defineBrowserWorkspace(): void {
             this.pendingExtensionTabs.clear();
             this.cancelLens();
             this.closeTabContextMenu();
+            this.closePageContextMenu();
             this.closeFindBar();
             this.closeTabSearch();
             this.closeSiteInfo();
@@ -670,7 +673,7 @@ export function defineBrowserWorkspace(): void {
                 this.newTab();
                 this.element<HTMLInputElement>("[data-address]").focus();
             }, { signal });
-            window.addEventListener("blur", () => this.closeTabContextMenu(), { signal });
+            window.addEventListener("blur", () => { this.closeTabContextMenu(); this.closePageContextMenu(); }, { signal });
             window.addEventListener("online", () => this.network(), { signal });
             window.addEventListener("offline", () => this.network(), { signal });
             this.network();
@@ -792,6 +795,7 @@ export function defineBrowserWorkspace(): void {
             if (previousId && previousId !== id) {
                 if (this.lensActive) this.cancelLens();
                 if (this.findOpen) this.closeFindBar();
+                this.closePageContextMenu();
                 if (this.siteInfoOpen) this.closeSiteInfo();
                 this.hideOmniboxSuggestions();
             }
@@ -1360,6 +1364,119 @@ export function defineBrowserWorkspace(): void {
             if (menu) menu.hidden = true;
         }
 
+        private openPageContextMenu(
+            tab: BrowserTab,
+            clientX: number,
+            clientY: number,
+            target: { linkUrl: string | null; imageUrl: string | null; linkProxyUrl: string | null; imageProxyUrl: string | null; downloadName?: string; selectionText?: string },
+        ): boolean {
+            const menu = this.querySelector<HTMLElement>("[data-page-menu]");
+            if (!menu || !this.tabs.includes(tab)) return false;
+            this.closeTabContextMenu();
+            this.pageMenuTarget = { tabId: tab.id, ...target };
+            const jp = this.isJapanese();
+            const setLabel = (selector: string, en: string, ja: string) => {
+                const el = menu.querySelector<HTMLElement>(selector);
+                if (el) el.textContent = jp ? ja : en;
+            };
+            setLabel("[data-page-back]", "Back", "戻る");
+            setLabel("[data-page-forward]", "Forward", "進む");
+            setLabel("[data-page-open-link]", "Open link in new tab", "リンクを新しいタブで開く");
+            setLabel("[data-page-copy-link]", "Copy link address", "リンクのアドレスをコピー");
+            setLabel("[data-page-save-link]", "Save link as…", "リンクを名前を付けて保存…");
+            setLabel("[data-page-open-image]", "Open image in new tab", "画像を新しいタブで開く");
+            setLabel("[data-page-copy-image]", "Copy image address", "画像のアドレスをコピー");
+            setLabel("[data-page-save-image]", "Save image as…", "画像を名前を付けて保存…");
+            setLabel("[data-page-copy-selection]", "Copy", "コピー");
+            const toggle = (selector: string, show: boolean) => {
+                const el = menu.querySelector<HTMLElement>(selector);
+                if (el) el.hidden = !show;
+            };
+            const hasLink = !!target.linkUrl;
+            const hasImage = !!target.imageUrl;
+            const hasSelection = !!target.selectionText;
+            toggle("[data-page-link-sep]", hasLink || hasImage);
+            toggle("[data-page-open-link]", hasLink);
+            toggle("[data-page-copy-link]", hasLink);
+            toggle("[data-page-save-link]", hasLink);
+            toggle("[data-page-open-image]", hasImage);
+            toggle("[data-page-copy-image]", hasImage);
+            toggle("[data-page-save-image]", hasImage);
+            toggle("[data-page-selection-sep]", hasSelection);
+            toggle("[data-page-copy-selection]", hasSelection);
+            const reloadBtn = menu.querySelector<HTMLButtonElement>('[data-action="page-ctx-reload"]');
+            if (reloadBtn) reloadBtn.disabled = !tab.iframe;
+            menu.hidden = false;
+            const vw = window.innerWidth || 1024;
+            const vh = window.innerHeight || 768;
+            const mw = menu.offsetWidth || 236;
+            const mh = menu.offsetHeight || 300;
+            const left = Math.max(8, Math.min(vw - mw - 8, clientX));
+            const top = Math.max(8, Math.min(vh - mh - 8, clientY));
+            menu.style.left = `${Math.round(left)}px`;
+            menu.style.top = `${Math.round(top)}px`;
+            return true;
+        }
+
+        private closePageContextMenu(): void {
+            if (!this.pageMenuTarget) return;
+            this.pageMenuTarget = undefined;
+            const menu = this.querySelector<HTMLElement>("[data-page-menu]");
+            if (menu) menu.hidden = true;
+        }
+
+        private async copyTextToClipboard(text: string, label: string): Promise<void> {
+            try {
+                await navigator.clipboard?.writeText?.(text);
+                this.status(`${label} copied to clipboard.`);
+            } catch {
+                this.status(`Could not copy ${label.toLowerCase()} to the clipboard.`);
+            }
+        }
+
+        private sanitizeDownloadName(name: string): string {
+            const cleaned = name.replace(/[\/\\]+/g, "_").replace(/[\u0000-\u001f]/g, "").replace(/^\.+/, "").trim();
+            return cleaned.slice(0, 180) || "download";
+        }
+
+        private async savePageMenuTarget(decodedUrl: string, proxyUrl: string | null, filenameHint?: string): Promise<void> {
+            // Fetch the same-origin proxied URL so the service worker serves it
+            // (no CORS, no navigation away from the workspace).
+            let blob: Blob | undefined;
+            try {
+                const response = await fetch(proxyUrl ?? decodedUrl);
+                if (!response.ok) throw new Error("download failed");
+                blob = await response.blob();
+            } catch {
+                this.status("Could not save this file. Try opening it in a new tab instead.");
+                return;
+            }
+            let filename = filenameHint ? this.sanitizeDownloadName(filenameHint) : "";
+            if (!filename) {
+                try {
+                    const segment = decodeURIComponent(new URL(decodedUrl).pathname.split("/").filter(Boolean).pop() ?? "");
+                    filename = segment ? this.sanitizeDownloadName(segment) : "";
+                } catch {}
+            }
+            if (!filename) {
+                try { filename = `${new URL(decodedUrl).hostname}.download`; } catch { filename = "download"; }
+            }
+            let objectUrl: string | undefined;
+            try {
+                objectUrl = URL.createObjectURL(blob);
+                const link = document.createElement("a");
+                link.href = objectUrl;
+                link.download = filename;
+                link.click();
+                this.recordDownload(filename, decodedUrl);
+                this.status(`Saving ${filename}.`);
+            } catch {
+                this.status("Could not save this file. Try opening it in a new tab instead.");
+            } finally {
+                if (objectUrl) setTimeout(() => { try { URL.revokeObjectURL(objectUrl!); } catch {} }, 1000);
+            }
+        }
+
         private handleWorkspaceKeydown(event: KeyboardEvent): void {
             const mod = event.ctrlKey || event.metaKey;
             const key = event.key.toLowerCase();
@@ -1470,6 +1587,9 @@ export function defineBrowserWorkspace(): void {
                 if (this.tabMenuTargetId) {
                     event.preventDefault();
                     this.closeTabContextMenu();
+                } else if (this.pageMenuTarget) {
+                    event.preventDefault();
+                    this.closePageContextMenu();
                 } else if (this.extensionPopup) {
                     event.preventDefault();
                     this.closeExtensionPopup();
@@ -2466,6 +2586,7 @@ export function defineBrowserWorkspace(): void {
 
         private syncFrame(tab: BrowserTab): void {
             this.attachFrameKeyboard(tab);
+            this.attachFrameContextMenu(tab);
             if (!tab.frame) {
                 if (!tab.iframe) return;
                 try {
@@ -3148,6 +3269,82 @@ export function defineBrowserWorkspace(): void {
                 return src;
             }
             return "";
+        }
+
+        private unproxyFrameUrl(tab: BrowserTab, raw: string | null | undefined, frameWin: Window | null): string | null {
+            if (!raw) return null;
+            try {
+                const resolved = new URL(raw, frameWin?.location.href ?? window.location.href);
+                const prefix = tab.frame?.prefix;
+                if (prefix && resolved.origin === window.location.origin && resolved.pathname.startsWith(prefix)) {
+                    try {
+                        const decoded = tab.frame!.controller.config.codec.decode(resolved.pathname.slice(prefix.length)) + resolved.search + resolved.hash;
+                        return webUrl(decoded);
+                    } catch { return null; }
+                }
+                if (/^[a-z][a-z\d+.-]*:/i.test(raw) && !/^https?:/i.test(raw)) return null;
+                if (raw.startsWith("#")) return null;
+                return webUrl(new URL(raw, tab.url || window.location.href).href);
+            } catch {
+                return null;
+            }
+        }
+
+        private attachFrameContextMenu(tab: BrowserTab): void {
+            try {
+                const doc = tab.iframe?.contentDocument;
+                if (!doc || this.frameContextDocs.has(doc)) return;
+                this.frameContextDocs.add(doc);
+                doc.addEventListener("pointerdown", () => {
+                    this.closePageContextMenu();
+                }, true);
+                doc.addEventListener("contextmenu", (event) => {
+                    const ev = event as MouseEvent;
+                    if (!ev.isTrusted || ev.defaultPrevented) return;
+                    if (!tab.frame || !tab.iframe) return;
+                    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+                    const el = (path[0] ?? ev.target) as Element | null;
+                    if (!el || typeof el.closest !== "function") return;
+                    if ((el as HTMLElement).isContentEditable || el.closest("input, textarea, select")) return;
+                    const frameWin = doc.defaultView;
+                    let linkUrl: string | null = null;
+                    let linkProxyUrl: string | null = null;
+                    let downloadName: string | undefined;
+                    const anchor = el.closest<HTMLAnchorElement>("a[href], area[href]");
+                    if (anchor) {
+                        linkProxyUrl = anchor.href || anchor.getAttribute("href");
+                        linkUrl = this.unproxyFrameUrl(tab, linkProxyUrl, frameWin);
+                        downloadName = anchor.getAttribute("download") ?? undefined;
+                    }
+                    let imageUrl: string | null = null;
+                    let imageProxyUrl: string | null = null;
+                    const img = el.closest<HTMLImageElement>("img")
+                        ?? (el.closest<HTMLInputElement>('input[type="image"]') ? el.closest<HTMLInputElement>('input[type="image"]') as unknown as HTMLImageElement : null);
+                    if (img) {
+                        const srcsetFirst = (img.getAttribute?.("srcset") ?? "").split(",")[0]?.trim().split(/\s+/)[0];
+                        imageProxyUrl = (img as HTMLImageElement).currentSrc || (img as HTMLImageElement).src || srcsetFirst || img.getAttribute?.("src");
+                        imageUrl = this.unproxyFrameUrl(tab, imageProxyUrl, frameWin);
+                    }
+                    let selectionText: string | undefined;
+                    try {
+                        const selected = frameWin?.getSelection?.()?.toString() ?? "";
+                        selectionText = selected.trim() ? selected : undefined;
+                    } catch {}
+                    const rect = tab.iframe.getBoundingClientRect();
+                    const opened = this.openPageContextMenu(tab, rect.left + ev.clientX, rect.top + ev.clientY, {
+                        linkUrl,
+                        imageUrl,
+                        linkProxyUrl: linkUrl ? linkProxyUrl : null,
+                        imageProxyUrl: imageUrl ? imageProxyUrl : null,
+                        downloadName,
+                        selectionText,
+                    });
+                    if (opened) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                    }
+                }, true);
+            } catch {}
         }
 
         // Top frame (index 0) plus recursive same-origin subframes in
@@ -5499,6 +5696,7 @@ export function defineBrowserWorkspace(): void {
             const openMenu = this.querySelector<HTMLDetailsElement>(".workspace-menu[open]");
             if (openMenu && !rawTarget.closest(".workspace-menu")) openMenu.open = false;
             if (this.tabMenuTargetId && !rawTarget.closest("[data-tab-menu]")) this.closeTabContextMenu();
+            if (this.pageMenuTarget && !rawTarget.closest("[data-page-menu]")) this.closePageContextMenu();
             if (this.tabSearchOpen && !rawTarget.closest('[data-tab-search], [data-action="toggle-tab-search"]')) this.closeTabSearch();
             if (this.siteInfoOpen && !rawTarget.closest('[data-site-info], [data-action="toggle-site-info"]')) this.closeSiteInfo();
             if (!target || !this.contains(target)) return;
@@ -5526,6 +5724,28 @@ export function defineBrowserWorkspace(): void {
                 else if (action === "tab-ctx-close") this.closeTabById(ctxId);
                 else if (action === "tab-ctx-close-others") this.closeOtherTabs(ctxId);
                 else if (action === "tab-ctx-close-right") this.closeTabsAfter(ctxId);
+                return;
+            }
+            if (action?.startsWith("page-ctx-")) {
+                const ctx = this.pageMenuTarget;
+                this.closePageContextMenu();
+                if (!ctx) return;
+                const ctxTab = this.tabs.find((item) => item.id === ctx.tabId);
+                if (action === "page-ctx-open-link" && ctx.linkUrl) this.openWorkspaceTab(ctx.linkUrl);
+                else if (action === "page-ctx-open-image" && ctx.imageUrl) this.openWorkspaceTab(ctx.imageUrl);
+                else if (action === "page-ctx-copy-link" && ctx.linkUrl) void this.copyTextToClipboard(ctx.linkUrl, "Link address");
+                else if (action === "page-ctx-copy-image" && ctx.imageUrl) void this.copyTextToClipboard(ctx.imageUrl, "Image address");
+                else if (action === "page-ctx-save-link" && ctx.linkUrl) void this.savePageMenuTarget(ctx.linkUrl, ctx.linkProxyUrl, ctx.downloadName);
+                else if (action === "page-ctx-save-image" && ctx.imageUrl) void this.savePageMenuTarget(ctx.imageUrl, ctx.imageProxyUrl, undefined);
+                else if (action === "page-ctx-copy-selection" && ctx.selectionText) void this.copyTextToClipboard(ctx.selectionText, "Selected text");
+                else if (action === "page-ctx-reload" && ctxTab) this.reloadTab(ctxTab);
+                else if ((action === "page-ctx-back" || action === "page-ctx-forward") && ctxTab) {
+                    const direction = action === "page-ctx-back" ? "back" : "forward";
+                    try {
+                        if (ctxTab.frame) ctxTab.frame[direction]();
+                        else ctxTab.iframe?.contentWindow?.history[direction]();
+                    } catch { this.status("This page could not be navigated. Try entering its address again."); }
+                }
                 return;
             }
             if (action === "toggle-vertical-tabs") {

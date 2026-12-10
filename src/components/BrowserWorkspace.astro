@@ -457,6 +457,21 @@ const tips = locale === "jp"
     <button type="button" role="menuitem" data-action="toggle-vertical-tabs"><span data-ctx-vertical-label>Use vertical tabs</span></button>
   </div>
 
+  <div data-page-menu class="workspace-tab-menu workspace-page-menu" role="menu" aria-label="Page actions" hidden>
+    <button type="button" role="menuitem" data-action="page-ctx-back" data-page-back>Back</button>
+    <button type="button" role="menuitem" data-action="page-ctx-forward" data-page-forward>Forward</button>
+    <button type="button" role="menuitem" data-action="page-ctx-reload">Reload</button>
+    <hr class="workspace-tab-menu-sep" data-page-link-sep hidden />
+    <button type="button" role="menuitem" data-action="page-ctx-open-link" data-page-open-link hidden>Open link in new tab</button>
+    <button type="button" role="menuitem" data-action="page-ctx-copy-link" data-page-copy-link hidden>Copy link address</button>
+    <button type="button" role="menuitem" data-action="page-ctx-save-link" data-page-save-link hidden>Save link as…</button>
+    <button type="button" role="menuitem" data-action="page-ctx-open-image" data-page-open-image hidden>Open image in new tab</button>
+    <button type="button" role="menuitem" data-action="page-ctx-copy-image" data-page-copy-image hidden>Copy image address</button>
+    <button type="button" role="menuitem" data-action="page-ctx-save-image" data-page-save-image hidden>Save image as…</button>
+    <hr class="workspace-tab-menu-sep" data-page-selection-sep hidden />
+    <button type="button" role="menuitem" data-action="page-ctx-copy-selection" data-page-copy-selection hidden>Copy</button>
+  </div>
+
   <div class="workspace-status-row">
     <p data-status role="status" aria-live="polite">Ready</p>
     <span data-network></span>
@@ -698,6 +713,8 @@ const tips = locale === "jp"
     box-shadow: 0 14px 36px rgb(0 0 0 / 50%);
   }
   nebula-browser .workspace-tab-menu button[role="menuitem"] { justify-content: flex-start; width: 100%; min-height: 32px; padding: 6px 10px; border-radius: 7px; font-size: 12px; text-align: left; }
+  nebula-browser .workspace-page-menu { z-index: 46; }
+  nebula-browser .workspace-page-menu button[disabled] { opacity: .35; }
   nebula-browser .workspace-tab-menu-sep { width: 100%; height: 1px; margin: 4px 0; border: 0; background: var(--workspace-border); }
   nebula-browser .workspace-tab-menu-group { display: flex; flex-direction: column; gap: 6px; padding: 6px 10px; }
   nebula-browser .workspace-tab-menu-group-label { color: var(--workspace-muted); font-size: 11px; font-weight: 500; }
