@@ -189,15 +189,4 @@ try {
   });
 })();
   ]]></script>
-
-  <rect xmlns="http://www.w3.org/2000/svg" id="blank-screen" x="0" y="0" width="100%" height="100%" fill="#ffffff"/>
-  <script xmlns="http://www.w3.org/2000/svg"><![CDATA[
-(function () {
-  var blank = document.getElementById("blank-screen");
-  if (!blank) return;
-  setTimeout(function () {
-    if (blank.parentNode) blank.parentNode.removeChild(blank);
-  }, 5000);
-})();
-  ]]></script>
 </svg>
