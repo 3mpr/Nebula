@@ -42,7 +42,7 @@ const lang = getLangFromUrl(Astro.url);
         const markEmbedded = () => {
           let stored = false;
           try { stored = !!sessionStorage.getItem('superfission-embed'); } catch {}
-          if (location.hash.includes('nebula-embed') || (window.self !== window.top && stored)) {
+          if (location.hash.includes('nebula-embed') || window.name === 'superfission-embed' || (window.self !== window.top && stored)) {
             document.documentElement.classList.add('nebula-embedded');
           }
         };

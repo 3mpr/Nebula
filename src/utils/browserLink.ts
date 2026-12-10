@@ -24,7 +24,10 @@ export function browserLinkDestination(href: string, currentOrigin: string): str
 		if (url.protocol === 'sf:') return url.href;
 		if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
 		if (url.origin === currentOrigin) {
-			if (/^\/(en_US|jp)\/browser\/?$/.test(url.pathname)) {
+			// Match root-hosted (/en_US/browser/), CDN-prefixed
+			// (/gh/owner/repo@sha/dist/en_US/browser/), and static format
+			// variants (/en_US/browser/index.svg, index.xml, index.html).
+			if (/(?:^|\/)(?:en_US|jp)\/browser(?:\/(?:index\.[a-z0-9]+)?)?$/i.test(url.pathname)) {
 				const dest = url.searchParams.get('url')?.trim();
 				return dest || null;
 			}

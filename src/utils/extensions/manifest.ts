@@ -626,6 +626,78 @@ function isValidManifestVersionString(version: string): boolean {
 	return true;
 }
 
+function decodeBase64ToBytes(value: string): Uint8Array | null {
+	// Tolerate PEM armour, whitespace, base64url alphabet, and missing
+	// padding; Chrome `key` values are bare base64 SPKI DER.
+	let text = value;
+	if (text.includes('-----BEGIN')) {
+		const match = /-----BEGIN[^-----]*-----([\s\S]*?)(?:-----END|$)/.exec(text);
+		if (!match) return null;
+		text = match[1];
+	}
+	const cleaned = text.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+	if (cleaned === '') return null;
+	const unpadded = cleaned.replace(/=+$/, '');
+	if (unpadded === '' || !/^[A-Za-z0-9+/]+$/.test(unpadded)) return null;
+	const padded = unpadded + '='.repeat((4 - (unpadded.length % 4)) % 4);
+	const BufferCtor: any = (globalThis as any).Buffer;
+	if (BufferCtor && typeof BufferCtor.from === 'function') {
+		try {
+			return new Uint8Array(BufferCtor.from(padded, 'base64'));
+		} catch {
+			return null;
+		}
+	}
+	const atobFn: any = (globalThis as any).atob;
+	if (typeof atobFn === 'function') {
+		try {
+			const binary = atobFn(padded);
+			const bytes = new Uint8Array(binary.length);
+			for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+			return bytes;
+		} catch {
+			return null;
+		}
+	}
+	return null;
+}
+
+/**
+ * Derive the Chrome extension ID from a manifest `key` (base64 SPKI DER):
+ * SHA-256 of the DER bytes, first 16 bytes hex-encoded with each nibble
+ * mapped 0-15 (`0-9a-f`) to `a-p`. Returns `null` for a non-string,
+ * empty, undecodable, or unhashable key so callers can fall back to a
+ * generated ID. Async because WebCrypto `subtle.digest` is async
+ * (available in browsers and Node 19+ via `globalThis.crypto`).
+ */
+export async function deriveExtensionIdFromKey(
+	keyBase64: string
+): Promise<string | null> {
+	if (typeof keyBase64 !== 'string') return null;
+	const der = decodeBase64ToBytes(keyBase64);
+	if (!der || der.length === 0) return null;
+	const subtle: any = (globalThis as any).crypto?.subtle;
+	if (!subtle || typeof subtle.digest !== 'function') return null;
+	let digest: ArrayBuffer;
+	try {
+		digest = await subtle.digest(
+			'SHA-256',
+			der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength) as ArrayBuffer
+		);
+	} catch {
+		return null;
+	}
+	const bytes = new Uint8Array(digest);
+	if (bytes.length < 16) return null;
+	let id = '';
+	for (let i = 0; i < 16; i++) {
+		const byte = bytes[i];
+		id += String.fromCharCode(97 + (byte >> 4));
+		id += String.fromCharCode(97 + (byte & 0x0f));
+	}
+	return id;
+}
+
 /**
  * Parse and validate a `manifest.json` document.
  *
@@ -911,7 +983,10 @@ const HOST_DEPENDENT_PERMISSIONS = new Set([
 	'declarativeNetRequestWithHostAccess'
 ]);
 
-const UNSUPPORTED_PERMISSIONS = ['offscreen', 'sidePanel', 'declarativeNetRequest'] as const;
+// `declarativeNetRequest` is supported statically (host request-rules
+// engine honors declarative_net_request rulesets), so it must not appear
+// here; `webRequestBlocking` gets its own known-limitation note below.
+const UNSUPPORTED_PERMISSIONS = ['offscreen', 'sidePanel'] as const;
 
 /**
  * Soft, non-fatal issues with an already-parsed manifest: unknown
@@ -1001,24 +1076,76 @@ export function manifestWarnings(m: ExtensionManifest): string[] {
 		warnings.push('"devtools_page" is declared but devtools pages are not supported.');
 	}
 	if (!isAbsent(record.side_panel)) {
-		warnings.push('"side_panel" is declared but side panels are not supported.');
+		warnings.push('"side_panel" is declared but side panel UI support is limited.');
 	}
 	for (const permission of UNSUPPORTED_PERMISSIONS) {
-		if (permissionTexts.includes(permission)) {
-			const label =
-				permission === 'declarativeNetRequest'
-					? '"declarativeNetRequest" ("declarative_net_request")'
-					: `"${permission}"`;
-			warnings.push(`Permission ${label} is not supported.`);
+		if (!permissionTexts.includes(permission)) continue;
+		if (permission === 'offscreen') {
+			warnings.push(
+				'Permission "offscreen" is declared but offscreen documents are not supported (no offscreen documents).'
+			);
+		} else if (permission === 'sidePanel') {
+			warnings.push(
+				'Permission "sidePanel" is declared but side panel UI support is limited ("side_panel" is not fully supported).'
+			);
+		} else {
+			warnings.push(`Permission "${permission}" is not supported.`);
 		}
 	}
-	if (!isAbsent(record.declarative_net_request)) {
+	// declarative_net_request / declarativeNetRequest are supported
+	// statically by the host request-rules engine: no warning.
+	if (permissionTexts.includes('webRequestBlocking')) {
 		warnings.push(
-			'"declarative_net_request" is declared but declarative network request rules ("declarativeNetRequest") are not supported.'
+			'Permission "webRequestBlocking" is declared but webRequest listeners are not fired (request blocking via declarativeNetRequest rulesets is supported).'
 		);
 	}
-	if (!isAbsent(record.sandbox)) {
+	const sandboxRecord = isPlainObject(record.sandbox) ? record.sandbox : undefined;
+	if (
+		sandboxRecord &&
+		Array.isArray(sandboxRecord.pages) &&
+		sandboxRecord.pages.length > 0
+	) {
+		warnings.push(
+			'"sandbox.pages" is declared but sandbox page serving ("sandbox") is limited.'
+		);
+	} else if (!isAbsent(record.sandbox)) {
 		warnings.push('"sandbox" pages are declared but sandboxed pages are not supported.');
+	}
+	if (!isAbsent(record.chrome_url_overrides)) {
+		warnings.push(
+			'"chrome_url_overrides" is declared but chrome_url_overrides support is partially supported (newtab only).'
+		);
+	}
+	if (!isAbsent(record.externally_connectable)) {
+		warnings.push(
+			'"externally_connectable" is declared but externally_connectable external connections are not supported.'
+		);
+	}
+	if (!isAbsent(record.oauth2)) {
+		warnings.push('"oauth2" is declared but oauth2 authentication is not supported.');
+	}
+	if (!isAbsent(record.managed_schema)) {
+		warnings.push(
+			'"managed_schema" is declared but managed_schema storage policies are not supported.'
+		);
+	}
+	if (!isAbsent(record.file_browser_handlers)) {
+		warnings.push(
+			'"file_browser_handlers" is declared but file_browser_handlers are not supported.'
+		);
+	}
+	if (!isAbsent(record.minimum_chrome_version)) {
+		warnings.push(
+			'"minimum_chrome_version" is declared but minimum_chrome_version is not enforced.'
+		);
+	}
+	if (!isAbsent(record.incognito)) {
+		warnings.push('"incognito" is declared but incognito mode handling is not enforced.');
+	}
+	if (!isAbsent(record.update_url)) {
+		warnings.push(
+			'"update_url" is declared but no extension updater is available (update_url is not enforced).'
+		);
 	}
 
 	const hasContentScripts =

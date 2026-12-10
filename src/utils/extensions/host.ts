@@ -12,6 +12,12 @@ import { matchPattern } from "./matchPattern";
 import * as permissionsModule from "./permissions";
 import * as localesModule from "./locales";
 import * as alarmsModule from "./alarms";
+import * as browserDataModule from "./browserDataApis";
+import type {
+    BookmarkNode,
+    ExtensionCookie,
+    HistoryItem
+} from "./browserDataApis";
 import * as contentShimModule from "./contentShim";
 import { startBackgroundWorker } from "./backgroundWorker";
 import { startBackgroundPage } from "./mv2/backgroundPage";
@@ -24,6 +30,8 @@ import {
     makeExtMessage,
     type ExtMessage
 } from "./messaging";
+import { RequestRuleEngine, type EvaluateInitiatorInput } from "./requestRules";
+import { frameUrlForMatching } from "./contentFrames";
 
 export interface ExtensionHostCallbacks {
     queryTabs(info: any): Promise<any[]>;
@@ -44,6 +52,26 @@ export interface ExtensionHostCallbacks {
         hostPatterns: string[]
     ): Promise<boolean>;
     uiLocale?: string;
+    // Optional workspace sync hooks for chrome.cookies/downloads/
+    // history/bookmarks. The host's own persisted jar
+    // (browserDataApis) is authoritative in v1; when a hook is
+    // provided the browser-data router feature-detects it for reads
+    // (non-empty results win) and notifies it best-effort after writes.
+    getCookiesForUrl?(url: string): Promise<ExtensionCookie[]>;
+    setCookie?(cookie: ExtensionCookie): Promise<boolean>;
+    deleteCookie?(url: string, name: string): Promise<boolean | void>;
+    addDownload?(url: string, filename: string): Promise<number>;
+    searchHistory?(text: string, limit: number): Promise<HistoryItem[]>;
+    addHistory?(url: string, title?: string): Promise<void>;
+    deleteHistory?(url: string): Promise<void>;
+    bookmarksTree?(): Promise<BookmarkNode[]>;
+    reloadTab?(tabId: number): Promise<void> | void;
+    showNotification?(
+        extId: string,
+        details: { id: string; title: string; message: string; iconUrl?: string }
+    ): void;
+    listTabFrames?(tabId: number): Promise<Array<{ frameId: number; url: string; parentFrameId: number }>> | Array<{ frameId: number; url: string; parentFrameId: number }>;
+    openSidePanel?(extId: string, tabId?: number): void;
 }
 
 type AnyRecord = Record<string, any>;
@@ -162,7 +190,7 @@ const ENVELOPE_KEYS = new Set([
     "source"
 ]);
 
-const STORAGE_AREAS = new Set<StorageAreaName>(["local", "sync", "session"]);
+const STORAGE_AREAS = new Set<string>(["local", "sync", "session", "managed"]);
 
 function asRecord(value: any): AnyRecord {
     return value && typeof value === "object" ? (value as AnyRecord) : {};
@@ -263,6 +291,7 @@ export class ExtensionHost {
     >();
     private disposed = false;
     private alarmScheduler: any = null;
+    private browserDataInstance: any = null;
     private readonly workerStarts = new Map<string, Promise<any>>();
     private readonly workerGenerations = new Map<string, number>();
     private readonly resourcesCache = new Map<
@@ -272,6 +301,13 @@ export class ExtensionHost {
     private readonly actionStates = new Map<string, ExtActionState>();
     private readonly registeredScripts = new Map<string, Map<string, AnyRecord>>();
     private readonly sessionAccessLevels = new Map<string, string>();
+    private readonly sessionStarted = new Set<string>();
+    private readonly contextMenus = new Map<string, Map<string, AnyRecord>>();
+    private readonly notifications = new Map<string, Map<string, AnyRecord>>();
+    private readonly sidePanelOptions = new Map<string, AnyRecord>();
+    private readonly sidePanelBehavior = new Map<string, { openPanelOnActionClick: boolean }>();
+    private notificationCounter = 0;
+    private contextMenuCounter = 0;
     private readonly extFrames = new Map<any, RegisteredExtFrame>();
     private readonly appliedPromises = new WeakMap<Document, Promise<void>>();
     private readonly injectedRuleKeys = new WeakMap<Document, Set<string>>();
@@ -290,6 +326,14 @@ export class ExtensionHost {
         }
     })();
     private readonly portSides = new Map<string, PortSide>();
+    // Declarative request rules: static rulesets are loaded from each
+    // extension's manifest files at worker start; dynamic/session rules
+    // arrive via the declarative-net-request route below when a shim
+    // forwards them. MV2 `chrome.webRequest` blocking listeners cannot
+    // participate: both background shims register listeners in their own
+    // realm and never forward them to the host, so they never fire (see
+    // shouldBlockRequest).
+    private readonly requestRuleEngine = new RequestRuleEngine();
 
     constructor(callbacks: ExtensionHostCallbacks) {
         this.callbacks = callbacks;
@@ -297,6 +341,7 @@ export class ExtensionHost {
 
     async start(): Promise<void> {
         this.disposed = false;
+        this.sessionStarted.clear();
         const extensions = await this.loadExtensions();
         // Start the scheduler only after the registry is populated: its
         // immediate tick must be able to resolve extensions and wake
@@ -372,6 +417,7 @@ export class ExtensionHost {
             this.actionStates.delete(extId);
             this.registeredScripts.delete(extId);
             this.sessionAccessLevels.delete(extId);
+            this.requestRuleEngine.clearExtension(extId);
             void this.clearAlarmsForExt(extId);
             return;
         }
@@ -393,11 +439,22 @@ export class ExtensionHost {
         this.actionStates.delete(extId);
         this.registeredScripts.delete(extId);
         this.sessionAccessLevels.delete(extId);
+        this.sessionStarted.delete(extId);
+        this.contextMenus.delete(extId);
+        this.notifications.delete(extId);
+        this.sidePanelOptions.delete(extId);
+        this.sidePanelBehavior.delete(extId);
         for (const [win, frame] of Array.from(this.extFrames.entries())) {
             if (frame.extId === extId) this.extFrames.delete(win);
         }
+        this.requestRuleEngine.clearExtension(extId);
         this.extensions.delete(extId);
         await this.clearAlarmsForExt(extId);
+        try {
+            await this.browserDataApi()?.clearExtensionData?.(extId);
+        } catch {
+            // best effort purge of cookies/downloads/history/bookmarks
+        }
     }
 
     async applyContentScripts(tab: {
@@ -428,10 +485,26 @@ export class ExtensionHost {
         url: string;
         window: any;
         isTop: boolean;
+        frameId: number;
+        parentUrl?: string;
     }> {
-        const frames: Array<{ doc: Document; url: string; window: any; isTop: boolean }> = [];
+        const frames: Array<{
+            doc: Document;
+            url: string;
+            window: any;
+            isTop: boolean;
+            frameId: number;
+            parentUrl?: string;
+        }> = [];
         const seen = new Set<any>();
-        const pushFrame = (docCandidate: any, winCandidate: any, urlCandidate: any, isTop: boolean) => {
+        const pushFrame = (
+            docCandidate: any,
+            winCandidate: any,
+            urlCandidate: any,
+            isTop: boolean,
+            frameIdCandidate?: any,
+            parentUrlCandidate?: any
+        ) => {
             let doc: Document | null = null;
             try {
                 doc = docCandidate ?? winCandidate?.document ?? null;
@@ -454,8 +527,11 @@ export class ExtensionHost {
                     url = "";
                 }
             }
+            const numericFrameId = Number(frameIdCandidate);
+            const frameId = Number.isFinite(numericFrameId) ? numericFrameId : isTop ? 0 : frames.length;
+            const parentUrl = firstString(parentUrlCandidate) || undefined;
             seen.add(doc);
-            frames.push({ doc, url, window: winCandidate ?? null, isTop });
+            frames.push({ doc, url, window: winCandidate ?? null, isTop, frameId, parentUrl });
         };
 
         let topDoc: any = null;
@@ -464,7 +540,7 @@ export class ExtensionHost {
         } catch {
             topDoc = null;
         }
-        pushFrame(topDoc, tab?.frameWindow ?? null, tab?.url, true);
+        pushFrame(topDoc, tab?.frameWindow ?? null, tab?.url, true, 0);
 
         const extras: any[] = [
             ...(Array.isArray(tab?.subFrames) ? tab.subFrames : []),
@@ -476,7 +552,9 @@ export class ExtensionHost {
                 extra.document ?? extra.doc ?? extra.frameDocument ?? null,
                 extra.window ?? extra.frameWindow ?? null,
                 extra.url,
-                Boolean(extra.isTop)
+                Boolean(extra.isTop),
+                extra.frameId,
+                extra.parentUrl
             );
         }
         // The top frame must stay first even if a documents list put it later.
@@ -485,7 +563,14 @@ export class ExtensionHost {
     }
 
     private async applyContentScriptsInternal(
-        frames: Array<{ doc: Document; url: string; window: any; isTop: boolean }>
+        frames: Array<{
+            doc: Document;
+            url: string;
+            window: any;
+            isTop: boolean;
+            frameId?: number;
+            parentUrl?: string;
+        }>
     ): Promise<void> {
         if (this.extensions.size === 0) {
             await this.loadExtensions();
@@ -495,7 +580,7 @@ export class ExtensionHost {
             if (!extension.enabled) continue;
             for (const frame of frames) {
                 try {
-                    await this.applyExtensionContentScripts(extension, frame, topUrl);
+                    await this.applyExtensionContentScripts(extension, frame, frame.parentUrl ?? topUrl);
                 } catch (error) {
                     console.error(
                         `[extensions] Failed to apply content scripts for ${extension.id}: ${errorText(error)}`
@@ -650,6 +735,7 @@ export class ExtensionHost {
             // ignore
         }
         this.portSides.clear();
+        this.requestRuleEngine.clearAll();
         try {
             if (this.alarmScheduler && typeof this.alarmScheduler.stop === "function") {
                 this.alarmScheduler.stop();
@@ -671,6 +757,11 @@ export class ExtensionHost {
         this.actionStates.clear();
         this.registeredScripts.clear();
         this.sessionAccessLevels.clear();
+        this.sessionStarted.clear();
+        this.contextMenus.clear();
+        this.notifications.clear();
+        this.sidePanelOptions.clear();
+        this.sidePanelBehavior.clear();
         for (const extId of Array.from(this.extensions.keys())) {
             this.workerGenerations.set(
                 extId,
@@ -728,6 +819,17 @@ export class ExtensionHost {
         this.bumpWorkerGeneration(extId);
         const handle = this.workers.get(extId);
         if (handle !== undefined) {
+            // Best-effort onSuspend before terminating the background context.
+            try {
+                this.postToBackgroundHandle(handle, {
+                    ns: EXT_MESSAGE_NS,
+                    extId,
+                    kind: "runtime-event",
+                    payload: { name: "suspend" }
+                });
+            } catch {
+                // best effort
+            }
             this.workers.delete(extId);
             stopWorkerHandle(handle);
         }
@@ -758,7 +860,10 @@ export class ExtensionHost {
 
     private attachWorkerDeathWatcher(extId: string, handle: any): void {
         if (!handle || (typeof handle !== "object" && typeof handle !== "function")) return;
+        let notified = false;
         const onDead = (message?: any): void => {
+            if (notified) return;
+            notified = true;
             this.evictWorker(extId, handle);
             if (message !== undefined && message !== null && message !== "") {
                 this.recordExtensionError(
@@ -769,16 +874,18 @@ export class ExtensionHost {
         };
         // Landed handles expose `onDead` as a callback property (invoked
         // with the death reason), not a registrar. Chain-wrap it rather
-        // than calling it, so any starter-wired handler still runs.
+        // than calling it, so any starter-wired handler still runs, with a
+        // re-entrancy guard so dual-purpose handles cannot recurse.
         try {
             const previous = (handle as any).onDead;
             (handle as any).onDead = (message?: any) => {
+                if (notified) return;
+                onDead(message);
                 try {
                     if (typeof previous === "function") previous(message);
                 } catch {
                     // ignore
                 }
-                onDead(message);
             };
         } catch {
             // read-only handles simply rely on post failures / starter onError
@@ -1060,10 +1167,16 @@ export class ExtensionHost {
         } else if (String(previous) !== version) {
             name = "installed";
             details = { reason: "update", previousVersion: String(previous) };
+        } else if (this.sessionStarted.has(extension.id)) {
+            // Do not re-fire runtime.onStartup when an already-started
+            // extension wakes after an eviction or alarm delivery.
+            this.clearExtensionError(extension.id);
+            return;
         } else {
             name = "startup";
             details = undefined;
         }
+        this.sessionStarted.add(extension.id);
         const payload: AnyRecord = { name };
         if (details !== undefined) payload.details = details;
         try {
@@ -1153,6 +1266,10 @@ export class ExtensionHost {
         const isMv2Background =
             extension.manifestVersion === 2 &&
             (extension.backgroundScripts.length > 0 || Boolean(backgroundPage));
+        // Static declarativeNetRequest rulesets load before the worker
+        // starts (and even when the extension has no background at all),
+        // so shouldBlockRequest can consult them immediately.
+        await this.loadStaticRequestRules(extension);
         if (!serviceWorkerPath && !isMv2Background) return null;
 
         const resources = await this.getResourcesFor(extension);
@@ -1467,19 +1584,24 @@ export class ExtensionHost {
         rule: AnyRecord,
         url: string,
         parentUrl: string,
-        isTop: boolean
+        isTop: boolean,
+        frameId = 0
     ): boolean {
+        if (Array.isArray(rule.frameIds) && rule.frameIds.length > 0) {
+            const allowed = rule.frameIds.map((id: any) => Number(id));
+            if (!allowed.includes(frameId)) return false;
+        }
         if (!isTop && !(rule.all_frames ?? rule.allFrames)) return false;
+        const matchAboutBlank = Boolean(rule.match_about_blank ?? rule.matchAboutBlank);
         const blankish =
             url === "about:blank" ||
             url === "about:srcdoc" ||
             url.startsWith("about:blank#") ||
-            url.startsWith("about:srcdoc#");
-        let matchUrl = url;
-        if (blankish) {
-            if (!(rule.match_about_blank ?? rule.matchAboutBlank)) return false;
-            matchUrl = parentUrl || url;
-        }
+            url.startsWith("about:blank?") ||
+            url.startsWith("about:srcdoc#") ||
+            url.startsWith("about:srcdoc?");
+        if (blankish && !matchAboutBlank) return false;
+        const matchUrl = frameUrlForMatching({ url }, parentUrl, matchAboutBlank);
         if (extension.manifestVersion === 2) {
             return this.contentScriptRuleMatches(rule, matchUrl);
         }
@@ -1584,7 +1706,7 @@ export class ExtensionHost {
 
     private async applyExtensionContentScripts(
         extension: NormalizedExtension,
-        frame: { doc: Document; url: string; window?: any; isTop?: boolean },
+        frame: { doc: Document; url: string; window?: any; isTop?: boolean; frameId?: number },
         parentUrl: string
     ): Promise<void> {
         const doc = frame.doc;
@@ -1621,7 +1743,8 @@ export class ExtensionHost {
                 candidate,
                 url,
                 parentUrl,
-                Boolean(frame.isTop)
+                Boolean(frame.isTop),
+                frame.frameId ?? 0
             )
         );
         // Phase order: document_start, then document_end, then document_idle
@@ -1734,13 +1857,17 @@ export class ExtensionHost {
                         }
                     }
                     if (texts.length > 0) {
+                        // Block-scoped IIFE per rule: files run as statements
+                        // (not parenthesized expressions), each followed by a
+                        // newline-terminated sourceURL comment so the comment
+                        // can never swallow the closing braces/semicolons.
                         const joined = texts
                             .map(
                                 (text, index) =>
-                                    `(${text})\n//# sourceURL=chrome-extension://${extension.id}/${loadedPaths[index]}`
+                                    `\n${text}\n//# sourceURL=chrome-extension://${extension.id}/${loadedPaths[index]}\n;`
                             )
-                            .join(";\n");
-                        const wrapped = `(()=>{const chrome=window.__sfExtChrome?.[${JSON.stringify(extension.id)}];${joined}})()`;
+                            .join("\n");
+                        const wrapped = `(()=>{const chrome=window.__sfExtChrome?.[${JSON.stringify(extension.id)}];${joined}\n})();`;
                         if (
                             this.appendScript(doc, targetParent, wrapped, {
                                 nebulaExtId: extension.id
@@ -2007,7 +2134,7 @@ export class ExtensionHost {
                     await this.routeStorage(extId, subAction, m, payload, reply, internalOpts);
                     return;
                 case "tabs":
-                    await this.routeTabs(extId, subAction, m, payload, payloadRaw, reply);
+                    await this.routeTabs(extId, subAction, m, payload, payloadRaw, reply, internalOpts?.senderHint);
                     return;
                 case "action":
                     await this.routeAction(extId, subAction, payload, payloadRaw, reply);
@@ -2015,11 +2142,35 @@ export class ExtensionHost {
                 case "scripting":
                     await this.routeScripting(extId, subAction, m, payload, payloadRaw, reply);
                     return;
+                case "declarative-net-request":
+                    await this.routeDeclarativeNetRequest(extId, subAction, m, payload, payloadRaw, reply);
+                    return;
                 case "alarms":
                     await this.routeAlarms(extId, subAction, m, payload, reply);
                     return;
                 case "permissions":
                     await this.routePermissions(extId, subAction, payload, payloadRaw, reply);
+                    return;
+                case "cookies":
+                case "downloads":
+                case "history":
+                case "bookmarks":
+                    await this.routeBrowserData(extId, kind, subAction, m, payload, payloadRaw, reply);
+                    return;
+                case "context-menus":
+                    await this.routeContextMenus(extId, subAction, payload, reply);
+                    return;
+                case "windows":
+                    await this.routeWindows(extId, subAction, payload, reply);
+                    return;
+                case "notifications":
+                    await this.routeNotifications(extId, subAction, payload, reply);
+                    return;
+                case "webnavigation":
+                    await this.routeWebNavigation(extId, subAction, payload, reply);
+                    return;
+                case "side-panel":
+                    await this.routeSidePanel(extId, subAction, payload, reply);
                     return;
                 case "open-options-page": {
                     const targetExtId = extId || firstString(payload.extId, payload.extensionId);
@@ -2086,6 +2237,15 @@ export class ExtensionHost {
             if (normalized.includes("alarm")) return "alarms";
             if (normalized.includes("permission")) return "permissions";
             if (normalized.includes("storage")) return "storage";
+            if (normalized.includes("cookie")) return "cookies";
+            if (normalized.includes("download")) return "downloads";
+            if (normalized.includes("bookmark")) return "bookmarks";
+            if (normalized.includes("history")) return "history";
+            if (compact.includes("contextmenu") || dashed.includes("context-menu")) return "context-menus";
+            if (normalized.includes("window")) return "windows";
+            if (normalized.includes("notification")) return "notifications";
+            if (compact.includes("webnavigation") || dashed.includes("web-navigation")) return "webnavigation";
+            if (compact.includes("sidepanel") || dashed.includes("side-panel")) return "side-panel";
             if (normalized.includes("tabs") || normalized === "tab") return "tabs";
             // MV2 chrome.browserAction.* / chrome.pageAction.* route exactly
             // like MV3 chrome.action.*.
@@ -2097,6 +2257,14 @@ export class ExtensionHost {
                 return "action";
             }
             if (normalized.includes("scripting")) return "scripting";
+            if (
+                normalized.includes("declarativenetrequest") ||
+                compact === "declarativenetrequest" ||
+                compact === "dnr" ||
+                dashed === "dnr"
+            ) {
+                return "declarative-net-request";
+            }
             if (normalized.includes("runtime")) return "runtime-message";
         }
         return "";
@@ -2270,11 +2438,15 @@ export class ExtensionHost {
             return;
         }
         if (subAction === "setaccesslevel") {
+            const details = asRecord(payload.details ?? payload.options);
             const level = firstString(
                 payload.accessLevel,
+                details.accessLevel,
                 payload.level,
+                details.level,
                 payload.value,
-                payload.access_level
+                payload.access_level,
+                details.access_level
             );
             if (level) this.sessionAccessLevels.set(extId, level);
             reply({ ok: true });
@@ -2282,16 +2454,17 @@ export class ExtensionHost {
         }
         const areaRaw = m.area ?? payload.area ?? payload.storageArea;
         const areaName = String(areaRaw ?? "local").toLowerCase();
-        if (areaRaw !== undefined && !STORAGE_AREAS.has(areaName as StorageAreaName)) {
+        if (areaRaw !== undefined && !STORAGE_AREAS.has(areaName)) {
             reply({ error: `Unknown storage area: ${String(areaRaw)}` });
             return;
         }
         const area = areaName as StorageAreaName;
+        const sessionLevel = (this.sessionAccessLevels.get(extId) ?? "").toUpperCase();
         if (
             area === "session" &&
             internalOpts?.fromContentScript &&
-            (this.sessionAccessLevels.get(extId) ?? "").toUpperCase() !==
-                "TRUSTED_AND_UNTRUSTED"
+            sessionLevel !== "TRUSTED_AND_UNTRUSTED" &&
+            sessionLevel !== "TRUSTED_AND_UNTRUSTED_CONTEXTS"
         ) {
             reply({
                 error:
@@ -2434,7 +2607,8 @@ export class ExtensionHost {
         m: AnyRecord,
         payload: AnyRecord,
         payloadRaw: any,
-        reply: (r: any) => void
+        reply: (r: any) => void,
+        senderHint?: { tabId?: number; url?: string; frameId?: number }
     ): Promise<void> {
         if (!extId || !this.extensions.get(extId)?.enabled) {
             reply({ error: "Extension is not installed or not enabled" });
@@ -2537,6 +2711,93 @@ export class ExtensionHost {
                         return;
                     }
                     reply(this.stripTab(extId, found));
+                    return;
+                }
+                case "getcurrent": {
+                    const id = tabId(senderHint?.tabId ?? m.tabId ?? payload.tabId);
+                    if (!Number.isFinite(id)) {
+                        // In Chrome, chrome.tabs.getCurrent() resolves undefined
+                        // when called from a non-tab context (background/popup).
+                        reply(null);
+                        return;
+                    }
+                    const result = await this.callbacks.queryTabs({ id } as any);
+                    const found = Array.isArray(result) ? (result[0] ?? null) : (result ?? null);
+                    reply(found ? this.stripTab(extId, found) : null);
+                    return;
+                }
+                case "reload": {
+                    let id = tabId(m.tabId ?? payload.tabId ?? payload.id);
+                    if (!Number.isFinite(id)) {
+                        const active = await this.callbacks.queryTabs({ active: true } as any);
+                        id = tabId(Array.isArray(active) ? active[0]?.id : undefined);
+                    }
+                    if (Number.isFinite(id) && typeof this.callbacks.reloadTab === "function") {
+                        await this.callbacks.reloadTab(id);
+                    }
+                    reply({ ok: true });
+                    return;
+                }
+                case "duplicate": {
+                    const id = tabId(m.tabId ?? payload.tabId ?? payload.id);
+                    if (!Number.isFinite(id)) {
+                        reply({ error: "Missing tab id for tabs.duplicate" });
+                        return;
+                    }
+                    const result = await this.callbacks.queryTabs({ id } as any);
+                    const found = Array.isArray(result) ? result[0] : null;
+                    if (!found) {
+                        reply({ error: `No tab with id: ${id}` });
+                        return;
+                    }
+                    const created = await this.callbacks.createTab({ url: found.url || undefined, active: true });
+                    if (!created) {
+                        reply({ error: "Maximum tabs reached" });
+                        return;
+                    }
+                    reply(this.stripTab(extId, created));
+                    return;
+                }
+                case "highlight": {
+                    const info = asRecord(payload.highlightInfo ?? payload.details ?? payload);
+                    const tabsRaw = info.tabs ?? payload.tabIds ?? payload.tabId;
+                    const firstIdx = Array.isArray(tabsRaw) ? Number(tabsRaw[0]) : Number(tabsRaw);
+                    const all = await this.callbacks.queryTabs({});
+                    const list = Array.isArray(all) ? all : [];
+                    const target = Number.isFinite(firstIdx)
+                        ? (list.find((t) => t?.index === firstIdx) ?? list.find((t) => t?.id === firstIdx))
+                        : undefined;
+                    if (target && Number.isFinite(Number(target.id))) {
+                        await this.callbacks.updateTab(Number(target.id), { active: true });
+                    }
+                    reply({
+                        id: 1,
+                        focused: true,
+                        type: "normal",
+                        tabs: list.map((t) => this.stripTab(extId, t))
+                    });
+                    return;
+                }
+                case "discard": {
+                    const id = tabId(m.tabId ?? payload.tabId ?? payload.id);
+                    if (!Number.isFinite(id)) {
+                        reply(null);
+                        return;
+                    }
+                    const updated = await this.callbacks.updateTab(id, { discarded: true });
+                    reply(updated ? this.stripTab(extId, updated) : null);
+                    return;
+                }
+                case "move": {
+                    const idsRaw = payload.tabIds ?? payload.tabId ?? m.tabId;
+                    const id = Array.isArray(idsRaw) ? tabId(idsRaw[0]) : tabId(idsRaw);
+                    if (!Number.isFinite(id)) {
+                        reply({ error: "Missing tab id for tabs.move" });
+                        return;
+                    }
+                    const result = await this.callbacks.queryTabs({ id } as any);
+                    const found = Array.isArray(result) ? result[0] : null;
+                    reply(found ? this.stripTab(extId, found) : null);
                     return;
                 }
                 case "sendmessage": {
@@ -2686,7 +2947,14 @@ export class ExtensionHost {
     /** Snapshot of an extension's action state (manifest-seeded defaults). */
     actionStateFor(extId: string, tabId?: number): AnyRecord {
         const state = this.ensureActionState(extId);
-        void state;
+        const ext = this.extensions.get(extId);
+        const manifest: AnyRecord = (ext?.manifest as AnyRecord) ?? {};
+        const isPageAction =
+            Boolean(manifest.page_action) && !manifest.browser_action && !(ext?.manifestVersion === 3 && manifest.action);
+        const shown =
+            tabId !== undefined
+                ? state.shownTabs.has(tabId)
+                : state.shownTabs.size > 0;
         return {
             title: this.actionField(extId, tabId, "title") ?? "",
             popup: this.actionField(extId, tabId, "popup") ?? "",
@@ -2694,7 +2962,9 @@ export class ExtensionHost {
             badgeColor: this.actionField(extId, tabId, "badgeColor"),
             badgeTextColor: this.actionField(extId, tabId, "badgeTextColor"),
             iconPath: this.actionField(extId, tabId, "iconPath"),
-            enabled: this.actionEnabledFor(extId, tabId)
+            enabled: this.actionEnabledFor(extId, tabId),
+            isPageAction,
+            shown: isPageAction ? shown : true
         };
     }
 
@@ -2722,6 +2992,195 @@ export class ExtensionHost {
             kind: "action-event",
             payload: { name: "clicked", tab }
         });
+    }
+
+    /**
+     * Synchronous request-blocking verdict for the workspace navigation
+     * path, aggregated across every enabled extension's declarative
+     * rules (static rulesets loaded at worker start, plus any
+     * dynamic/session rules a shim forwarded to the host).
+     *
+     * Limitation: MV2 `chrome.webRequest` blocking listeners are NOT
+     * consulted. Both background shims (MV3 worker and MV2 background
+     * page) register webRequest listeners in their own realm and never
+     * forward registrations or events to the host, so there is no
+     * host-side listener registry to fire; those listeners simply never
+     * run. Static declarative rules are the working blocking surface.
+     *
+     * `resourceType` defaults to "main_frame" (a top-level navigation);
+     * callers checking subresources should pass the request type.
+     */
+    shouldBlockRequest(
+        url: string,
+        resourceType?: string,
+        initiator?: unknown
+    ): { blocked: boolean; redirectUrl?: string } {
+        if (this.disposed || !url || typeof url !== "string") return { blocked: false };
+        const enabledIds = Array.from(this.extensions.values())
+            .filter((extension) => extension.enabled)
+            .map((extension) => extension.id);
+        if (enabledIds.length === 0) return { blocked: false };
+        let verdict: ReturnType<RequestRuleEngine["evaluate"]> = null;
+        try {
+            verdict = this.requestRuleEngine.evaluate(
+                url,
+                resourceType ?? "main_frame",
+                initiator as EvaluateInitiatorInput,
+                { extIds: enabledIds }
+            );
+        } catch {
+            return { blocked: false };
+        }
+        if (!verdict || verdict.action === "allow") return { blocked: false };
+        if (verdict.action === "redirect") {
+            return verdict.redirectUrl !== undefined
+                ? { blocked: true, redirectUrl: verdict.redirectUrl }
+                : { blocked: true };
+        }
+        return { blocked: true };
+    }
+
+    /**
+     * Every command declared by enabled extensions, for workspace
+     * keyboard-shortcut handling. `_execute_action` is synthesized when
+     * an extension declares an action/browser_action/page_action but no
+     * such command (copying `_execute_browser_action` /
+     * `_execute_page_action` suggested keys when present, mirroring
+     * manifest normalization).
+     */
+    extensionCommands(): Array<{
+        extId: string;
+        name: string;
+        shortcut: string;
+        description: string;
+    }> {
+        const out: Array<{ extId: string; name: string; shortcut: string; description: string }> =
+            [];
+        const shortcutOf = (def: AnyRecord): string => {
+            const key: any = def.suggested_key ?? def.suggestedKey;
+            if (typeof key === "string") return key;
+            if (key && typeof key === "object") {
+                return firstString(key.default, key.mac, key.windows, key.linux, key.chromeos);
+            }
+            return firstString(def.shortcut);
+        };
+        for (const extension of this.extensions.values()) {
+            if (!extension.enabled) continue;
+            const manifest: AnyRecord = extension.manifest as AnyRecord;
+            const commands = asRecord(manifest.commands);
+            let hasExecuteAction = false;
+            for (const name of Object.keys(commands)) {
+                const def = asRecord(commands[name]);
+                if (name === "_execute_action") hasExecuteAction = true;
+                out.push({
+                    extId: extension.id,
+                    name,
+                    shortcut: shortcutOf(def),
+                    description: firstString(def.description)
+                });
+            }
+            if (!hasExecuteAction) {
+                const source = asRecord(
+                    commands._execute_browser_action ?? commands._execute_page_action
+                );
+                const hasAction = Boolean(
+                    manifest.action || manifest.browser_action || manifest.page_action
+                );
+                if (Object.keys(source).length > 0 || hasAction) {
+                    out.push({
+                        extId: extension.id,
+                        name: "_execute_action",
+                        shortcut: shortcutOf(source),
+                        description: firstString(source.description)
+                    });
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Omnibox keywords of enabled extensions, for workspace omnibox routing. */
+    omniboxKeywords(): Array<{ extId: string; keyword: string }> {
+        const out: Array<{ extId: string; keyword: string }> = [];
+        for (const extension of this.extensions.values()) {
+            if (!extension.enabled) continue;
+            const omnibox = asRecord((extension.manifest as AnyRecord).omnibox);
+            const keyword = firstString(omnibox.keyword);
+            if (keyword) out.push({ extId: extension.id, keyword });
+        }
+        return out;
+    }
+
+    /**
+     * Deliver a `chrome.commands.onCommand` event, waking the background
+     * if needed. The payload carries `command` alongside `name` because
+     * the MV2 background shim extracts the command name from
+     * `payload.command`; the MV3 worker shim does not yet dispatch
+     * `command-event` messages (its onCommand event object is unwired),
+     * so delivery there is currently a no-op in the worker realm.
+     */
+    async dispatchCommand(extId: string, name: string, tabInfo?: any): Promise<boolean> {
+        if (!extId || !name || this.disposed) return false;
+        const ext = this.extensions.get(extId);
+        if (ext && !ext.enabled) return false;
+        let handle = this.workers.get(extId);
+        if (!handle) handle = await this.ensureWorker(extId);
+        if (!handle) return false;
+        const tab =
+            tabInfo && typeof tabInfo === "object" ? this.stripTab(extId, tabInfo) : tabInfo;
+        return this.postToBackgroundHandle(handle, {
+            ns: EXT_MESSAGE_NS,
+            extId,
+            kind: "command-event",
+            payload: { name, command: name, tab }
+        });
+    }
+
+    /**
+     * Deliver an omnibox event (`onInputStarted`, `onInputChanged`,
+     * `onInputEntered`, `onInputCancelled`), waking the background if
+     * needed. Neither background shim dispatches `omnibox-event` yet
+     * (their omnibox events are local stubs); the message shape is
+     * pinned here so the shims can start listening without a host change.
+     */
+    async dispatchOmnibox(
+        extId: string,
+        eventName: string,
+        text = "",
+        disposition?: string
+    ): Promise<boolean> {
+        if (!extId || !eventName || this.disposed) return false;
+        const ext = this.extensions.get(extId);
+        if (ext && !ext.enabled) return false;
+        let handle = this.workers.get(extId);
+        if (!handle) handle = await this.ensureWorker(extId);
+        if (!handle) return false;
+        return this.postToBackgroundHandle(handle, {
+            ns: EXT_MESSAGE_NS,
+            extId,
+            kind: "omnibox-event",
+            payload: {
+                name: eventName,
+                eventName,
+                text: typeof text === "string" ? text : String(text ?? ""),
+                ...(disposition !== undefined ? { disposition } : {})
+            }
+        });
+    }
+
+    /** Adapter matching workspace's keyword-based omnibox dispatch hook. */
+    async dispatchOmniboxEntered(
+        keyword: string,
+        text = "",
+        _tabInfo?: any
+    ): Promise<boolean> {
+        const key = String(keyword ?? "").trim().toLowerCase();
+        if (!key) return false;
+        const match = this.omniboxKeywords().find(
+            (entry) => entry.keyword.trim().toLowerCase() === key
+        );
+        if (!match) return false;
+        return this.dispatchOmnibox(match.extId, "onInputEntered", text, "currentTab");
     }
 
     private async routeAction(
@@ -2879,6 +3338,11 @@ export class ExtensionHost {
                     ok();
                     return;
                 }
+                case "isshown": {
+                    const state = this.ensureActionState(targetExtId);
+                    reply(tabId !== undefined && Number.isFinite(tabId) ? state.shownTabs.has(tabId) : state.shownTabs.size > 0);
+                    return;
+                }
                 case "getusersettings":
                     reply({ isOnToolbar: true });
                     return;
@@ -2981,6 +3445,623 @@ export class ExtensionHost {
             }
         } catch (error) {
             reply({ error: errorText(error) });
+        }
+    }
+
+    private browserDataApi(): any {
+        if (this.browserDataInstance) return this.browserDataInstance;
+        try {
+            const Ctor: any =
+                (browserDataModule as any).ExtensionBrowserData ??
+                (browserDataModule as any).default;
+            this.browserDataInstance = typeof Ctor === "function" ? new Ctor() : null;
+        } catch {
+            this.browserDataInstance = null;
+        }
+        return this.browserDataInstance;
+    }
+
+    /**
+     * chrome.cookies / chrome.downloads / chrome.history /
+     * chrome.bookmarks, backed by the host-side persisted jar in
+     * browserDataApis. Event delivery to shim listeners
+     * (cookies.onChanged, downloads.onCreated, ...) is not wired in
+     * v1: payloads queue inside the API (see drainEvents) and are not
+     * posted to workers/frames yet.
+     */
+    private async routeBrowserData(
+        extId: string,
+        kind: string,
+        subAction: string,
+        m: AnyRecord,
+        payload: AnyRecord,
+        payloadRaw: any,
+        reply: (r: any) => void
+    ): Promise<void> {
+        const ext = extId ? this.extensions.get(extId) : undefined;
+        if (!extId || !ext?.enabled) {
+            reply({ error: "Extension is not installed or not enabled" });
+            return;
+        }
+        if (!this.hasApiPermission(ext, kind)) {
+            reply({
+                error: `unsupported-api: chrome.${kind} requires the '${kind}' permission`
+            });
+            return;
+        }
+        const api = this.browserDataApi();
+        if (!api || typeof api.dispatch !== "function") {
+            reply({ error: `unsupported-api: chrome.${kind} is unavailable` });
+            return;
+        }
+        const op = String(
+            subAction ||
+                payload.op ||
+                payload.action ||
+                payload.method ||
+                m.op ||
+                m.action ||
+                ""
+        ).toLowerCase();
+        const callbacks: AnyRecord = this.callbacks as AnyRecord;
+
+        try {
+            let result: any;
+            let handled = false;
+
+            // Optional workspace sync reads: a non-empty result wins
+            // over the host jar; anything else falls through to it.
+            if (
+                kind === "cookies" &&
+                (op === "get" || op === "getall") &&
+                typeof callbacks.getCookiesForUrl === "function"
+            ) {
+                try {
+                    const details = asRecord(payload.details ?? payload.options);
+                    const url = firstString(payload.url, details.url);
+                    if (url) {
+                        const cookies = await callbacks.getCookiesForUrl(url);
+                        if (Array.isArray(cookies) && cookies.length > 0) {
+                            if (op === "get") {
+                                const name = firstString(payload.name, details.name);
+                                result =
+                                    cookies.find(
+                                        (cookie: any) => !name || cookie?.name === name
+                                    ) ?? null;
+                            } else {
+                                result = cookies;
+                            }
+                            handled = true;
+                        }
+                    }
+                } catch {
+                    // fall through to the host jar
+                }
+            } else if (
+                kind === "history" &&
+                op === "search" &&
+                typeof callbacks.searchHistory === "function"
+            ) {
+                try {
+                    const query = asRecord(payload.query ?? payload.details ?? payload);
+                    const text = firstString(query.text, query.query);
+                    const limitRaw = Number(query.maxResults ?? query.limit ?? 100);
+                    const items = await callbacks.searchHistory(
+                        text,
+                        Number.isFinite(limitRaw) ? limitRaw : 100
+                    );
+                    if (Array.isArray(items) && items.length > 0) {
+                        result = items;
+                        handled = true;
+                    }
+                } catch {
+                    // fall through to the host jar
+                }
+            } else if (
+                kind === "bookmarks" &&
+                op === "gettree" &&
+                typeof callbacks.bookmarksTree === "function"
+            ) {
+                try {
+                    const tree = await callbacks.bookmarksTree();
+                    if (Array.isArray(tree) && tree.length > 0) {
+                        result = tree;
+                        handled = true;
+                    }
+                } catch {
+                    // fall through to the host jar
+                }
+            }
+
+            if (!handled) {
+                result = await api.dispatch(extId, kind, op, payloadRaw ?? payload);
+                // Best-effort workspace sync notifications after writes.
+                try {
+                    if (kind === "cookies" && op === "set" && result && typeof callbacks.setCookie === "function") {
+                        await callbacks.setCookie(result);
+                    } else if (
+                        kind === "cookies" &&
+                        op === "remove" &&
+                        result &&
+                        typeof callbacks.deleteCookie === "function"
+                    ) {
+                        await callbacks.deleteCookie(firstString(result.url), firstString(result.name));
+                    } else if (
+                        kind === "downloads" &&
+                        op === "download" &&
+                        typeof callbacks.addDownload === "function"
+                    ) {
+                        const options = asRecord(payload.options ?? payload.details ?? payload);
+                        const url = firstString(options.url, payload.url);
+                        const filename = firstString(options.filename);
+                        if (url) await callbacks.addDownload(url, filename);
+                    } else if (
+                        kind === "history" &&
+                        op === "addurl" &&
+                        typeof callbacks.addHistory === "function"
+                    ) {
+                        const details = asRecord(payload.details ?? payload.options ?? payload);
+                        const url = firstString(details.url, payload.url);
+                        if (url) {
+                            await callbacks.addHistory(
+                                url,
+                                typeof details.title === "string" ? details.title : undefined
+                            );
+                        }
+                    } else if (
+                        kind === "history" &&
+                        op === "deleteurl" &&
+                        typeof callbacks.deleteHistory === "function"
+                    ) {
+                        const details = asRecord(payload.details ?? payload.options ?? payload);
+                        const url = firstString(details.url, payload.url);
+                        if (url) await callbacks.deleteHistory(url);
+                    }
+                } catch {
+                    // sync hooks are best-effort; the jar write already landed
+                }
+            }
+            // Deliver any queued browser-data events (cookies.onChanged,
+            // downloads.onCreated, history.onVisited, bookmarks.onCreated, …)
+            // to the extension's background and registered frames.
+            try {
+                if (typeof api.drainEvents === "function") {
+                    const events = api.drainEvents(extId);
+                    if (Array.isArray(events) && events.length > 0) {
+                        const handle = this.workers.get(extId);
+                        for (const ev of events) {
+                            const envelope = {
+                                ns: EXT_MESSAGE_NS,
+                                extId,
+                                kind: "browser-data-event",
+                                payload: ev
+                            };
+                            if (handle) this.postToBackgroundHandle(handle, envelope);
+                            for (const frame of this.extFrames.values()) {
+                                if (frame.extId === extId) this.postToExtFrame(frame, envelope);
+                            }
+                        }
+                    }
+                }
+            } catch {
+                // event fan-out is best-effort
+            }
+            reply(result);
+        } catch (error) {
+            reply({ error: errorText(error) });
+        }
+    }
+
+    private emitPermissionsEvent(
+        extId: string,
+        event: "added" | "removed",
+        permissions: string[],
+        origins: string[]
+    ): void {
+        if (permissions.length === 0 && origins.length === 0) return;
+        const envelope = {
+            ns: EXT_MESSAGE_NS,
+            extId,
+            kind: "permissions-event",
+            payload: { event, permissions, origins }
+        };
+        const handle = this.workers.get(extId);
+        if (handle) this.postToBackgroundHandle(handle, envelope);
+        for (const frame of this.extFrames.values()) {
+            if (frame.extId === extId) this.postToExtFrame(frame, envelope);
+        }
+    }
+
+    /** Context menu items registered across enabled extensions, for workspace UI. */
+    getContextMenus(): Array<{ extId: string; id: string; title: string; contexts: string[]; enabled: boolean; parentId?: string }> {
+        const out: Array<{ extId: string; id: string; title: string; contexts: string[]; enabled: boolean; parentId?: string }> = [];
+        for (const [extId, items] of this.contextMenus.entries()) {
+            const ext = this.extensions.get(extId);
+            if (ext && !ext.enabled) continue;
+            for (const item of items.values()) {
+                if (item.visible === false || item.type === "separator") continue;
+                out.push({
+                    extId,
+                    id: String(item.id),
+                    title: String(item.title ?? ""),
+                    contexts: Array.isArray(item.contexts) ? item.contexts.map(String) : ["all"],
+                    enabled: item.enabled !== false,
+                    ...(item.parentId !== undefined ? { parentId: String(item.parentId) } : {})
+                });
+            }
+        }
+        return out;
+    }
+
+    /** Deliver a chrome.contextMenus.onClicked event, waking the background if needed. */
+    async dispatchContextMenuClicked(extId: string, info: AnyRecord, tabInfo?: any): Promise<boolean> {
+        if (!extId || this.disposed) return false;
+        const ext = this.extensions.get(extId);
+        if (ext && !ext.enabled) return false;
+        let handle = this.workers.get(extId);
+        if (!handle) handle = await this.ensureWorker(extId);
+        if (!handle) return false;
+        const tab = tabInfo && typeof tabInfo === "object" ? this.stripTab(extId, tabInfo) : tabInfo;
+        const envelope = {
+            ns: EXT_MESSAGE_NS,
+            extId,
+            kind: "context-menu-clicked",
+            payload: { info, tab }
+        };
+        for (const frame of this.extFrames.values()) {
+            if (frame.extId === extId) this.postToExtFrame(frame, envelope);
+        }
+        return this.postToBackgroundHandle(handle, envelope);
+    }
+
+    private async routeContextMenus(
+        extId: string,
+        subAction: string,
+        payload: AnyRecord,
+        reply: (r: any) => void
+    ): Promise<void> {
+        const ext = extId ? this.extensions.get(extId) : undefined;
+        if (!extId || !ext?.enabled) {
+            reply({ error: "Extension is not installed or not enabled" });
+            return;
+        }
+        const op = String(subAction || payload.op || "").toLowerCase();
+        let store = this.contextMenus.get(extId);
+        if (!store) {
+            store = new Map<string, AnyRecord>();
+            this.contextMenus.set(extId, store);
+        }
+        switch (op) {
+            case "create": {
+                const props = asRecord(payload.createProperties ?? payload.properties ?? payload.details ?? payload);
+                const id = firstString(props.id, payload.id) || `cm-${++this.contextMenuCounter}`;
+                store.set(id, { ...props, id });
+                reply(id);
+                return;
+            }
+            case "update": {
+                const id = firstString(payload.id, payload.menuItemId);
+                const updateProps = asRecord(payload.updateProperties ?? payload.properties ?? payload.details);
+                const existing = id ? store.get(id) : undefined;
+                if (existing) store.set(id, { ...existing, ...updateProps, id });
+                reply({ ok: true });
+                return;
+            }
+            case "remove": {
+                const id = firstString(payload.id, payload.menuItemId);
+                if (id) store.delete(id);
+                reply({ ok: true });
+                return;
+            }
+            case "removeall": {
+                store.clear();
+                reply({ ok: true });
+                return;
+            }
+            case "getall": {
+                reply([...store.values()]);
+                return;
+            }
+            default:
+                reply({ ok: true });
+                return;
+        }
+    }
+
+    private async routeWindows(
+        extId: string,
+        subAction: string,
+        payload: AnyRecord,
+        reply: (r: any) => void
+    ): Promise<void> {
+        const ext = extId ? this.extensions.get(extId) : undefined;
+        if (!extId || !ext?.enabled) {
+            reply({ error: "Extension is not installed or not enabled" });
+            return;
+        }
+        const op = String(subAction || payload.op || "").toLowerCase();
+        const buildWindow = async (populate: boolean): Promise<AnyRecord> => {
+            const win: AnyRecord = {
+                id: 1,
+                focused: true,
+                top: 0,
+                left: 0,
+                width: 1280,
+                height: 800,
+                incognito: false,
+                type: "normal",
+                state: "normal",
+                alwaysOnTop: false
+            };
+            if (populate) {
+                const all = await this.callbacks.queryTabs({});
+                win.tabs = (Array.isArray(all) ? all : []).map((t) => this.stripTab(extId, t));
+            }
+            return win;
+        };
+        try {
+            switch (op) {
+                case "getall": {
+                    const opts = asRecord(payload.queryOptions ?? payload.getInfo ?? payload.options);
+                    reply([await buildWindow(Boolean(opts.populate))]);
+                    return;
+                }
+                case "get":
+                case "getcurrent":
+                case "getlastfocused": {
+                    const opts = asRecord(payload.getInfo ?? payload.queryOptions ?? payload.options);
+                    reply(await buildWindow(Boolean(opts.populate)));
+                    return;
+                }
+                case "create": {
+                    const createData = asRecord(payload.createData ?? payload.options ?? payload);
+                    const urls = Array.isArray(createData.url)
+                        ? createData.url.filter((u): u is string => typeof u === "string" && u.length > 0)
+                        : typeof createData.url === "string" && createData.url
+                          ? [createData.url]
+                          : [];
+                    const createdTabs: any[] = [];
+                    for (const url of urls) {
+                        const tab = await this.callbacks.createTab({ url, active: true });
+                        if (tab) createdTabs.push(this.stripTab(extId, tab));
+                    }
+                    const win = await buildWindow(false);
+                    win.tabs = createdTabs;
+                    reply(win);
+                    return;
+                }
+                case "update": {
+                    reply(await buildWindow(false));
+                    return;
+                }
+                case "remove": {
+                    reply({ ok: true });
+                    return;
+                }
+                default:
+                    reply({ error: `Unknown windows operation: ${op || "(none)"}` });
+                    return;
+            }
+        } catch (error) {
+            reply({ error: errorText(error) });
+        }
+    }
+
+    /** Deliver a chrome.notifications event back to the owning extension. */
+    async dispatchNotificationEvent(
+        extId: string,
+        event: "clicked" | "buttonClicked" | "closed",
+        id: string,
+        extra?: AnyRecord
+    ): Promise<boolean> {
+        if (!extId || !id || this.disposed) return false;
+        const ext = this.extensions.get(extId);
+        if (ext && !ext.enabled) return false;
+        let handle = this.workers.get(extId);
+        if (!handle) handle = await this.ensureWorker(extId);
+        if (!handle) return false;
+        const envelope = {
+            ns: EXT_MESSAGE_NS,
+            extId,
+            kind: "notification-event",
+            payload: { event, id, ...(extra ?? {}) }
+        };
+        for (const frame of this.extFrames.values()) {
+            if (frame.extId === extId) this.postToExtFrame(frame, envelope);
+        }
+        return this.postToBackgroundHandle(handle, envelope);
+    }
+
+    private async routeNotifications(
+        extId: string,
+        subAction: string,
+        payload: AnyRecord,
+        reply: (r: any) => void
+    ): Promise<void> {
+        const ext = extId ? this.extensions.get(extId) : undefined;
+        if (!extId || !ext?.enabled) {
+            reply({ error: "Extension is not installed or not enabled" });
+            return;
+        }
+        const op = String(subAction || payload.op || "").toLowerCase();
+        let store = this.notifications.get(extId);
+        if (!store) {
+            store = new Map<string, AnyRecord>();
+            this.notifications.set(extId, store);
+        }
+        switch (op) {
+            case "create": {
+                const options = asRecord(payload.options ?? payload.details);
+                const id = firstString(payload.notificationId, payload.id) || `notif-${++this.notificationCounter}`;
+                store.set(id, { ...options, id });
+                try {
+                    this.callbacks.showNotification?.(extId, {
+                        id,
+                        title: firstString(options.title) || ext.manifest.name || "Extension",
+                        message: firstString(options.message),
+                        iconUrl: firstString(options.iconUrl) || undefined
+                    });
+                } catch {
+                    // best effort
+                }
+                reply(id);
+                return;
+            }
+            case "update": {
+                const id = firstString(payload.notificationId, payload.id);
+                const options = asRecord(payload.options ?? payload.details);
+                if (!id || !store.has(id)) {
+                    reply(false);
+                    return;
+                }
+                store.set(id, { ...store.get(id), ...options, id });
+                reply(true);
+                return;
+            }
+            case "clear": {
+                const id = firstString(payload.notificationId, payload.id);
+                const existed = id ? store.delete(id) : false;
+                reply(existed);
+                return;
+            }
+            case "getall": {
+                const out: Record<string, boolean> = {};
+                for (const id of store.keys()) out[id] = true;
+                reply(out);
+                return;
+            }
+            case "getpermissionlevel": {
+                reply("granted");
+                return;
+            }
+            default:
+                reply({ ok: true });
+                return;
+        }
+    }
+
+    /** Fan a webNavigation lifecycle event out to listening extensions. */
+    broadcastWebNavigationEvent(payload: {
+        event: "onBeforeNavigate" | "onCommitted" | "onCompleted" | "onDOMContentLoaded" | "onHistoryStateUpdated" | "onReferenceFragmentUpdated";
+        tabId: number;
+        url: string;
+        frameId?: number;
+        parentFrameId?: number;
+        transitionType?: string;
+        timeStamp?: number;
+    }): void {
+        if (!payload || !payload.event || !payload.url || this.disposed) return;
+        const details = {
+            tabId: payload.tabId,
+            url: payload.url,
+            frameId: payload.frameId ?? 0,
+            parentFrameId: payload.parentFrameId ?? (payload.frameId ? 0 : -1),
+            timeStamp: payload.timeStamp ?? Date.now(),
+            ...(payload.transitionType ? { transitionType: payload.transitionType } : {})
+        };
+        for (const [extId, handle] of this.workers.entries()) {
+            const ext = this.extensions.get(extId);
+            if (!ext?.enabled) continue;
+            if (!this.hasApiPermission(ext, "webNavigation") && !this.effectiveHostAccess(ext, payload.url)) {
+                continue;
+            }
+            const envelope = {
+                ns: EXT_MESSAGE_NS,
+                extId,
+                kind: "webnavigation-event",
+                payload: { event: payload.event, details }
+            };
+            this.postToBackgroundHandle(handle, envelope);
+            for (const frame of this.extFrames.values()) {
+                if (frame.extId === extId) this.postToExtFrame(frame, envelope);
+            }
+        }
+    }
+
+    private async routeWebNavigation(
+        extId: string,
+        subAction: string,
+        payload: AnyRecord,
+        reply: (r: any) => void
+    ): Promise<void> {
+        const ext = extId ? this.extensions.get(extId) : undefined;
+        if (!extId || !ext?.enabled) {
+            reply({ error: "Extension is not installed or not enabled" });
+            return;
+        }
+        const op = String(subAction || payload.op || "").toLowerCase();
+        const details = asRecord(payload.details ?? payload);
+        const tabId = Number(details.tabId ?? payload.tabId);
+        if (!Number.isFinite(tabId) || typeof this.callbacks.listTabFrames !== "function") {
+            reply(op === "getframe" ? null : []);
+            return;
+        }
+        try {
+            const rawFrames = await this.callbacks.listTabFrames(tabId);
+            const list = Array.isArray(rawFrames) ? rawFrames : [];
+            if (op === "getframe") {
+                const frameId = Number(details.frameId ?? payload.frameId ?? 0);
+                const found = list.find((f) => f.frameId === frameId);
+                reply(found ? { ...found, errorOccurred: false } : null);
+                return;
+            }
+            reply(list.map((f) => ({ ...f, errorOccurred: false })));
+        } catch {
+            reply(op === "getframe" ? null : []);
+        }
+    }
+
+    private async routeSidePanel(
+        extId: string,
+        subAction: string,
+        payload: AnyRecord,
+        reply: (r: any) => void
+    ): Promise<void> {
+        const ext = extId ? this.extensions.get(extId) : undefined;
+        if (!extId || !ext?.enabled) {
+            reply({ error: "Extension is not installed or not enabled" });
+            return;
+        }
+        const op = String(subAction || payload.op || "").toLowerCase();
+        const options = asRecord(payload.options ?? payload.behavior ?? payload.details ?? payload);
+        switch (op) {
+            case "setoptions": {
+                const prev = this.sidePanelOptions.get(extId) ?? {};
+                this.sidePanelOptions.set(extId, { ...prev, ...options });
+                reply({ ok: true });
+                return;
+            }
+            case "getoptions": {
+                const manifestPanel = asRecord((ext.manifest as AnyRecord).side_panel);
+                const saved = this.sidePanelOptions.get(extId) ?? {};
+                reply({
+                    path: saved.path ?? firstString(manifestPanel.default_path),
+                    enabled: saved.enabled ?? true
+                });
+                return;
+            }
+            case "setpanelbehavior": {
+                this.sidePanelBehavior.set(extId, {
+                    openPanelOnActionClick: Boolean(options.openPanelOnActionClick)
+                });
+                reply({ ok: true });
+                return;
+            }
+            case "getpanelbehavior": {
+                reply(this.sidePanelBehavior.get(extId) ?? { openPanelOnActionClick: false });
+                return;
+            }
+            case "open": {
+                const tabId = Number(options.tabId ?? payload.tabId);
+                try {
+                    this.callbacks.openSidePanel?.(extId, Number.isFinite(tabId) ? tabId : undefined);
+                } catch {}
+                reply({ ok: true });
+                return;
+            }
+            default:
+                reply({ ok: true });
+                return;
         }
     }
 
@@ -3093,6 +4174,7 @@ export class ExtensionHost {
                         ...requested.hostPatterns
                     ]);
                     this.persistGrantedPermissions(extId, newPerms, newHosts);
+                    this.emitPermissionsEvent(extId, "added", requested.permissions, requested.hostPatterns);
                     reply(true);
                     return;
                 }
@@ -3107,6 +4189,7 @@ export class ExtensionHost {
                         [...granted],
                         [...grantedHosts]
                     );
+                    this.emitPermissionsEvent(extId, "removed", requested.permissions, requested.hostPatterns);
                     reply(true);
                     return;
                 }
@@ -3127,6 +4210,219 @@ export class ExtensionHost {
                     return;
                 default:
                     reply({ error: `Unknown permissions operation: ${op || "(none)"}` });
+                    return;
+            }
+        } catch (error) {
+            reply({ error: errorText(error) });
+        }
+    }
+
+    /**
+     * Loads the static declarativeNetRequest rulesets declared in the
+     * extension manifest (`declarative_net_request.rule_resources[]`)
+     * from its files. Best-effort: unreadable or malformed ruleset files
+     * are skipped with a warning, never blocking worker startup.
+     */
+    private async loadStaticRequestRules(extension: NormalizedExtension): Promise<void> {
+        try {
+            this.requestRuleEngine.clearStatic(extension.id);
+            const dnr = asRecord((extension.manifest as AnyRecord).declarative_net_request);
+            const resources = Array.isArray(dnr.rule_resources) ? dnr.rule_resources : [];
+            for (const resourceRaw of resources) {
+                const resource = asRecord(resourceRaw);
+                const path = firstString(resource.path);
+                if (!path) continue;
+                const rulesetId = firstString(resource.id) || path;
+                let text: string | null = null;
+                try {
+                    text = await getExtensionFileText(extension.id, path);
+                } catch {
+                    text = null;
+                }
+                if (typeof text !== "string" || text.length === 0) {
+                    console.warn(
+                        `[extensions] Declarative ruleset file not found: chrome-extension://${extension.id}/${path}`
+                    );
+                    continue;
+                }
+                let parsed: any = null;
+                try {
+                    parsed = JSON.parse(text);
+                } catch {
+                    console.warn(
+                        `[extensions] Declarative ruleset ${path} for ${extension.id} is not valid JSON`
+                    );
+                    continue;
+                }
+                const rules = Array.isArray(parsed)
+                    ? parsed
+                    : Array.isArray(parsed?.rules)
+                      ? parsed.rules
+                      : [];
+                if (rules.length === 0) continue;
+                this.requestRuleEngine.loadStatic(extension.id, rules, rulesetId);
+                if (resource.enabled === false) {
+                    this.requestRuleEngine.setEnabledRulesets(extension.id, [], [rulesetId]);
+                }
+            }
+        } catch (error) {
+            console.warn(
+                `[extensions] Failed to load declarative rules for ${extension.id}: ${errorText(error)}`
+            );
+        }
+    }
+
+    /**
+     * Routes declarativeNetRequest calls forwarded by a shim under the
+     * kinds `declarative-net-request` / `dnr`. The current MV3/MV2
+     * background shims keep these mutators as local no-ops and never
+     * post to the host, so today only static rulesets (loaded from the
+     * manifest at worker start) take effect; this route takes over as
+     * soon as a shim forwards updates.
+     */
+    private async routeDeclarativeNetRequest(
+        extId: string,
+        subAction: string,
+        m: AnyRecord,
+        payload: AnyRecord,
+        payloadRaw: any,
+        reply: (r: any) => void
+    ): Promise<void> {
+        const targetExtId = extId || firstString(payload.extId, payload.extensionId);
+        const known = targetExtId ? this.extensions.get(targetExtId) : undefined;
+        if (known && !known.enabled) {
+            reply({ error: "Extension is not installed or not enabled" });
+            return;
+        }
+        const opRaw =
+            subAction ||
+            String(payload.op ?? payload.action ?? payload.method ?? "")
+                .split(".")
+                .pop() ||
+            "";
+        const op = String(opRaw).toLowerCase().replace(/[^a-z0-9]/g, "");
+        const options: AnyRecord = asRecord(
+            payload.options ?? payload.details ?? payload.params ?? payload
+        );
+        const engine = this.requestRuleEngine;
+
+        const applyUpdate = (kind: "dynamic" | "session"): void => {
+            const addRules: any =
+                options.addRules ?? payload.addRules ?? payload.rules ?? options.rules;
+            const removeRuleIds: any =
+                options.removeRuleIds ?? payload.removeRuleIds ?? options.removeRules;
+            if (Array.isArray(removeRuleIds) || Array.isArray(addRules)) {
+                const update =
+                    kind === "dynamic"
+                        ? (value: any) => engine.updateDynamic(targetExtId, value)
+                        : (value: any) => engine.updateSession(targetExtId, value);
+                if (Array.isArray(removeRuleIds) && removeRuleIds.length > 0) {
+                    update({ removeRuleIds });
+                }
+                if (Array.isArray(addRules) && addRules.length > 0) {
+                    update({ addRules });
+                }
+                return;
+            }
+            const rules = Array.isArray(payloadRaw)
+                ? payloadRaw
+                : Array.isArray(options.rules)
+                  ? options.rules
+                  : Array.isArray(payload.rules)
+                    ? payload.rules
+                    : [];
+            if (kind === "dynamic") engine.updateDynamic(targetExtId, rules, "add");
+            else engine.updateSession(targetExtId, rules, "add");
+        };
+
+        try {
+            switch (op) {
+                case "updatedynamicrules":
+                    applyUpdate("dynamic");
+                    reply({ ok: true });
+                    return;
+                case "updatesessionrules":
+                    applyUpdate("session");
+                    reply({ ok: true });
+                    return;
+                case "getdynamicrules":
+                    reply(engine.getDynamicRules(targetExtId));
+                    return;
+                case "getsessionrules":
+                    reply(engine.getSessionRules(targetExtId));
+                    return;
+                case "getenabledrulesets":
+                case "getenabledruleset":
+                    reply(engine.getEnabledRulesets(targetExtId));
+                    return;
+                case "updateenabledrulesets":
+                case "setenabledrulesets":
+                case "updateenabledruleset": {
+                    const enableIds = toStringArray(
+                        options.enableRulesetIds ?? payload.enableRulesetIds ?? options.enableRulesets
+                    );
+                    const disableIds = toStringArray(
+                        options.disableRulesetIds ??
+                            payload.disableRulesetIds ??
+                            options.disableRulesets
+                    );
+                    engine.setEnabledRulesets(targetExtId, enableIds, disableIds);
+                    reply({ ok: true });
+                    return;
+                }
+                case "getmatchingrules":
+                case "getmatchedrules": {
+                    const url = firstString(
+                        options.url,
+                        payload.url,
+                        m.url,
+                        asRecord(options.request).url,
+                        asRecord(payload.request).url
+                    );
+                    if (!url) {
+                        reply({ rulesMatchedInfo: [] });
+                        return;
+                    }
+                    const type = firstString(
+                        options.type,
+                        payload.type,
+                        asRecord(options.request).type
+                    );
+                    const matched = engine.matches(url, type || undefined, undefined, {
+                        extIds: targetExtId ? [targetExtId] : undefined
+                    });
+                    reply({
+                        rulesMatchedInfo: matched.map((entry) => ({
+                            ruleId: entry.ruleId,
+                            rulesetId: entry.rulesetId ?? "",
+                            timeStamp: Date.now()
+                        }))
+                    });
+                    return;
+                }
+                case "isrequestblocked": {
+                    const url = firstString(
+                        options.url,
+                        payload.url,
+                        m.url,
+                        asRecord(options.request).url,
+                        asRecord(payload.request).url
+                    );
+                    if (!url) {
+                        reply(false);
+                        return;
+                    }
+                    const verdict = engine.evaluate(url, undefined, undefined, {
+                        extIds: targetExtId ? [targetExtId] : undefined
+                    });
+                    reply(Boolean(verdict && verdict.action !== "allow"));
+                    return;
+                }
+                case "setextensionactionoptions":
+                    reply({ ok: true });
+                    return;
+                default:
+                    reply({ error: `Unknown declarativeNetRequest operation: ${op || "(none)"}` });
                     return;
             }
         } catch (error) {
@@ -3190,12 +4486,16 @@ export class ExtensionHost {
             }
         };
 
-        // The 'scripting' permission is required first; an activeTab grant
-        // only substitutes for host-permission access to the active tab.
+        // In MV3 the 'scripting' permission is required before host/activeTab
+        // authorization. MV2 extensions use tabs.executeScript/insertCSS and
+        // never declare the MV3-only 'scripting' permission — they rely on
+        // activeTab or host permissions directly.
         const authorizeTab = async (label: string): Promise<boolean> => {
             const extRecord = this.extensions.get(extId);
             if (!extRecord?.enabled) return false;
-            if (!this.hasApiPermission(extRecord, "scripting")) return false;
+            if (extRecord.manifestVersion !== 2 && !this.hasApiPermission(extRecord, "scripting")) {
+                return false;
+            }
             await resolveTab(label);
             const tabs = await this.callbacks.queryTabs({ id: tabId } as any);
             const tab = Array.isArray(tabs) ? tabs[0] : undefined;
@@ -3903,6 +5203,18 @@ export class ExtensionHost {
         });
     }
 
+    private externallyConnectableAllows(targetExt: NormalizedExtension, senderExtId: string): boolean {
+        const ec = asRecord((targetExt.manifest as AnyRecord).externally_connectable);
+        const ids = toStringArray(ec.ids);
+        if (ids.includes("*") || (senderExtId && ids.includes(senderExtId))) return true;
+        const matches = toStringArray(ec.matches);
+        if (matches.includes("<all_urls>") || matches.includes("*://*/*")) return true;
+        if (senderExtId && matches.some((p) => this.matchesPattern(p, `chrome-extension://${senderExtId}/`))) {
+            return true;
+        }
+        return false;
+    }
+
     private async routeRuntimeMessage(
         extId: string,
         m: AnyRecord,
@@ -3913,15 +5225,30 @@ export class ExtensionHost {
         replyOk: (value?: any) => void,
         replyErr: (error: any) => void
     ): Promise<void> {
-        let worker: any = extId ? this.workers.get(extId) : undefined;
-        let targetExtId = extId;
-        if (!worker && extId) {
-            const ext = this.extensions.get(extId);
-            if (ext?.enabled && this.hasBackground(ext)) {
-                worker = await this.ensureWorker(extId);
+        const requestedTarget = firstString(
+            payload.targetExtId,
+            payload.toExtId,
+            payload.destinationExtId,
+            payload.targetExtensionId,
+            typeof payload.extensionId === "string" && payload.extensionId !== extId ? payload.extensionId : ""
+        );
+        const isExternal = Boolean(requestedTarget && requestedTarget !== extId);
+        let targetExtId = isExternal ? requestedTarget : extId;
+        if (isExternal) {
+            const targetExt = this.extensions.get(targetExtId);
+            if (!targetExt?.enabled || !this.externallyConnectableAllows(targetExt, extId)) {
+                reply({ error: "Could not establish connection. Receiving end does not exist." });
+                return;
             }
         }
-        if (!worker && this.workers.size === 1) {
+        let worker: any = targetExtId ? this.workers.get(targetExtId) : undefined;
+        if (!worker && targetExtId) {
+            const ext = this.extensions.get(targetExtId);
+            if (ext?.enabled && this.hasBackground(ext)) {
+                worker = await this.ensureWorker(targetExtId);
+            }
+        }
+        if (!worker && !isExternal && this.workers.size === 1) {
             const [onlyId, onlyWorker] = Array.from(this.workers.entries())[0];
             worker = onlyWorker;
             targetExtId = onlyId;
@@ -3976,7 +5303,7 @@ export class ExtensionHost {
         }
         const envelope = makeExtMessage(
             targetExtId,
-            "runtime-message",
+            isExternal ? "runtime-external-message" : "runtime-message",
             workerPayload,
             senderOut as any
         );

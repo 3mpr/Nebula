@@ -23,7 +23,7 @@ try {
   href={route}
   target={target}
   rel={rel}
-  data-astro-reload={reload || undefined}
+  data-astro-reload={reload === true ? true : undefined}
   aria-current={isCurrent ? "page" : undefined}
 >
   <slot />

@@ -123,7 +123,24 @@ interface ExtensionHostLike {
     broadcastTabsEvent?(payload: Record<string, unknown>): void;
     dispatchActionClicked?(extId: string, tabInfo?: ChromeTabLike): Promise<boolean> | void;
     extensionActionPopupFor?(extId: string, tabId?: number): string | undefined | null;
-    reload?(extId: string): Promise<void>;
+    reload?(extId?: string): Promise<void>;
+    // Optional host contracts (feature-detected; the parallel host agent may
+    // provide these named either way):
+    dispatchCommand?(extId: string, name: string, tabInfo?: ChromeTabLike): Promise<unknown> | void;
+    extensionCommands?(): unknown;
+    listExtensionCommands?(): unknown;
+    omniboxKeywords?(): unknown;
+    listOmniboxKeywords?(): unknown;
+    dispatchOmniboxEntered?(keyword: string, rest: string, tabInfo?: ChromeTabLike): Promise<unknown> | void;
+    dispatchOmnibox?(extId: string, eventName: string, text?: string, disposition?: string): Promise<unknown> | void;
+    // Workspace surfaces (rows 10/12/15/16): feature-detected optional
+    // contracts the parallel host agent may provide under these names.
+    getContextMenus?(extId?: string): unknown;
+    dispatchContextMenuClicked?(extId: string, info: Record<string, unknown>, tabInfo?: ChromeTabLike): Promise<unknown> | void;
+    broadcastWebNavigationEvent?(details: Record<string, unknown>): void;
+    dispatchNotificationClicked?(extId: string, eventName: string, notificationId?: string): Promise<unknown> | void;
+    actionStateFor?(extId: string, tabId?: number): unknown;
+    evaluateDeclarativeContent?(tab: ChromeTabLike): Promise<unknown> | void;
 }
 
 // Internal Superfission addresses: sf://ai, sf://games, sf://catalog, …
@@ -314,12 +331,42 @@ export function defineBrowserWorkspace(): void {
             // Embedded first-party pages post external-link clicks here
             // (see browserLinks.ts); open them as workspace tabs.
             window.addEventListener("message", (event) => {
-                const data = event.data as { type?: unknown; url?: unknown } | null;
-                if (event.origin !== window.location.origin) return;
-                if (!data || data.type !== "superfission-open-tab" || typeof data.url !== "string") return;
-                const dest = data.url.trim();
-                if (!dest || dest.length > 8192) return;
-                this.openWorkspaceTab(dest.startsWith("/") ? new URL(dest, window.location.href).href : dest);
+                try {
+                    const data = event.data as { type?: unknown; url?: unknown; extId?: unknown } | null;
+                    if (event.origin !== window.location.origin) return;
+                    if (!data || typeof data.type !== "string") return;
+                    if (data.type === "superfission-open-tab") {
+                        if (typeof data.url !== "string") return;
+                        const dest = data.url.trim();
+                        if (!dest || dest.length > 8192) return;
+                        this.openWorkspaceTab(dest.startsWith("/") && !dest.startsWith("//") ? this.resolveAppDestination(dest) : dest);
+                        return;
+                    }
+                    if (data.type === "superfission-ext-reload") {
+                        // The extensions page posts this instead of reloading
+                        // the top-level document (which would discard every
+                        // workspace tab).
+                        const extId = typeof data.extId === "string" && data.extId ? data.extId : undefined;
+                        void this.handleExtReloadMessage(extId);
+                        return;
+                    }
+                    if (data.type === "superfission-navigate-frame") {
+                        if (typeof data.url !== "string") return;
+                        const dest = data.url.trim();
+                        if (!dest || dest.length > 8192) return;
+                        const owner = this.tabBySourceWindow(event.source as Window | null) ?? this.active();
+                        if (owner) {
+                            void this.navigate(
+                                dest.startsWith("/") && !dest.startsWith("//") ? this.resolveAppDestination(dest) : dest,
+                                owner,
+                                { inPlace: true },
+                            );
+                        }
+                        return;
+                    }
+                } catch {
+                    // Workspace message routing is best-effort.
+                }
             }, { signal });
             this.element("[data-address-form]").addEventListener("submit", (event) => {
                 event.preventDefault();
@@ -330,6 +377,12 @@ export function defineBrowserWorkspace(): void {
                 void this.navigate(this.element<HTMLInputElement>("[data-newtab-address]").value);
             }, { signal });
             window.addEventListener("keydown", (event) => {
+                try {
+                    if (this.tryExtensionCommandShortcut(event)) {
+                        event.preventDefault();
+                        return;
+                    }
+                } catch {}
                 if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
                     event.preventDefault();
                     const address = this.element<HTMLInputElement>("[data-address]");
@@ -648,12 +701,29 @@ export function defineBrowserWorkspace(): void {
             return controller;
         }
 
-        private async navigate(input: string, target = this.active()): Promise<void> {
+        private async navigate(
+            input: string,
+            target = this.active(),
+            opts?: { inPlace?: boolean; depth?: number; skipOmnibox?: boolean },
+        ): Promise<void> {
             const signal = this.events?.signal;
             if (!target || !signal || !this.current(signal) || !this.tabs.includes(target)) return;
             const attempt = ++target.attempt;
             const current = () => this.current(signal) && target.attempt === attempt && this.tabs.includes(target);
             try {
+                const depth = opts?.depth ?? 0;
+                // /<locale>/browser/?url=… deep links never reload the
+                // top-level document: unwrap the destination and navigate
+                // it inside the workspace (new/existing tab per opts).
+                if (depth < 3) {
+                    const unwrapped = this.unwrapBrowserDestination(input);
+                    if (unwrapped !== null && unwrapped !== input.trim()) {
+                        await this.navigate(unwrapped, target, { ...opts, depth: depth + 1 });
+                        return;
+                    }
+                }
+                if (depth < 3 && !opts?.skipOmnibox && await this.tryOmniboxKeyword(input, target, depth, opts)) return;
+                if (!current()) return;
                 const sf = this.parseSf(input);
                 if (sf === null) {
                     this.status("Unknown Superfission address. Try sf://ai, sf://games, sf://catalog, or sf://settings.");
@@ -666,21 +736,68 @@ export function defineBrowserWorkspace(): void {
                 const engine = direct || sf !== undefined ? null : await defaultStore.getVal(SettingsVals.proxy.searchEngine).catch(() => null);
                 if (!current()) return;
                 const template = engine && Object.prototype.hasOwnProperty.call(SearchEngines, engine) ? SearchEngines[engine] : SearchEngines.ddg;
-                const url = direct ?? (sf !== undefined ? this.internalUrl(sf) : resolveAddress(input, template));
+                let url = direct ?? (sf !== undefined ? this.internalUrl(sf) : resolveAddress(input, template));
+                if (sf === "browser") {
+                    this.openBrowserHomeTab(target);
+                    return;
+                }
                 if (sf !== undefined && sf !== "games") {
-                    this.openInternal(url, signal, sf);
+                    this.openInternal(url, signal, sf, target, opts?.inPlace);
+                    return;
+                }
+                if (sf === undefined && this.routeKeyForUrl(url) === "games" && depth < 3) {
+                    await this.navigate("sf://games", target, { ...opts, depth: depth + 1 });
                     return;
                 }
                 target.sfRoute = sf === "games" ? "games" : undefined;
-                if (this.firstPartyInternal(url)) {
-                    this.openInternal(url, signal);
+                // A browser deep link typed/pasted as an address (or produced
+                // by resolveAddress for an own-domain host): unwrap ?url=.
+                if (this.isBrowserPath(url)) {
+                    if (depth < 3) {
+                        const dest = this.browserDestParam(url);
+                        if (dest && this.isSafeBrowserDest(dest)) {
+                            await this.navigate(this.resolveAppDestination(dest), target, { ...opts, depth: depth + 1 });
+                            return;
+                        }
+                    }
+                    this.openBrowserHomeTab(target);
                     return;
                 }
-                // Never proxy Superfission's own sections back into a frame:
-                // load them as ordinary top-level pages instead.
-                if (this.ownAppUrl(url)) {
-                    window.location.assign(url);
+                if (this.firstPartyInternal(url)) {
+                    this.openInternal(this.normalizeInternalUrl(url), signal, undefined, target, opts?.inPlace);
                     return;
+                }
+                // Remaining own-app URLs (games, nested catalog/settings
+                // paths): open in-workspace, never a top-level reload and
+                // never proxied.
+                if (this.ownAppUrl(url)) {
+                    this.openInternal(this.normalizeInternalUrl(url), signal, undefined, target, opts?.inPlace);
+                    return;
+                }
+                if (target.panel) {
+                    try { target.panel.remove(); } catch {}
+                    target.panel = undefined;
+                }
+                // Extension request blocking (declarativeNetRequest static
+                // rulesets): consult the host before any proxied load.
+                const blockedByExt = this.extensionHostReady
+                    ? (this.extensionHost as any)?.shouldBlockRequest?.(url, "main_frame")
+                    : undefined;
+                if (blockedByExt?.blocked) {
+                    if (blockedByExt.redirectUrl) {
+                        url = blockedByExt.redirectUrl;
+                    } else {
+                        target.loading = false;
+                        target.failed = true;
+                        target.title = new URL(url).hostname;
+                        this.renderTabs();
+                        this.status("Blocked by an extension request rule.");
+                        return;
+                    }
+                }
+                if (target.blobUrl) {
+                    try { URL.revokeObjectURL(target.blobUrl); } catch {}
+                    target.blobUrl = undefined;
                 }
                 target.loading = true;
                 target.failed = false;
@@ -702,9 +819,44 @@ export function defineBrowserWorkspace(): void {
                         target.failed = false;
                         this.syncFrame(target);
                         this.applyExtensionContentScripts(target);
+                        if (target.extId !== undefined && target.url) {
+                            try {
+                                (this.extensionHost as any)?.broadcastWebNavigationEvent?.({
+                                    event: "onCompleted",
+                                    tabId: target.extId,
+                                    url: target.url,
+                                    frameId: 0,
+                                });
+                            } catch {}
+                        }
                         if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
                     }, { signal });
                     this.element("[data-stage]").append(iframe);
+                } else if (!target.frame) {
+                    // Internal/blob iframe reused for a proxied page (e.g. a
+                    // navigate-frame message from an embedded page): attach a
+                    // proxy frame instead of navigating the top level.
+                    target.frame = controller.createFrame(target.iframe);
+                    target.iframe.addEventListener("load", () => {
+                        if (!this.current(signal) || !this.tabs.includes(target)) return;
+                        target.agentRefs?.clear();
+                        this.agentDescribes.clear();
+                        target.loading = false;
+                        target.failed = false;
+                        this.syncFrame(target);
+                        this.applyExtensionContentScripts(target);
+                        if (target.extId !== undefined && target.url) {
+                            try {
+                                (this.extensionHost as any)?.broadcastWebNavigationEvent?.({
+                                    event: "onCompleted",
+                                    tabId: target.extId,
+                                    url: target.url,
+                                    frameId: 0,
+                                });
+                            } catch {}
+                        }
+                        if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
+                    }, { signal });
                 }
                 target.url = url;
                 target.title = new URL(url).hostname;
@@ -715,8 +867,27 @@ export function defineBrowserWorkspace(): void {
                         changeInfo: { status: "loading", url: target.url, title: target.title },
                         tab: this.extensionTabInfo(target, this.tabs.indexOf(target)),
                     });
+                    try {
+                        (this.extensionHost as any)?.broadcastWebNavigationEvent?.({
+                            event: "onBeforeNavigate",
+                            tabId: target.extId,
+                            url: target.url,
+                            frameId: 0,
+                        });
+                    } catch {}
                 }
                 target.frame!.go(url);
+                if (target.extId !== undefined) {
+                    try {
+                        (this.extensionHost as any)?.broadcastWebNavigationEvent?.({
+                            event: "onCommitted",
+                            tabId: target.extId,
+                            url: target.url,
+                            frameId: 0,
+                            transitionType: "link",
+                        });
+                    } catch {}
+                }
                 this.record(target);
                 this.select(this.activeId);
             } catch (error) {
@@ -759,7 +930,7 @@ export function defineBrowserWorkspace(): void {
                 const localeIndex = segments.findIndex((s) => s === "en_US" || s === "jp");
                 if (localeIndex < 0) return null;
                 const rest = segments.slice(localeIndex + 1).join("/")
-                    .replace(/\/index\.[a-z0-9]+$/i, "");
+                    .replace(/(?:^|\/)index\.[a-z0-9]+$/i, "");
                 return SF_CANONICAL_ROUTES.has(rest) ? rest : null;
             } catch {
                 return null;
@@ -780,11 +951,171 @@ export function defineBrowserWorkspace(): void {
         private firstPartyInternal(url: string): boolean {
             try {
                 const parsed = new URL(url);
+                const pathname = parsed.pathname.replace(/(?:^|\/)index\.[a-z0-9]+$/i, "/");
                 return parsed.origin === window.location.origin
-                    && /(?:^|\/)(?:en_US|jp)(?:\/(?:ai|catalog|extensions|settings\/(?:appearance|pr|tab|misc|credits)))?\/?$/.test(parsed.pathname);
+                    && /(?:^|\/)(?:en_US|jp)(?:\/(?:ai|catalog|extensions|settings(?:\/[a-z0-9_-]+)?))?\/?$/i.test(pathname);
             } catch {
                 return false;
             }
+        }
+
+        private normalizeInternalUrl(url: string): string {
+            try {
+                const parsed = new URL(url);
+                const match = /^(.*\/)(en_US|jp)\/settings(?:\/(?:index\.[a-z0-9]+)?)?$/i.exec(parsed.pathname);
+                if (match) {
+                    parsed.pathname = `${match[1]}${match[2]}/settings/appearance/`;
+                    return parsed.href;
+                }
+            } catch {}
+            return url;
+        }
+
+        private isBrowserPath(url: string): boolean {
+            try {
+                const parsed = new URL(url);
+                return parsed.origin === window.location.origin
+                    && /\/(?:en_US|jp)\/browser\/?(?:index\.[a-z0-9]+)?$/i.test(parsed.pathname);
+            } catch {
+                return false;
+            }
+        }
+
+        private browserDestParam(url: string): string | null {
+            try {
+                return new URL(url).searchParams.get("url")?.trim() || null;
+            } catch {
+                return null;
+            }
+        }
+
+        private isSafeBrowserDest(dest: string): boolean {
+            if (!dest || dest.length > 8192 || dest.startsWith("//")) return false;
+            if (/^[a-z][a-z\d+.-]*:/i.test(dest) && !/^(?:https?|sf):\/\//i.test(dest)) return false;
+            return true;
+        }
+
+        // Resolve a destination against this document (not the origin root)
+        // so package prefixes on CDN-hosted builds survive.
+        private resolveAppDestination(dest: string): string {
+            const trimmed = dest.trim();
+            if (/^(?:https?|sf):\/\//i.test(trimmed)) return trimmed;
+            if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+                try { return new URL(`../../${trimmed.slice(1)}`, window.location.href).href; } catch { return trimmed; }
+            }
+            try { return new URL(trimmed, window.location.href).href; } catch { return trimmed; }
+        }
+
+        private unwrapBrowserDestination(value: string): string | null {
+            const trimmed = value.trim();
+            if (!trimmed || trimmed.length > 8192 || /^sf:\/\//i.test(trimmed)) return null;
+            let parsed: URL;
+            try {
+                if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+                    parsed = new URL(this.resolveAppDestination(trimmed));
+                } else {
+                    parsed = new URL(trimmed);
+                    if (!["http:", "https:"].includes(parsed.protocol)) return null;
+                }
+            } catch {
+                return null;
+            }
+            if (parsed.origin !== window.location.origin || !this.isBrowserPath(parsed.href)) return null;
+            const dest = parsed.searchParams.get("url")?.trim();
+            if (!dest || !this.isSafeBrowserDest(dest)) return null;
+            return this.resolveAppDestination(dest);
+        }
+
+        private openBrowserHomeTab(target: BrowserTab): void {
+            try {
+                if (!target.url && !target.iframe && !target.panel && !target.frame) {
+                    target.sfRoute = undefined;
+                    this.select(target.id);
+                    return;
+                }
+                if (!this.newTab()) this.select(target.id);
+            } catch {}
+        }
+
+        private tabShowsRoute(tab: BrowserTab, route: string | null | undefined, url: string): boolean {
+            try {
+                if (route === "ai" && tab.panel) return true;
+                if (route && tab.sfRoute && tab.sfRoute === route && !tab.frame) return true;
+                if (tab.frame || !tab.url) return false;
+                if (route !== null && route !== undefined) return this.routeKeyForUrl(tab.url) === route;
+                return this.normalizeInternalUrl(tab.url) === this.normalizeInternalUrl(url);
+            } catch {
+                return false;
+            }
+        }
+
+        private findExistingInternalTab(
+            url: string,
+            route: string | null | undefined,
+            exclude?: BrowserTab,
+        ): BrowserTab | undefined {
+            const normalized = this.normalizeInternalUrl(url);
+            for (const tab of this.tabs) {
+                if (exclude && tab === exclude) continue;
+                if (route === "ai" && tab.panel) return tab;
+                if (route && tab.sfRoute && tab.sfRoute === route) return tab;
+                if (tab.frame || !tab.url) continue;
+                if (route !== null && route !== undefined) {
+                    if (this.routeKeyForUrl(tab.url) === route) return tab;
+                } else if (this.normalizeInternalUrl(tab.url) === normalized) return tab;
+            }
+            return undefined;
+        }
+
+        private internalRouteForDestination(destination: string, depth = 0): { url: string; route: string | null } | null {
+            try {
+                const trimmed = destination.trim();
+                if (!trimmed || trimmed.length > 8192) return null;
+                const sf = this.parseSf(trimmed);
+                if (sf !== undefined) {
+                    return sf === null ? null : { url: this.normalizeInternalUrl(this.internalUrl(sf)), route: sf };
+                }
+                const resolved = trimmed.startsWith("/") && !trimmed.startsWith("//")
+                    ? this.resolveAppDestination(trimmed) : trimmed;
+                const parsed = new URL(resolved);
+                if (parsed.origin !== window.location.origin) return null;
+                if (this.isBrowserPath(parsed.href)) {
+                    if (depth >= 3) return null;
+                    const dest = this.browserDestParam(parsed.href);
+                    return dest && this.isSafeBrowserDest(dest)
+                        ? this.internalRouteForDestination(this.resolveAppDestination(dest), depth + 1) : null;
+                }
+                if (this.firstPartyInternal(parsed.href) || this.ownAppUrl(parsed.href)) {
+                    const normalized = this.normalizeInternalUrl(parsed.href);
+                    return { url: normalized, route: this.routeKeyForUrl(normalized) };
+                }
+                return null;
+            } catch {
+                return null;
+            }
+        }
+
+        private isInternalDestination(dest: string): boolean {
+            try {
+                if (this.parseSf(dest) !== undefined) return true;
+                return this.internalRouteForDestination(dest) !== null;
+            } catch {
+                return false;
+            }
+        }
+
+        private detachProxiedFrame(tab: BrowserTab): void {
+            try {
+                if (tab.frame) {
+                    const frames = tab.frame.controller.frames;
+                    const index = frames.indexOf(tab.frame);
+                    if (index !== -1) frames.splice(index, 1);
+                    tab.frame = undefined;
+                }
+            } catch {
+                try { tab.frame = undefined; } catch {}
+            }
+            try { tab.agentRefs?.clear(); } catch {}
         }
 
         private ownAppUrl(url: string): boolean {
@@ -814,47 +1145,123 @@ export function defineBrowserWorkspace(): void {
             return parsed.href;
         }
 
-        private openInternal(url: string, signal: AbortSignal, route?: string): void {
-            const current = this.active();
-            const target = current && !current.frame && !current.url ? current : this.newTab();
-            if (!target) return;
+        private openInternal(
+            url: string,
+            signal: AbortSignal,
+            route?: string,
+            preferredTarget?: BrowserTab,
+            inPlace?: boolean,
+        ): void {
+            const normalizedUrl = this.normalizeInternalUrl(url);
+            const routeKey: string | null = route !== undefined ? route : this.routeKeyForUrl(normalizedUrl);
+            const explicitTarget = preferredTarget && this.tabs.includes(preferredTarget) ? preferredTarget : undefined;
+            const mayReuseExisting = !explicitTarget || explicitTarget === this.active();
+
+            // AI chat lives in a single panel: reuse the existing panel tab
+            // (preserving chat state) instead of cloning it into a new tab.
+            // The clone path below only runs when there is no reusable panel
+            // tab (source moved/destroyed or an explicit background tab).
+            if (routeKey === "ai" && mayReuseExisting) {
+                const existingPanelTab = this.tabs.find((tab) => tab.panel);
+                if (existingPanelTab?.panel?.isConnected) {
+                    const agentHost = existingPanelTab.panel.firstElementChild;
+                    if (agentHost) registerAgentExecutor(agentHost, (call, phase) => this.executeAgentTool(call, phase));
+                    existingPanelTab.url = normalizedUrl;
+                    existingPanelTab.title = SF_TITLES.ai;
+                    existingPanelTab.sfRoute = undefined;
+                    existingPanelTab.loading = false;
+                    existingPanelTab.failed = false;
+                    this.record(existingPanelTab);
+                    this.select(existingPanelTab.id);
+                    return;
+                }
+            }
+
+            let target: BrowserTab | undefined;
+            if (explicitTarget) {
+                const hasContent = !!(explicitTarget.frame || explicitTarget.iframe || explicitTarget.panel);
+                if (inPlace || explicitTarget !== this.active() || !hasContent) target = explicitTarget;
+            }
+            if (!target) {
+                const current = this.active();
+                if (current && !current.frame && !current.iframe && !current.panel) target = current;
+            }
+            // Same route already shown: select only, never reload the frame.
+            if (target && this.tabShowsRoute(target, routeKey, normalizedUrl)) {
+                this.select(target.id);
+                return;
+            }
+            // Reuse an existing tab for this route instead of duplicating it.
+            // Explicit in-place navigation (plain in-workspace link clicks,
+            // navigate-frame messages) converts the current/owner tab instead.
+            if (mayReuseExisting && !inPlace) {
+                const existing = this.findExistingInternalTab(normalizedUrl, routeKey, target);
+                if (existing) {
+                    this.select(existing.id);
+                    return;
+                }
+            }
+            if (!target) {
+                target = this.newTab();
+                if (!target) return;
+            }
             target.attempt++;
-            const title = SF_TITLES[route ?? this.routeKeyForUrl(url) ?? ""] ?? "Superfission";
+            const title = (routeKey !== null ? SF_TITLES[routeKey] : undefined) ?? "Superfission";
+            url = normalizedUrl;
             // AI chat gets a dedicated panel (the AIChat component itself)
             // instead of an embedded page, so no app chrome comes with it.
-            if ((route ?? this.routeKeyForUrl(url)) === "ai") {
+            if (routeKey === "ai") {
+                if (target.panel && !target.panel.isConnected) {
+                    try { this.element("[data-stage]").append(target.panel); } catch {}
+                }
                 const source = this.querySelector<HTMLElement>("[data-ai-source] > *");
-                if (source) {
+                if (source || target.panel) {
                     if (!target.panel) {
                         const panel = document.createElement("div");
                         panel.className = "workspace-ai-panel";
-                        if (!this.aiSourceMoved) {
+                        if (!this.aiSourceMoved && source) {
                             this.aiSourceMoved = true;
                             panel.append(source);
                         } else {
                             const existing = this.querySelector<HTMLElement>(".workspace-ai-panel > *");
-                            panel.append((existing ?? source).cloneNode(true) as HTMLElement);
+                            const cloneSource = existing ?? source;
+                            if (cloneSource) panel.append(cloneSource.cloneNode(true) as HTMLElement);
                         }
-                        target.panel = panel;
-                        this.element("[data-stage]").append(panel);
+                        if (panel.childNodes.length) {
+                            target.panel = panel;
+                            this.element("[data-stage]").append(panel);
+                        }
                     }
-                    const agentHost = target.panel.firstElementChild;
-                    // WeakMap registry, never a DOM property: same-origin
-                    // proxied page scripts must not reach the executor.
-                    if (agentHost) registerAgentExecutor(agentHost, (call, phase) => this.executeAgentTool(call, phase));
-                    target.url = url;
-                    target.title = title;
-                    target.sfRoute = undefined;
-                    target.loading = false;
-                    target.failed = false;
-                    this.record(target);
-                    this.select(target.id);
-                    return;
+                    if (target.panel) {
+                        const agentHost = target.panel.firstElementChild;
+                        // WeakMap registry, never a DOM property: same-origin
+                        // proxied page scripts must not reach the executor.
+                        if (agentHost) registerAgentExecutor(agentHost, (call, phase) => this.executeAgentTool(call, phase));
+                        target.url = url;
+                        target.title = title;
+                        target.sfRoute = undefined;
+                        target.loading = false;
+                        target.failed = false;
+                        this.record(target);
+                        this.select(target.id);
+                        return;
+                    }
                 }
+                // No AI source available: fall through to the embedded page.
+            }
+            if (target.panel) {
+                try { target.panel.remove(); } catch {}
+                target.panel = undefined;
+            }
+            if (target.frame) this.detachProxiedFrame(target);
+            if (target.blobUrl) {
+                try { URL.revokeObjectURL(target.blobUrl); } catch {}
+                target.blobUrl = undefined;
             }
             if (!target.iframe) {
                 const iframe = document.createElement("iframe");
                 iframe.title = title;
+                iframe.name = "superfission-embed";
                 iframe.referrerPolicy = "same-origin";
                 iframe.allowFullscreen = true;
                 target.iframe = iframe;
@@ -867,6 +1274,9 @@ export function defineBrowserWorkspace(): void {
                     if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
                 }, { signal });
                 this.element("[data-stage]").append(iframe);
+            } else {
+                target.iframe.referrerPolicy = "same-origin";
+                target.iframe.allowFullscreen = true;
             }
             target.url = url;
             target.title = title;
@@ -883,10 +1293,30 @@ export function defineBrowserWorkspace(): void {
             if (!tab.frame) {
                 if (!tab.iframe) return;
                 try {
+                    const frameHref = tab.iframe.contentWindow?.location.href;
+                    let changed = false;
+                    if (frameHref && frameHref !== "about:blank") {
+                        const parsed = new URL(frameHref);
+                        if (parsed.origin === window.location.origin) {
+                            if (parsed.hash === "#nebula-embed") parsed.hash = "";
+                            const clean = parsed.href;
+                            if (clean !== tab.url && (this.firstPartyInternal(clean) || this.ownAppUrl(clean))) {
+                                tab.url = clean;
+                                tab.sfRoute = undefined;
+                                changed = true;
+                                if (this.active() === tab && document.activeElement !== this.element("[data-address]")) {
+                                    this.element<HTMLInputElement>("[data-address]").value = this.sfDisplay(tab) ?? clean;
+                                }
+                            }
+                        }
+                    }
                     const title = tab.iframe.contentDocument?.title?.trim().slice(0, 200);
                     if (title && title !== tab.title) {
                         tab.title = title;
                         tab.iframe.title = `${title} — Superfission`;
+                        changed = true;
+                    }
+                    if (changed) {
                         this.renderTabs();
                         this.updateBookmark();
                         this.persist();
@@ -1328,6 +1758,26 @@ export function defineBrowserWorkspace(): void {
                         this.extensionRemoveCssInTab(tabId, css, frameId),
                     sendMessageToTab: async (tabId: number, message: unknown, frameId?: number, extId?: string): Promise<unknown> =>
                         this.extensionSendMessageToTab(tabId, message, frameId, extId),
+                    reloadTab: (tabId: number): void => {
+                        const resolved = this.extensionTabById(tabId);
+                        if (!resolved) return;
+                        try {
+                            if (resolved.tab.frame) resolved.tab.frame.reload();
+                            else resolved.tab.iframe?.contentWindow?.location.reload();
+                        } catch {}
+                    },
+                    showNotification: (extId: string, details: { id: string; title: string; message: string; iconUrl?: string }): void => {
+                        this.showExtensionNotification(extId, details);
+                    },
+                    listTabFrames: (tabId: number): Array<{ frameId: number; url: string; parentFrameId: number }> => {
+                        const resolved = this.extensionTabById(tabId);
+                        if (!resolved) return [];
+                        return this.enumerateFrames(resolved.tab).map((frame, index) => ({
+                            frameId: index,
+                            url: frame.url,
+                            parentFrameId: index === 0 ? -1 : 0,
+                        }));
+                    },
                 } as ConstructorParameters<typeof ExtensionHost>[0]);
                 if (!this.current(signal)) {
                     try { host.dispose(); } catch {}
@@ -1910,6 +2360,37 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
+        private showExtensionNotification(
+            extId: string,
+            details: { id: string; title: string; message: string; iconUrl?: string },
+        ): void {
+            const label = details.title && details.message
+                ? `${details.title}: ${details.message}`
+                : details.title || details.message || "Extension notification";
+            try {
+                const Notif = (window as unknown as { Notification?: typeof Notification }).Notification;
+                if (typeof Notif === "function") {
+                    if (Notif.permission === "granted") {
+                        const n = new Notif(details.title || "Extension", {
+                            body: details.message || "",
+                            icon: details.iconUrl,
+                        });
+                        n.onclick = () => {
+                            try { (this.extensionHost as any)?.dispatchNotificationEvent?.(extId, "clicked", details.id); } catch {}
+                        };
+                        n.onclose = () => {
+                            try { (this.extensionHost as any)?.dispatchNotificationEvent?.(extId, "closed", details.id, { byUser: true }); } catch {}
+                        };
+                        return;
+                    }
+                    if (Notif.permission === "default" && typeof Notif.requestPermission === "function") {
+                        void Notif.requestPermission().catch(() => {});
+                    }
+                }
+            } catch {}
+            this.status(label);
+        }
+
         private async renderExtensionToolbarButtons(): Promise<void> {
             try {
                 if (!this.isConnected) return;
@@ -1919,6 +2400,9 @@ export function defineBrowserWorkspace(): void {
                 const hostAny = this.extensionHost as unknown as {
                     listExtensions?: () => Promise<unknown[]>;
                     extensions?: () => Promise<unknown[]>;
+                    actionStateFor?: (extId: string, tabId?: number) => {
+                        title?: string; badgeText?: string; enabled?: boolean; isPageAction?: boolean; shown?: boolean;
+                    };
                 } | undefined;
                 if (hostAny && typeof hostAny.listExtensions === "function") {
                     records = await hostAny.listExtensions();
@@ -1929,6 +2413,7 @@ export function defineBrowserWorkspace(): void {
                     records = await listExtensions();
                 }
                 if (!this.isConnected || this.querySelector("[data-ext-actions]") !== slot) return;
+                const activeTabExtId = this.active()?.extId;
                 const fragment = document.createDocumentFragment();
                 for (const record of Array.isArray(records) ? records : []) {
                     const ext = (record ?? {}) as {
@@ -1937,7 +2422,10 @@ export function defineBrowserWorkspace(): void {
                     const extId = typeof ext.id === "string" && ext.id ? ext.id
                         : typeof ext.extId === "string" && ext.extId ? ext.extId : "";
                     if (!extId || ext.enabled === false) continue;
-                    const name = this.extensionDisplayName(extId, record);
+                    const state = typeof hostAny?.actionStateFor === "function"
+                        ? hostAny.actionStateFor(extId, activeTabExtId)
+                        : undefined;
+                    const name = (state?.title && state.title.trim()) || this.extensionDisplayName(extId, record);
                     this.extensionNames.set(extId, name);
                     const letterSource = name.replace(/^__MSG_/i, "").replace(/__$/, "").trim();
                     const button = document.createElement("button");
@@ -1945,9 +2433,16 @@ export function defineBrowserWorkspace(): void {
                     button.className = "workspace-icon-button workspace-ext-action";
                     button.dataset.action = "extension-action";
                     button.dataset.extId = extId;
-                    button.title = name;
-                    button.setAttribute("aria-label", name);
-                    button.textContent = (letterSource.slice(0, 1) || "?").toLocaleUpperCase();
+                    const badge = state?.badgeText ? ` [${state.badgeText}]` : "";
+                    button.title = `${name}${badge}`;
+                    button.setAttribute("aria-label", `${name}${badge}`);
+                    button.textContent = state?.badgeText
+                        ? `${(letterSource.slice(0, 1) || "?").toLocaleUpperCase()}·${state.badgeText.slice(0, 4)}`
+                        : (letterSource.slice(0, 1) || "?").toLocaleUpperCase();
+                    if (state?.enabled === false || (state?.isPageAction && state?.shown === false)) {
+                        button.disabled = true;
+                        button.style.opacity = "0.45";
+                    }
                     fragment.append(button);
                 }
                 slot.replaceChildren(fragment);
@@ -1980,6 +2475,234 @@ export function defineBrowserWorkspace(): void {
             } catch {}
             // Older hosts without dispatch: fall back to rendering the popup.
             void this.extensionOpenPopup(extId);
+        }
+
+        private async handleExtReloadMessage(extId?: string): Promise<void> {
+            try {
+                const hostAny = this.extensionHost as unknown as Record<string, unknown> | undefined;
+                const reloadFn = hostAny && typeof hostAny.reload === "function"
+                    ? hostAny.reload as (id?: string) => unknown : undefined;
+                if (reloadFn) {
+                    if (extId) {
+                        await reloadFn.call(hostAny, extId);
+                    } else {
+                        // The landed host reload() is per-extension; an un-scoped
+                        // reload request reloads every listed extension.
+                        let ids: string[] = [];
+                        try {
+                            let records: unknown;
+                            if (typeof hostAny?.listExtensions === "function") {
+                                records = await (hostAny.listExtensions as () => unknown).call(hostAny);
+                            } else if (typeof hostAny?.extensions === "function") {
+                                records = await (hostAny.extensions as () => unknown).call(hostAny);
+                            } else {
+                                const store = await import("./extensions/store");
+                                records = await store.listExtensions();
+                            }
+                            if (Array.isArray(records)) {
+                                ids = records.flatMap((record) => {
+                                    if (!record || typeof record !== "object") return [];
+                                    const entry = record as Record<string, unknown>;
+                                    const id = [entry.id, entry.extId].find(
+                                        (value): value is string => typeof value === "string" && !!value,
+                                    );
+                                    return id && entry.enabled !== false ? [id] : [];
+                                });
+                            }
+                        } catch {}
+                        if (ids.length) {
+                            for (const id of ids) {
+                                try { await reloadFn.call(hostAny, id); } catch {}
+                            }
+                        } else {
+                            // Spec-shaped fallback for hosts whose reload()
+                            // takes no argument (the landed host no-ops).
+                            try { await reloadFn.call(hostAny, undefined); } catch {}
+                        }
+                    }
+                }
+            } catch {} finally {
+                try { await this.renderExtensionToolbarButtons(); } catch {}
+            }
+        }
+
+        private tabBySourceWindow(source: Window | null): BrowserTab | undefined {
+            if (!source) return undefined;
+            for (const tab of this.tabs) {
+                try {
+                    if (tab.iframe?.contentWindow === source) return tab;
+                    for (const frame of this.enumerateFrames(tab)) {
+                        if (frame.window === source) return tab;
+                    }
+                } catch {}
+            }
+            return undefined;
+        }
+
+        private async tryOmniboxKeyword(
+            input: string,
+            target: BrowserTab,
+            depth: number,
+            opts?: { inPlace?: boolean; depth?: number; skipOmnibox?: boolean },
+        ): Promise<boolean> {
+            try {
+                const hostAny = this.extensionHost as unknown as Record<string, unknown> | undefined;
+                if (!hostAny) return false;
+                let keywords: unknown;
+                if (typeof hostAny.omniboxKeywords === "function") {
+                    keywords = (hostAny.omniboxKeywords as () => unknown).call(hostAny);
+                } else if (typeof hostAny.listOmniboxKeywords === "function") {
+                    keywords = (hostAny.listOmniboxKeywords as () => unknown).call(hostAny);
+                } else if (Array.isArray(hostAny.omniboxKeywords)) {
+                    keywords = hostAny.omniboxKeywords;
+                } else return false;
+                const list = await keywords;
+                if (!Array.isArray(list)) return false;
+                const trimmed = input.trim();
+                if (!trimmed) return false;
+                const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+                if (!match) return false;
+                const first = match[1].toLowerCase();
+                // Hosts report keywords either as plain strings or as
+                // { extId, keyword } records (the landed host does latter).
+                const found = list.flatMap((entry) => {
+                    if (typeof entry === "string") return entry.trim() ? [{ keyword: entry.trim(), extId: undefined as string | undefined }] : [];
+                    if (!entry || typeof entry !== "object") return [];
+                    const record = entry as Record<string, unknown>;
+                    const keyword = [record.keyword, record.name, record.text]
+                        .find((value): value is string => typeof value === "string" && !!value.trim());
+                    if (!keyword) return [];
+                    const extId = [record.extId, record.extensionId, record.id]
+                        .find((value): value is string => typeof value === "string" && !!value);
+                    return [{ keyword: keyword.trim(), extId }];
+                }).find((entry) => entry.keyword.toLowerCase() === first);
+                if (!found) return false;
+                const canonical = found.keyword;
+                const rest = (match[2] ?? "").trim();
+                try {
+                    const dispatchEntered = hostAny.dispatchOmniboxEntered;
+                    if (typeof dispatchEntered === "function") {
+                        const result = (dispatchEntered as (...args: unknown[]) => unknown).call(
+                            hostAny, canonical, rest, this.extensionTabInfo(target, this.tabs.indexOf(target)),
+                        );
+                        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+                            await Promise.resolve(result as PromiseLike<unknown>).catch(() => {});
+                        }
+                    } else if (typeof hostAny.dispatchOmnibox === "function" && found.extId) {
+                        const result = (hostAny.dispatchOmnibox as (...args: unknown[]) => unknown).call(
+                            hostAny, found.extId, "onInputEntered", rest, "currentTab",
+                        );
+                        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+                            await Promise.resolve(result as PromiseLike<unknown>).catch(() => {});
+                        }
+                    }
+                } catch {}
+                if (rest) {
+                    await this.navigate(rest, target, { ...opts, depth: depth + 1, skipOmnibox: true });
+                } else {
+                    this.status(`Entered ${canonical} mode. Type to search.`);
+                }
+                return true;
+            } catch {
+                return false;
+            }
+        }
+
+        private shortcutMatchesEvent(shortcut: string, event: KeyboardEvent): boolean {
+            try {
+                const parts = shortcut.split("+").map((part) => part.trim()).filter(Boolean);
+                if (!parts.length || parts.length > 6) return false;
+                let needCtrl = false;
+                let needMacCtrl = false;
+                let needAlt = false;
+                let needShift = false;
+                let needMeta = false;
+                for (const mod of parts.slice(0, -1)) {
+                    const name = mod.toLowerCase();
+                    if (name === "ctrl" || name === "control") needCtrl = true;
+                    else if (name === "macctrl") needMacCtrl = true;
+                    else if (name === "alt" || name === "option") needAlt = true;
+                    else if (name === "shift") needShift = true;
+                    else if (name === "meta" || name === "command" || name === "cmd" || name === "super" || name === "win") needMeta = true;
+                    else return false;
+                }
+                if (needCtrl && !event.ctrlKey) return false;
+                if (needMacCtrl && !(event.ctrlKey || event.metaKey)) return false;
+                if (needAlt && !event.altKey) return false;
+                if (needShift && !event.shiftKey) return false;
+                if (needMeta && !event.metaKey) return false;
+                if (!needCtrl && !needMacCtrl && event.ctrlKey) return false;
+                if (!needMeta && !needMacCtrl && event.metaKey) return false;
+                if (!needAlt && event.altKey) return false;
+                const token = parts[parts.length - 1].toLowerCase();
+                const rawKey = event.key ?? "";
+                if (token === "space") return rawKey === " " || rawKey.toLowerCase() === "spacebar" || rawKey.toLowerCase() === "space";
+                if (token === "plus") return rawKey === "+";
+                return rawKey.toLowerCase() === token;
+            } catch {
+                return false;
+            }
+        }
+
+        private dispatchExtensionCommand(extId: string, name: string): void {
+            try {
+                if (!extId || !name) return;
+                if (name === "_execute_action" || name === "_execute_browser_action") {
+                    this.handleExtensionToolbarAction(extId);
+                    return;
+                }
+                const hostAny = this.extensionHost as unknown as Record<string, unknown> | undefined;
+                const dispatch = hostAny?.dispatchCommand;
+                if (typeof dispatch !== "function") return;
+                const activeTab = this.active();
+                const info = activeTab ? this.extensionTabInfo(activeTab, this.tabs.indexOf(activeTab)) : undefined;
+                const result = (dispatch as (...args: unknown[]) => unknown).call(hostAny, extId, name, info);
+                if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+                    void Promise.resolve(result as PromiseLike<unknown>).catch(() => {});
+                }
+            } catch {}
+        }
+
+        private tryExtensionCommandShortcut(event: KeyboardEvent): boolean {
+            try {
+                if (!this.extensionHostReady || !this.extensionHost) return false;
+                const hostAny = this.extensionHost as unknown as Record<string, unknown>;
+                const listFn = [hostAny.extensionCommands, hostAny.listExtensionCommands, hostAny.listCommands, hostAny.getExtensionCommands]
+                    .find((fn) => typeof fn === "function") as ((() => unknown) | undefined);
+                if (!listFn) return false;
+                const handle = (list: unknown): boolean => {
+                    try {
+                        if (!Array.isArray(list)) return false;
+                        for (const entry of list) {
+                            if (!entry || typeof entry !== "object") continue;
+                            const record = entry as Record<string, unknown>;
+                            const extId = [record.extId, record.extensionId, record.id]
+                                .find((value): value is string => typeof value === "string" && !!value);
+                            const name = [record.name, record.command, record.commandName]
+                                .find((value): value is string => typeof value === "string" && !!value);
+                            const shortcut = [record.shortcut, record.keyBinding, record.keybinding, record.keys]
+                                .find((value): value is string => typeof value === "string" && !!value);
+                            if (!extId || !name || !shortcut) continue;
+                            if (this.shortcutMatchesEvent(shortcut, event)) {
+                                this.dispatchExtensionCommand(extId, name);
+                                return true;
+                            }
+                        }
+                        return false;
+                    } catch {
+                        return false;
+                    }
+                };
+                const result = listFn.call(hostAny);
+                if (Array.isArray(result)) return handle(result);
+                if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+                    void Promise.resolve(result as PromiseLike<unknown>).then((list) => { try { handle(list); } catch {} }).catch(() => {});
+                    return false;
+                }
+                return false;
+            } catch {
+                return false;
+            }
         }
 
         private openBlobTab(blobUrl: string, title: string, extId: string): BrowserTab | undefined {
@@ -2459,19 +3182,78 @@ export function defineBrowserWorkspace(): void {
         }
 
         private openWorkspaceTab(destination: string): void {
+            try {
+                const internal = this.internalRouteForDestination(destination);
+                if (internal) {
+                    const existing = this.findExistingInternalTab(internal.url, internal.route);
+                    if (existing) {
+                        this.select(existing.id);
+                        return;
+                    }
+                }
+            } catch {}
             const tab = this.newTab() ?? this.active();
             if (tab) void this.navigate(destination, tab);
         }
 
         private handleLinkClick(event: MouseEvent): void {
-            const target = event.target as Element | null;
-            const anchor = target?.closest?.<HTMLAnchorElement>("a[href]");
-            if (!anchor || !this.contains(anchor) || anchor.hasAttribute("download")) return;
-            const dest = browserLinkDestination(anchor.href, window.location.origin);
-            if (!dest) return;
-            event.preventDefault();
-            event.stopPropagation();
-            this.openWorkspaceTab(dest);
+            try {
+                if (event.defaultPrevented) return;
+                const target = event.target as Element | null;
+                const anchor = target?.closest?.<HTMLAnchorElement>("a[href]");
+                if (!anchor || !this.contains(anchor) || anchor.hasAttribute("download")) return;
+                const href = anchor.href;
+                if (!href) return;
+                let dest = browserLinkDestination(href, window.location.origin);
+                let internalDest = false;
+                if (!dest) {
+                    // Same-origin first-party app links (settings subpages,
+                    // home, catalog, …) in panel/toolbar DOM: intercept them
+                    // too instead of falling through to a top-level reload.
+                    // Links inside internal tab iframes do not bubble here;
+                    // those are handled in-frame (browserLinks/Layout).
+                    let parsed: URL;
+                    try { parsed = new URL(href); } catch { return; }
+                    if (parsed.origin !== window.location.origin) return;
+                    try {
+                        const current = new URL(window.location.href);
+                        current.hash = "";
+                        const destNoHash = new URL(parsed.href);
+                        destNoHash.hash = "";
+                        if (destNoHash.href === current.href && parsed.hash) return;
+                    } catch {}
+                    if (!(this.firstPartyInternal(parsed.href) || this.ownAppUrl(parsed.href) || this.isBrowserPath(parsed.href))) return;
+                    dest = parsed.href;
+                    internalDest = true;
+                } else {
+                    internalDest = this.isInternalDestination(dest);
+                }
+                event.preventDefault();
+                event.stopPropagation();
+                try {
+                    const menu = this.querySelector<HTMLDetailsElement>(".workspace-menu[open]");
+                    if (menu) menu.open = false;
+                } catch {}
+                const newTabIntent = (!!anchor.target && anchor.target.toLowerCase() === "_blank")
+                    || event.ctrlKey || event.metaKey || event.shiftKey
+                    || (typeof event.button === "number" && event.button !== 0);
+                if (newTabIntent) {
+                    this.openWorkspaceTab(dest);
+                    return;
+                }
+                if (internalDest) {
+                    const activeTab = this.active();
+                    // Never convert the AI panel tab in place (that would
+                    // destroy chat state); navigate() reuse/creation handles
+                    // it. Plain internal clicks otherwise navigate the
+                    // current tab internally.
+                    void this.navigate(dest, activeTab, activeTab?.panel ? undefined : { inPlace: true });
+                    return;
+                }
+                this.openWorkspaceTab(dest);
+            } catch {
+                // Link interception failures must not break the workspace.
+            }
         }
 
         private handleClick(event: MouseEvent): void {

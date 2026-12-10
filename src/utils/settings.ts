@@ -76,7 +76,10 @@ const tab = {
             }
             case "reset": {
                 await defaultStore.setVal(SettingsVals.tab.cloak, "default");
-                window.location.reload();
+                document.title = "Superfission";
+                fElem.href = "/favicon.svg";
+                try { localStorage.removeItem("superfission-cloak-seen"); } catch {}
+                return;
             }
             default: {
                 return;

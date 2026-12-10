@@ -18,16 +18,16 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
   <HeaderButton text="Browser" route={`/${lang}/browser/`}>
     <Icon name="ph:browser" class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color" />
   </HeaderButton>
-  <HeaderButton text="AI Chat" route={sfDestUrl(lang, 'ai')} reload>
+  <HeaderButton text="AI Chat" route={sfDestUrl(lang, 'ai')}>
     <Icon name="ph:chat-circle-dots" class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color" />
   </HeaderButton>
-  <HeaderButton text={t("header.games")} route={sfDestUrl(lang, 'games')} reload>
+  <HeaderButton text={t("header.games")} route={sfDestUrl(lang, 'games')}>
     <Icon
       name="ph:cube"
       class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color md:h-6 md:w-6"
     />
   </HeaderButton>
-  <HeaderButton text="Extensions" route={sfDestUrl(lang, 'extensions')} reload>
+  <HeaderButton text="Extensions" route={sfDestUrl(lang, 'extensions')}>
     <Icon
       name="ph:puzzle-piece"
       class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color md:h-6 md:w-6"
@@ -35,7 +35,7 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
   </HeaderButton>
   <HeaderButton
     text={t("header.settings")}
-    route={`/${lang}/settings/appearance/`}
+    route={sfDestUrl(lang, 'settings')}
   >
     <Icon
       name="ph:wrench-fill"
@@ -43,14 +43,14 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
     />
   </HeaderButton>
   {MARKETPLACE_ENABLED &&
-    <HeaderButton text={t("header.catalog")} route={sfDestUrl(lang, 'catalog')} reload>
+    <HeaderButton text={t("header.catalog")} route={sfDestUrl(lang, 'catalog')}>
         <Icon
             name="ph:shopping-bag-open-fill"
         class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color md:h-6 md:w-6"
         />
     </HeaderButton>
   }
-  <HeaderButton text={t("header.morelinks")} route={browserDestUrl(lang, "https://discord.gg/g6aHY2Ufhx")} target="_blank" rel="noopener noreferrer" reload>
+  <HeaderButton text={t("header.morelinks")} route={browserDestUrl(lang, "https://discord.gg/g6aHY2Ufhx")}>
     <Icon
       name="ph:link-bold"
       class="h-6 w-6 text-text-color transition duration-500 group-hover:text-text-hover-color md:h-6 md:w-6"

@@ -468,20 +468,58 @@ export function backgroundShimSource(
       },
       getBytesInUse: function () {
         var split = takeCallback(Array.prototype.slice.call(arguments));
-        return invoke(Promise.resolve(0), split.callback);
+        var keysArg = split.args.length ? split.args[0] : null;
+        var promise = request('storage', { area: area, op: 'getBytesInUse', keys: keysArg }).then(
+          function (value) { return typeof value === 'number' ? value : Number(value || 0); },
+          function () { return 0; }
+        );
+        return invoke(promise, split.callback);
       },
       onChanged: changed.event
     };
   }
+  var managedChanged = createEvent();
+  storageChangedEvents.managed = managedChanged;
   var storage = {
     local: createStorageArea('local'),
     session: createStorageArea('session'),
     sync: createStorageArea('sync'),
+    managed: {
+      get: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        var keysArg = split.args.length ? split.args[0] : null;
+        var promise = request('storage', { area: 'managed', op: 'get', key: keysArg, keys: keysArg }).then(
+          function (res) { return normalizeGetResult(res, keysArg); },
+          function () { return normalizeGetResult({}, keysArg); }
+        );
+        return invoke(promise, split.callback);
+      },
+      getBytesInUse: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        return invoke(Promise.resolve(0), split.callback);
+      },
+      set: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        return dualReject(new Error('storage.managed is read-only'), split.callback);
+      },
+      remove: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        return dualReject(new Error('storage.managed is read-only'), split.callback);
+      },
+      clear: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        return dualReject(new Error('storage.managed is read-only'), split.callback);
+      },
+      onChanged: managedChanged.event
+    },
     onChanged: storageOnChanged.event
   };
   storage.session.setAccessLevel = function () {
     var split = takeCallback(Array.prototype.slice.call(arguments));
-    return invoke(Promise.resolve(undefined), split.callback);
+    var details = isObject(split.args[0]) ? split.args[0] : {};
+    var level = typeof details.accessLevel === 'string' ? details.accessLevel : (typeof split.args[0] === 'string' ? split.args[0] : 'TRUSTED_CONTEXTS');
+    var promise = request('storage', { area: 'session', op: 'setAccessLevel', accessLevel: level, details: details }).then(voidValue);
+    return invoke(promise, split.callback);
   };
 
   var portCounter = 0;
@@ -966,7 +1004,14 @@ export function backgroundShimSource(
     sendMessage: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
       var payload = { op: 'sendMessage', message: split.args[0] };
-      if (isObject(split.args[1])) payload.options = split.args[1];
+      if (typeof split.args[0] === 'string' && split.args.length >= 2) {
+        payload.targetExtId = split.args[0];
+        payload.extensionId = split.args[0];
+        payload.message = split.args[1];
+        if (isObject(split.args[2])) payload.options = split.args[2];
+      } else if (isObject(split.args[1])) {
+        payload.options = split.args[1];
+      }
       var promise = request('runtime-message', payload).then(unwrapResponse);
       return invoke(promise, split.callback);
     }
@@ -1036,36 +1081,54 @@ export function backgroundShimSource(
         var details = normalizeDetails(split.args[0]);
         badgeTextCache[cacheKey(details)] =
           details.text === null || details.text === undefined ? '' : details.text;
-        return invoke(Promise.resolve(undefined), split.callback);
+        var promise = request('action', payloadFor('setBadgeText', details)).then(voidValue);
+        return invoke(promise, split.callback);
       },
       getBadgeText: function () {
         var split = takeCallback(Array.prototype.slice.call(arguments));
         var details = normalizeDetails(split.args[0]);
-        return invoke(Promise.resolve(cachedValue(badgeTextCache, details)), split.callback);
+        var fallback = cachedValue(badgeTextCache, details);
+        var promise = request('action', payloadFor('getBadgeText', details)).then(
+          function (value) { return typeof value === 'string' ? value : fallback; },
+          function () { return fallback; }
+        );
+        return invoke(promise, split.callback);
       },
       setBadgeBackgroundColor: function () {
         var split = takeCallback(Array.prototype.slice.call(arguments));
         var details = normalizeDetails(split.args[0]);
         badgeBgCache[cacheKey(details)] =
           details.color === null || details.color === undefined ? '' : details.color;
-        return invoke(Promise.resolve(undefined), split.callback);
+        var promise = request('action', payloadFor('setBadgeBackgroundColor', details)).then(voidValue);
+        return invoke(promise, split.callback);
       },
       getBadgeBackgroundColor: function () {
         var split = takeCallback(Array.prototype.slice.call(arguments));
         var details = normalizeDetails(split.args[0]);
-        return invoke(Promise.resolve(cachedValue(badgeBgCache, details)), split.callback);
+        var fallback = cachedValue(badgeBgCache, details);
+        var promise = request('action', payloadFor('getBadgeBackgroundColor', details)).then(
+          function (value) { return value !== undefined ? value : fallback; },
+          function () { return fallback; }
+        );
+        return invoke(promise, split.callback);
       },
       setBadgeTextColor: function () {
         var split = takeCallback(Array.prototype.slice.call(arguments));
         var details = normalizeDetails(split.args[0]);
         badgeTextColorCache[cacheKey(details)] =
           details.color === null || details.color === undefined ? '' : details.color;
-        return invoke(Promise.resolve(undefined), split.callback);
+        var promise = request('action', payloadFor('setBadgeTextColor', details)).then(voidValue);
+        return invoke(promise, split.callback);
       },
       getBadgeTextColor: function () {
         var split = takeCallback(Array.prototype.slice.call(arguments));
         var details = normalizeDetails(split.args[0]);
-        return invoke(Promise.resolve(cachedValue(badgeTextColorCache, details)), split.callback);
+        var fallback = cachedValue(badgeTextColorCache, details);
+        var promise = request('action', payloadFor('getBadgeTextColor', details)).then(
+          function (value) { return value !== undefined ? value : fallback; },
+          function () { return fallback; }
+        );
+        return invoke(promise, split.callback);
       },
       enable: function () {
         var split = takeCallback(Array.prototype.slice.call(arguments));
@@ -1102,20 +1165,24 @@ export function backgroundShimSource(
         var split = takeCallback(Array.prototype.slice.call(arguments));
         var details = normalizeDetails(split.args[0]);
         shownCache[cacheKey(details)] = true;
-        return invoke(Promise.resolve(undefined), split.callback);
+        return forwardSwallow('show', details, split.callback);
       };
       ns.hide = function () {
         var split = takeCallback(Array.prototype.slice.call(arguments));
         var details = normalizeDetails(split.args[0]);
         shownCache[cacheKey(details)] = false;
-        return invoke(Promise.resolve(undefined), split.callback);
+        return forwardSwallow('hide', details, split.callback);
       };
       ns.isShown = function () {
         var split = takeCallback(Array.prototype.slice.call(arguments));
         var details = normalizeDetails(split.args[0]);
         var key = cacheKey(details);
-        var value = hasOwn(shownCache, key) ? shownCache[key] : false;
-        return invoke(Promise.resolve(value), split.callback);
+        var fallback = hasOwn(shownCache, key) ? shownCache[key] : false;
+        var promise = request('action', payloadFor('isShown', details)).then(
+          function (value) { return typeof value === 'boolean' ? value : fallback; },
+          function () { return fallback; }
+        );
+        return invoke(promise, split.callback);
       };
     }
     return ns;
@@ -1195,23 +1262,32 @@ export function backgroundShimSource(
     },
     duplicate: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return dualReject(new Error('unsupported-api: tabs.duplicate'), split.callback);
+      var promise = request('tabs', { op: 'duplicate', tabId: split.args[0] });
+      return invoke(promise, split.callback);
     },
     reload: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var tabId = typeof split.args[0] === 'number' ? split.args[0] : undefined;
+      var reloadProperties = isObject(split.args[1]) ? split.args[1] : (isObject(split.args[0]) ? split.args[0] : {});
+      var promise = request('tabs', { op: 'reload', tabId: tabId, reloadProperties: reloadProperties }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     discard: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var promise = request('tabs', { op: 'discard', tabId: split.args[0] });
+      return invoke(promise, split.callback);
     },
     highlight: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var highlightInfo = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('tabs', { op: 'highlight', highlightInfo: highlightInfo });
+      return invoke(promise, split.callback);
     },
     move: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var moveProperties = isObject(split.args[1]) ? split.args[1] : {};
+      var promise = request('tabs', { op: 'move', tabIds: split.args[0], moveProperties: moveProperties });
+      return invoke(promise, split.callback);
     },
     captureVisibleTab: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
@@ -1556,6 +1632,8 @@ export function backgroundShimSource(
   var contextMenuItems = {};
   var contextMenuOrder = [];
   var contextMenuCounter = 0;
+  var contextMenusOnClicked = createEvent();
+  var contextMenusOnShown = createEvent();
   var contextMenus = {
     create: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
@@ -1567,6 +1645,7 @@ export function backgroundShimSource(
       item.id = id;
       if (!hasOwn(contextMenuItems, id)) contextMenuOrder.push(id);
       contextMenuItems[id] = item;
+      request('context-menus', { op: 'create', createProperties: item, id: id }).catch(function () {});
       return invoke(Promise.resolve(id), split.callback);
     },
     update: function () {
@@ -1582,6 +1661,7 @@ export function backgroundShimSource(
           contextMenuItems[id][key] = props[key];
         });
         contextMenuItems[id].id = id;
+        request('context-menus', { op: 'update', id: id, updateProperties: props }).catch(function () {});
       }
       return invoke(Promise.resolve(undefined), split.callback);
     },
@@ -1594,12 +1674,16 @@ export function backgroundShimSource(
           return entry !== id;
         });
       }
+      if (typeof id === 'string' && id) {
+        request('context-menus', { op: 'remove', id: id }).catch(function () {});
+      }
       return invoke(Promise.resolve(undefined), split.callback);
     },
     removeAll: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
       contextMenuItems = {};
       contextMenuOrder = [];
+      request('context-menus', { op: 'removeAll' }).catch(function () {});
       return invoke(Promise.resolve(undefined), split.callback);
     },
     getAll: function () {
@@ -1610,8 +1694,8 @@ export function backgroundShimSource(
       });
       return invoke(Promise.resolve(items), split.callback);
     },
-    onClicked: createEvent().event,
-    onShown: createEvent().event
+    onClicked: contextMenusOnClicked.event,
+    onShown: contextMenusOnShown.event
   };
 
   var commandsList = null;
@@ -1651,8 +1735,9 @@ export function backgroundShimSource(
     if (!commandsList) commandsList = buildCommandsList();
     return commandsList;
   }
+  var commandsOnCommand = createEvent();
   var commands = {
-    onCommand: createEvent().event,
+    onCommand: commandsOnCommand.event,
     getAll: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
       return invoke(Promise.resolve(deepClone(currentCommands()) || []), split.callback);
@@ -1699,122 +1784,186 @@ export function backgroundShimSource(
   };
 
   var notificationCounter = 0;
+  var notificationsOnClosed = createEvent();
+  var notificationsOnClicked = createEvent();
+  var notificationsOnButtonClicked = createEvent();
+  var notificationsOnShowSettings = createEvent();
   var notifications = {
     create: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
       var id = '';
+      var options = {};
       if (typeof split.args[0] === 'string') {
         id = split.args[0];
+        if (isObject(split.args[1])) options = split.args[1];
       } else {
         notificationCounter += 1;
         id = 'notification-' + String(notificationCounter);
+        if (isObject(split.args[0])) options = split.args[0];
       }
-      return invoke(Promise.resolve(id), split.callback);
+      var promise = request('notifications', { op: 'create', notificationId: id, id: id, options: options }).then(
+        function (res) { return typeof res === 'string' && res ? res : id; },
+        function () { return id; }
+      );
+      return invoke(promise, split.callback);
     },
     update: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(true), split.callback);
+      var id = typeof split.args[0] === 'string' ? split.args[0] : '';
+      var options = isObject(split.args[1]) ? split.args[1] : {};
+      var promise = request('notifications', { op: 'update', notificationId: id, id: id, options: options }).then(
+        function (res) { return !!res; },
+        function () { return true; }
+      );
+      return invoke(promise, split.callback);
     },
     clear: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(true), split.callback);
+      var id = typeof split.args[0] === 'string' ? split.args[0] : '';
+      var promise = request('notifications', { op: 'clear', notificationId: id, id: id }).then(
+        function (res) { return !!res; },
+        function () { return true; }
+      );
+      return invoke(promise, split.callback);
     },
     getAll: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve({}), split.callback);
+      var promise = request('notifications', { op: 'getAll' }).then(
+        function (res) { return isObject(res) ? res : {}; },
+        function () { return {}; }
+      );
+      return invoke(promise, split.callback);
     },
     getPermissionLevel: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve('granted'), split.callback);
+      var promise = request('notifications', { op: 'getPermissionLevel' }).then(
+        function (res) { return typeof res === 'string' ? res : 'granted'; },
+        function () { return 'granted'; }
+      );
+      return invoke(promise, split.callback);
     },
-    onClosed: createEvent().event,
-    onClicked: createEvent().event,
-    onButtonClicked: createEvent().event,
-    onShowSettings: createEvent().event
+    onClosed: notificationsOnClosed.event,
+    onClicked: notificationsOnClicked.event,
+    onButtonClicked: notificationsOnButtonClicked.event,
+    onShowSettings: notificationsOnShowSettings.event
   };
 
+  var cookiesOnChanged = createEvent();
+  var downloadsOnCreated = createEvent();
+  var downloadsOnChanged = createEvent();
+  var downloadsOnErased = createEvent();
+  var historyOnVisited = createEvent();
+  var historyOnVisitRemoved = createEvent();
+  var bookmarksOnCreated = createEvent();
+  var bookmarksOnChanged = createEvent();
+  var bookmarksOnRemoved = createEvent();
+  var bookmarksOnMoved = createEvent();
+
+  // cookies/downloads/history/bookmarks forward to the host jar
+  // (kind cookies/downloads/history/bookmarks). Host event delivery
+  // to the on* listeners below is not wired in v1; they stay local.
   var cookies = {
     get: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(null), split.callback);
+      var promise = request('cookies', { op: 'get', details: isObject(split.args[0]) ? split.args[0] : {} });
+      return invoke(promise, split.callback);
     },
     getAll: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var promise = request('cookies', { op: 'getAll', details: isObject(split.args[0]) ? split.args[0] : {} });
+      return invoke(promise, split.callback);
     },
     set: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      var details = split.args[0];
-      return invoke(Promise.resolve(details), split.callback);
+      var promise = request('cookies', { op: 'set', details: isObject(split.args[0]) ? split.args[0] : {} });
+      return invoke(promise, split.callback);
     },
     getAllCookieStores: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([{ id: '0' }]), split.callback);
+      var promise = request('cookies', { op: 'getAllCookieStores' });
+      return invoke(promise, split.callback);
     },
     remove: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(null), split.callback);
+      var promise = request('cookies', { op: 'remove', details: isObject(split.args[0]) ? split.args[0] : {} });
+      return invoke(promise, split.callback);
     },
-    onChanged: createEvent().event
+    onChanged: cookiesOnChanged.event
   };
 
   var downloads = {
     download: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(1), split.callback);
+      var promise = request('downloads', { op: 'download', options: isObject(split.args[0]) ? split.args[0] : {} });
+      return invoke(promise, split.callback);
     },
     search: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var query = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('downloads', { op: 'search', query: query, details: query });
+      return invoke(promise, split.callback);
     },
     pause: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var promise = request('downloads', { op: 'pause', id: split.args[0] }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     resume: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var promise = request('downloads', { op: 'resume', id: split.args[0] }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     cancel: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var promise = request('downloads', { op: 'cancel', id: split.args[0] }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     erase: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var query = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('downloads', { op: 'erase', query: query, details: query });
+      return invoke(promise, split.callback);
     },
     removeFile: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var promise = request('downloads', { op: 'removeFile', id: split.args[0] }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     show: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var promise = request('downloads', { op: 'show', id: split.args[0] }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     showDefaultFolder: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var promise = request('downloads', { op: 'showDefaultFolder' }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     open: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var promise = request('downloads', { op: 'open', id: split.args[0] }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     setShelfEnabled: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var promise = request('downloads', { op: 'setShelfEnabled', enabled: split.args[0] }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     setUiOptions: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var promise = request('downloads', { op: 'setUiOptions', options: isObject(split.args[0]) ? split.args[0] : {} }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     getFileIcon: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(''), split.callback);
+      var promise = request('downloads', { op: 'getFileIcon', id: split.args[0], options: isObject(split.args[1]) ? split.args[1] : {} });
+      return invoke(promise, split.callback);
     },
-    onCreated: createEvent().event,
-    onChanged: createEvent().event,
+    onCreated: downloadsOnCreated.event,
+    onChanged: downloadsOnChanged.event,
     onDetermined: createEvent().event,
-    onErased: createEvent().event,
+    onDeterminingFilename: createEvent().event,
+    onErased: downloadsOnErased.event,
     onMoved: createEvent().event,
     onStarted: createEvent().event,
     onPaused: createEvent().event,
@@ -1827,86 +1976,99 @@ export function backgroundShimSource(
   var history = {
     search: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var query = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('history', { op: 'search', query: query, details: query });
+      return invoke(promise, split.callback);
     },
     getVisits: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var details = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('history', { op: 'getVisits', details: details, url: details.url });
+      return invoke(promise, split.callback);
     },
     deleteUrl: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var details = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('history', { op: 'deleteUrl', details: details, url: details.url }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     deleteRange: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var details = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('history', { op: 'deleteRange', details: details }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     addUrl: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var details = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('history', { op: 'addUrl', details: details, url: details.url }).then(voidValue);
+      return invoke(promise, split.callback);
     },
-    onVisited: createEvent().event,
-    onVisitRemoved: createEvent().event
+    onVisited: historyOnVisited.event,
+    onVisitRemoved: historyOnVisitRemoved.event
   };
 
   var bookmarks = {
     getTree: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([{ id: '0', title: '', children: [] }]), split.callback);
+      var promise = request('bookmarks', { op: 'getTree' });
+      return invoke(promise, split.callback);
     },
     get: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var promise = request('bookmarks', { op: 'get', id: split.args[0], ids: split.args[0] });
+      return invoke(promise, split.callback);
     },
     getRecent: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var promise = request('bookmarks', { op: 'getRecent', n: split.args[0], number: split.args[0] });
+      return invoke(promise, split.callback);
     },
     getSubTree: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var promise = request('bookmarks', { op: 'getSubTree', id: split.args[0], ids: split.args[0] });
+      return invoke(promise, split.callback);
     },
     getChildren: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var promise = request('bookmarks', { op: 'getChildren', id: split.args[0] });
+      return invoke(promise, split.callback);
     },
     search: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var promise = request('bookmarks', { op: 'search', query: split.args[0] });
+      return invoke(promise, split.callback);
     },
     create: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      var details = isObject(split.args[0]) ? split.args[0] : {};
-      var result = {
-        id: '1',
-        parentId: typeof details.parentId === 'string' ? details.parentId : '0',
-        title: typeof details.title === 'string' ? details.title : '',
-        dateAdded: Date.now()
-      };
-      if (typeof details.url === 'string') result.url = details.url;
-      if (typeof details.index === 'number') result.index = details.index;
-      if (typeof details.type === 'string') result.type = details.type;
-      return invoke(Promise.resolve(result), split.callback);
+      var promise = request('bookmarks', { op: 'create', details: isObject(split.args[0]) ? split.args[0] : {} });
+      return invoke(promise, split.callback);
     },
     update: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var promise = request('bookmarks', { op: 'update', id: split.args[0], changes: isObject(split.args[1]) ? split.args[1] : {}, details: isObject(split.args[1]) ? split.args[1] : {} });
+      return invoke(promise, split.callback);
     },
     move: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var destination = isObject(split.args[1]) ? split.args[1] : {};
+      var promise = request('bookmarks', { op: 'move', id: split.args[0], destination: destination, details: destination });
+      return invoke(promise, split.callback);
     },
     remove: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var promise = request('bookmarks', { op: 'remove', id: split.args[0] }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     removeTree: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var promise = request('bookmarks', { op: 'removeTree', id: split.args[0] }).then(voidValue);
+      return invoke(promise, split.callback);
     },
-    onCreated: createEvent().event,
-    onChanged: createEvent().event,
-    onRemoved: createEvent().event,
+    onCreated: bookmarksOnCreated.event,
+    onChanged: bookmarksOnChanged.event,
+    onRemoved: bookmarksOnRemoved.event,
+    onMoved: bookmarksOnMoved.event,
     onChildrenReordered: createEvent().event,
     onImportEnded: createEvent().event,
     onImportBegan: createEvent().event
@@ -1968,35 +2130,60 @@ export function backgroundShimSource(
     },
     updateDynamicRules: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var options = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('declarative-net-request', { op: 'updateDynamicRules', options: options, addRules: options.addRules, removeRuleIds: options.removeRuleIds }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     updateSessionRules: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var options = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('declarative-net-request', { op: 'updateSessionRules', options: options, addRules: options.addRules, removeRuleIds: options.removeRuleIds }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     getDynamicRules: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var promise = request('declarative-net-request', { op: 'getDynamicRules' }).then(
+        function (res) { return Array.isArray(res) ? res : []; },
+        function () { return []; }
+      );
+      return invoke(promise, split.callback);
     },
     getSessionRules: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var promise = request('declarative-net-request', { op: 'getSessionRules' }).then(
+        function (res) { return Array.isArray(res) ? res : []; },
+        function () { return []; }
+      );
+      return invoke(promise, split.callback);
     },
     updateEnabledRulesets: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var options = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('declarative-net-request', { op: 'updateEnabledRulesets', options: options, enableRulesetIds: options.enableRulesetIds, disableRulesetIds: options.disableRulesetIds }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     getEnabledRulesets: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var promise = request('declarative-net-request', { op: 'getEnabledRulesets' }).then(
+        function (res) { return Array.isArray(res) ? res : []; },
+        function () { return []; }
+      );
+      return invoke(promise, split.callback);
     },
     setExtensionActionOptions: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var options = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('declarative-net-request', { op: 'setExtensionActionOptions', options: options }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     getMatchedRules: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve({ rulesMatchedInfo: [] }), split.callback);
+      var options = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('declarative-net-request', { op: 'getMatchedRules', options: options }).then(
+        function (res) { return isObject(res) ? res : { rulesMatchedInfo: [] }; },
+        function () { return { rulesMatchedInfo: [] }; }
+      );
+      return invoke(promise, split.callback);
     },
     isRequestMethodSupported: function (method) {
       var split = takeCallback(Array.prototype.slice.call(arguments));
@@ -2037,38 +2224,69 @@ export function backgroundShimSource(
   var sidePanel = {
     setOptions: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var options = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('side-panel', { op: 'setOptions', options: options }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     getOptions: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve({}), split.callback);
+      var options = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('side-panel', { op: 'getOptions', options: options }).then(
+        function (res) { return isObject(res) ? res : {}; },
+        function () { return {}; }
+      );
+      return invoke(promise, split.callback);
     },
     open: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var options = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('side-panel', { op: 'open', options: options }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     setPanelBehavior: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var behavior = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('side-panel', { op: 'setPanelBehavior', behavior: behavior, options: behavior }).then(voidValue);
+      return invoke(promise, split.callback);
     },
     getPanelBehavior: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve({ openPanelOnActionClick: false }), split.callback);
+      var promise = request('side-panel', { op: 'getPanelBehavior' }).then(
+        function (res) { return isObject(res) ? res : { openPanelOnActionClick: false }; },
+        function () { return { openPanelOnActionClick: false }; }
+      );
+      return invoke(promise, split.callback);
     }
   };
 
+  var omniboxOnInputStarted = createEvent();
+  var omniboxOnInputChanged = createEvent();
+  var omniboxOnInputEntered = createEvent();
+  var omniboxOnInputCancelled = createEvent();
   var omnibox = {
-    onInputStarted: createEvent().event,
-    onInputChanged: createEvent().event,
-    onInputEntered: createEvent().event,
-    onInputCancelled: createEvent().event,
+    onInputStarted: omniboxOnInputStarted.event,
+    onInputChanged: omniboxOnInputChanged.event,
+    onInputEntered: omniboxOnInputEntered.event,
+    onInputCancelled: omniboxOnInputCancelled.event,
     setDefaultSuggestion: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
       return invoke(Promise.resolve(undefined), split.callback);
     }
   };
 
+  var permissionsOnAdded = createEvent();
+  var permissionsOnRemoved = createEvent();
   var permissions = {
+    onAdded: permissionsOnAdded.event,
+    onRemoved: permissionsOnRemoved.event,
+    getAll: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var promise = request('permissions', { op: 'getAll' }).then(
+        function (res) { return isObject(res) ? res : { permissions: [], origins: [] }; },
+        function () { return { permissions: [], origins: [] }; }
+      );
+      return invoke(promise, split.callback);
+    },
     contains: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
       var details = isObject(split.args[0]) ? split.args[0] : {};
@@ -2108,56 +2326,325 @@ export function backgroundShimSource(
     }
   };
 
+  var windowsOnCreated = createEvent();
+  var windowsOnRemoved = createEvent();
+  var windowsOnFocusChanged = createEvent();
   var windows = {
+    WINDOW_ID_NONE: -1,
+    WINDOW_ID_CURRENT: -2,
     getAll: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var opts = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('windows', { op: 'getAll', queryOptions: opts }).then(
+        function (res) { return Array.isArray(res) ? res : [stubWindowObject(1)]; },
+        function () { return [stubWindowObject(1)]; }
+      );
+      return invoke(promise, split.callback);
     },
     get: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
       var id = typeof split.args[0] === 'number' ? split.args[0] : 1;
-      return invoke(Promise.resolve(stubWindowObject(id)), split.callback);
+      var opts = isObject(split.args[1]) ? split.args[1] : {};
+      var promise = request('windows', { op: 'get', windowId: id, getInfo: opts }).then(
+        function (res) { return isObject(res) ? res : stubWindowObject(id); },
+        function () { return stubWindowObject(id); }
+      );
+      return invoke(promise, split.callback);
     },
     getCurrent: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(stubWindowObject(1)), split.callback);
+      var opts = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('windows', { op: 'getCurrent', getInfo: opts }).then(
+        function (res) { return isObject(res) ? res : stubWindowObject(1); },
+        function () { return stubWindowObject(1); }
+      );
+      return invoke(promise, split.callback);
     },
     getLastFocused: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(stubWindowObject(1)), split.callback);
+      var opts = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('windows', { op: 'getLastFocused', getInfo: opts }).then(
+        function (res) { return isObject(res) ? res : stubWindowObject(1); },
+        function () { return stubWindowObject(1); }
+      );
+      return invoke(promise, split.callback);
     },
     create: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return dualReject(new Error('unsupported-api: windows.create'), split.callback);
+      var createData = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('windows', { op: 'create', createData: createData });
+      return invoke(promise, split.callback);
     },
     update: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
       var id = typeof split.args[0] === 'number' ? split.args[0] : 1;
-      return invoke(Promise.resolve(stubWindowObject(id)), split.callback);
+      var updateInfo = isObject(split.args[1]) ? split.args[1] : {};
+      var promise = request('windows', { op: 'update', windowId: id, updateInfo: updateInfo }).then(
+        function (res) { return isObject(res) ? res : stubWindowObject(id); },
+        function () { return stubWindowObject(id); }
+      );
+      return invoke(promise, split.callback);
     },
     remove: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(undefined), split.callback);
+      var id = typeof split.args[0] === 'number' ? split.args[0] : 1;
+      var promise = request('windows', { op: 'remove', windowId: id }).then(voidValue);
+      return invoke(promise, split.callback);
     },
-    onCreated: createEvent().event,
-    onRemoved: createEvent().event,
-    onFocusChanged: createEvent().event
+    onCreated: windowsOnCreated.event,
+    onRemoved: windowsOnRemoved.event,
+    onFocusChanged: windowsOnFocusChanged.event
   };
 
+  var webNavOnBeforeNavigate = createEvent();
+  var webNavOnCommitted = createEvent();
+  var webNavOnCompleted = createEvent();
+  var webNavOnDOMContentLoaded = createEvent();
+  var webNavOnHistoryStateUpdated = createEvent();
+  var webNavOnReferenceFragmentUpdated = createEvent();
+  var webNavOnErrorOccurred = createEvent();
   var webNavigation = {
-    onBeforeNavigate: createEvent().event,
-    onCommitted: createEvent().event,
-    onCompleted: createEvent().event,
-    onHistoryStateUpdated: createEvent().event,
-    onReferenceFragmentUpdated: createEvent().event,
-    onErrorOccurred: createEvent().event,
+    onBeforeNavigate: webNavOnBeforeNavigate.event,
+    onCommitted: webNavOnCommitted.event,
+    onCompleted: webNavOnCompleted.event,
+    onDOMContentLoaded: webNavOnDOMContentLoaded.event,
+    onHistoryStateUpdated: webNavOnHistoryStateUpdated.event,
+    onReferenceFragmentUpdated: webNavOnReferenceFragmentUpdated.event,
+    onErrorOccurred: webNavOnErrorOccurred.event,
     getFrame: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve(null), split.callback);
+      var details = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('webnavigation', { op: 'getFrame', details: details }).then(
+        function (res) { return res === undefined ? null : res; },
+        function () { return null; }
+      );
+      return invoke(promise, split.callback);
     },
     getAllFrames: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
+      var details = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('webnavigation', { op: 'getAllFrames', details: details }).then(
+        function (res) { return Array.isArray(res) ? res : []; },
+        function () { return []; }
+      );
+      return invoke(promise, split.callback);
+    }
+  };
+
+  function makeRejectFn(label) {
+    return function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return dualReject(new Error('unsupported-api: chrome.' + label), split.callback);
+    };
+  }
+  function makeSettingStub(defaultValue) {
+    return {
+      get: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        return invoke(Promise.resolve({ value: defaultValue, levelOfControl: 'not_controllable' }), split.callback);
+      },
+      set: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        return invoke(Promise.resolve(undefined), split.callback);
+      },
+      clear: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        return invoke(Promise.resolve(undefined), split.callback);
+      },
+      onChange: createEvent().event
+    };
+  }
+  function selfExtensionInfo() {
+    var m = isObject(MANIFEST) ? MANIFEST : {};
+    return {
+      id: EXT_ID,
+      name: typeof m.name === 'string' ? m.name : '',
+      shortName: typeof m.short_name === 'string' ? m.short_name : '',
+      description: typeof m.description === 'string' ? m.description : '',
+      version: typeof m.version === 'string' ? m.version : '0.0.0',
+      enabled: true,
+      mayDisable: true,
+      installType: 'development',
+      type: 'extension',
+      permissions: Array.isArray(m.permissions) ? m.permissions.slice() : [],
+      hostPermissions: Array.isArray(m.host_permissions) ? m.host_permissions.slice() : []
+    };
+  }
+  var management = {
+    getSelf: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(selfExtensionInfo()), split.callback);
+    },
+    getAll: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve([selfExtensionInfo()]), split.callback);
+    },
+    get: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(selfExtensionInfo()), split.callback);
+    },
+    setEnabled: makeRejectFn('management.setEnabled'),
+    uninstallSelf: makeRejectFn('management.uninstallSelf'),
+    onInstalled: createEvent().event,
+    onUninstalled: createEvent().event,
+    onEnabled: createEvent().event,
+    onDisabled: createEvent().event
+  };
+  var tabGroups = {
+    TAB_GROUP_ID_NONE: -1,
+    Color: { GREY: 'grey', BLUE: 'blue', RED: 'red', YELLOW: 'yellow', GREEN: 'green', PINK: 'pink', PURPLE: 'purple', CYAN: 'cyan', ORANGE: 'orange' },
+    query: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
       return invoke(Promise.resolve([]), split.callback);
+    },
+    get: makeRejectFn('tabGroups.get'),
+    update: makeRejectFn('tabGroups.update'),
+    move: makeRejectFn('tabGroups.move'),
+    onCreated: createEvent().event,
+    onUpdated: createEvent().event,
+    onRemoved: createEvent().event,
+    onMoved: createEvent().event
+  };
+  var system = {
+    cpu: {
+      getInfo: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        return invoke(Promise.resolve({ numOfProcessors: (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4, archName: 'x86_64', modelName: '', features: [], processors: [] }), split.callback);
+      }
+    },
+    memory: {
+      getInfo: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        return invoke(Promise.resolve({ capacity: 8589934592, availableCapacity: 4294967296 }), split.callback);
+      }
+    },
+    display: {
+      getInfo: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        return invoke(Promise.resolve([]), split.callback);
+      },
+      onDisplayChanged: createEvent().event
+    },
+    storage: {
+      getInfo: function () {
+        var split = takeCallback(Array.prototype.slice.call(arguments));
+        return invoke(Promise.resolve([]), split.callback);
+      },
+      onAttached: createEvent().event,
+      onDetached: createEvent().event
+    }
+  };
+  var idle = {
+    queryState: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve('active'), split.callback);
+    },
+    setDetectionInterval: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(undefined), split.callback);
+    },
+    getAutoLockDelay: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(0), split.callback);
+    },
+    onStateChanged: createEvent().event
+  };
+  var topSites = {
+    get: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve([]), split.callback);
+    }
+  };
+  var sessions = {
+    MAX_SESSION_RESULTS: 25,
+    getRecentlyClosed: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve([]), split.callback);
+    },
+    getDevices: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve([]), split.callback);
+    },
+    restore: makeRejectFn('sessions.restore'),
+    onChanged: createEvent().event
+  };
+  var power = {
+    requestKeepAwake: function () {},
+    releaseKeepAwake: function () {},
+    reportActivity: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(undefined), split.callback);
+    }
+  };
+  var privacy = {
+    network: {
+      networkPredictionEnabled: makeSettingStub(true),
+      webRTCIPHandlingPolicy: makeSettingStub('default')
+    },
+    services: {
+      autofillEnabled: makeSettingStub(true),
+      passwordSavingEnabled: makeSettingStub(true),
+      safeBrowsingEnabled: makeSettingStub(true),
+      searchSuggestEnabled: makeSettingStub(true),
+      spellingServiceEnabled: makeSettingStub(false),
+      translationServiceEnabled: makeSettingStub(true)
+    },
+    websites: {
+      thirdPartyCookiesAllowed: makeSettingStub(true),
+      hyperlinkAuditingEnabled: makeSettingStub(true),
+      referrersEnabled: makeSettingStub(true),
+      doNotTrackEnabled: makeSettingStub(false),
+      protectedContentEnabled: makeSettingStub(true)
+    }
+  };
+  var contentSettings = {
+    cookies: makeSettingStub('allow'),
+    images: makeSettingStub('allow'),
+    javascript: makeSettingStub('allow'),
+    location: makeSettingStub('ask'),
+    notifications: makeSettingStub('ask'),
+    popups: makeSettingStub('block'),
+    microphone: makeSettingStub('ask'),
+    camera: makeSettingStub('ask'),
+    automaticDownloads: makeSettingStub('ask')
+  };
+  var offscreen = {
+    Reason: { TESTING: 'TESTING', AUDIO_PLAYBACK: 'AUDIO_PLAYBACK', IFRAME_SCRIPTING: 'IFRAME_SCRIPTING', DOM_SCRAPING: 'DOM_SCRAPING', BLOBS: 'BLOBS', DOM_PARSER: 'DOM_PARSER', USER_MEDIA: 'USER_MEDIA', DISPLAY_MEDIA: 'DISPLAY_MEDIA', WEB_RTC: 'WEB_RTC', CLIPBOARD: 'CLIPBOARD', LOCAL_STORAGE: 'LOCAL_STORAGE', WORKERS: 'WORKERS', BATTERY_STATUS: 'BATTERY_STATUS', MATCH_MEDIA: 'MATCH_MEDIA', GEOLOCATION: 'GEOLOCATION' },
+    createDocument: makeRejectFn('offscreen.createDocument'),
+    closeDocument: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(undefined), split.callback);
+    },
+    hasDocument: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(false), split.callback);
+    }
+  };
+  var desktopCapture = { chooseDesktopMedia: makeRejectFn('desktopCapture.chooseDesktopMedia'), cancelChooseDesktopMedia: function () {} };
+  var tabCapture = { capture: makeRejectFn('tabCapture.capture'), getCapturedTabs: function () { var s = takeCallback(Array.prototype.slice.call(arguments)); return invoke(Promise.resolve([]), s.callback); }, getMediaStreamId: makeRejectFn('tabCapture.getMediaStreamId'), onStatusChanged: createEvent().event };
+  var fontSettings = { getFont: makeRejectFn('fontSettings.getFont'), setFont: makeRejectFn('fontSettings.setFont'), getFontList: function () { var s = takeCallback(Array.prototype.slice.call(arguments)); return invoke(Promise.resolve([]), s.callback); }, onFontChanged: createEvent().event };
+  var gcm = { register: makeRejectFn('gcm.register'), unregister: makeRejectFn('gcm.unregister'), send: makeRejectFn('gcm.send'), onMessage: createEvent().event, onMessagesDeleted: createEvent().event, onSendError: createEvent().event };
+  var captivePortal = { getState: function () { var s = takeCallback(Array.prototype.slice.call(arguments)); return invoke(Promise.resolve('unlocked_portal'), s.callback); }, onStateChanged: createEvent().event };
+  var search = { query: makeRejectFn('search.query') };
+  var debuggerApi = { attach: makeRejectFn('debugger.attach'), detach: makeRejectFn('debugger.detach'), sendCommand: makeRejectFn('debugger.sendCommand'), getTargets: function () { var s = takeCallback(Array.prototype.slice.call(arguments)); return invoke(Promise.resolve([]), s.callback); }, onEvent: createEvent().event, onDetach: createEvent().event };
+  var proxyApi = { settings: makeSettingStub({ mode: 'system' }), onProxyError: createEvent().event };
+  var nativeMessaging = { connectNative: makeRejectFn('nativeMessaging.connectNative'), sendNativeMessage: makeRejectFn('nativeMessaging.sendNativeMessage') };
+  var enterprise = { deviceAttributes: { getDirectoryDeviceId: makeRejectFn('enterprise.deviceAttributes.getDirectoryDeviceId') } };
+  var devtools = { inspectedWindow: { tabId: -1, eval: makeRejectFn('devtools.inspectedWindow.eval'), reload: function () {} }, network: { onRequestFinished: createEvent().event, onNavigated: createEvent().event, getHAR: function () { var s = takeCallback(Array.prototype.slice.call(arguments)); return invoke(Promise.resolve({ entries: [] }), s.callback); } }, panels: { create: makeRejectFn('devtools.panels.create'), themeName: 'default' } };
+  var extensionApi = {
+    getURL: runtime.getURL,
+    inIncognitoContext: false,
+    sendMessage: runtime.sendMessage,
+    onMessage: runtime.onMessage,
+    getBackgroundPage: function () { return null; },
+    getViews: function () { return []; },
+    isAllowedIncognitoAccess: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(false), split.callback);
+    },
+    isAllowedFileSchemeAccess: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      return invoke(Promise.resolve(false), split.callback);
     }
   };
 
@@ -2242,7 +2729,7 @@ export function backgroundShimSource(
     scripting: scripting,
     webRequest: webRequest,
     i18n: i18n,
-    extension: { getURL: runtime.getURL },
+    extension: extensionApi,
     contextMenus: contextMenus,
     commands: commands,
     notifications: notifications,
@@ -2257,7 +2744,28 @@ export function backgroundShimSource(
     omnibox: omnibox,
     permissions: permissions,
     windows: windows,
-    webNavigation: webNavigation
+    webNavigation: webNavigation,
+    management: management,
+    tabGroups: tabGroups,
+    system: system,
+    idle: idle,
+    topSites: topSites,
+    sessions: sessions,
+    power: power,
+    privacy: privacy,
+    contentSettings: contentSettings,
+    offscreen: offscreen,
+    desktopCapture: desktopCapture,
+    tabCapture: tabCapture,
+    fontSettings: fontSettings,
+    gcm: gcm,
+    captivePortal: captivePortal,
+    search: search,
+    debugger: debuggerApi,
+    proxy: proxyApi,
+    nativeMessaging: nativeMessaging,
+    enterprise: enterprise,
+    devtools: devtools
   };
   globalThis.chrome = chromeObject;
   try {
@@ -2538,6 +3046,95 @@ export function backgroundShimSource(
     if (kind === 'runtime-message') {
       if (resolvePending(data, true)) return;
       dispatchRuntimeMessage(data);
+      return;
+    }
+    if (kind === 'runtime-external-message') {
+      dispatchRuntimeEvent({ payload: { name: 'messageExternal', message: payloadOf(data), sender: data.sender, id: data.id }, id: data.id, sender: data.sender });
+      return;
+    }
+    if (kind === 'command-event') {
+      var cmdPayload = payloadOf(data);
+      if (isObject(cmdPayload)) {
+        var cmdName = typeof cmdPayload.command === 'string' ? cmdPayload.command : (typeof cmdPayload.name === 'string' ? cmdPayload.name : '');
+        if (cmdName) commandsOnCommand.fire(cmdName, cmdPayload.tab);
+      }
+      return;
+    }
+    if (kind === 'omnibox-event') {
+      var omni = payloadOf(data);
+      if (isObject(omni)) {
+        var omniName = String(omni.eventName || omni.name || '');
+        var omniText = typeof omni.text === 'string' ? omni.text : '';
+        if (omniName === 'onInputStarted') omniboxOnInputStarted.fire();
+        else if (omniName === 'onInputChanged') omniboxOnInputChanged.fire(omniText, function () {});
+        else if (omniName === 'onInputEntered') omniboxOnInputEntered.fire(omniText, omni.disposition || 'currentTab');
+        else if (omniName === 'onInputCancelled') omniboxOnInputCancelled.fire();
+      }
+      return;
+    }
+    if (kind === 'context-menu-clicked') {
+      var cm = payloadOf(data);
+      if (isObject(cm)) contextMenusOnClicked.fire(cm.info || {}, cm.tab);
+      return;
+    }
+    if (kind === 'notification-event') {
+      var nf = payloadOf(data);
+      if (isObject(nf)) {
+        if (nf.event === 'clicked') notificationsOnClicked.fire(nf.id);
+        else if (nf.event === 'buttonClicked') notificationsOnButtonClicked.fire(nf.id, nf.buttonIndex || 0);
+        else if (nf.event === 'closed') notificationsOnClosed.fire(nf.id, !!nf.byUser);
+      }
+      return;
+    }
+    if (kind === 'browser-data-event') {
+      var bd = payloadOf(data);
+      if (isObject(bd)) {
+        var bdNs = bd.namespace || bd.area || bd.kind || '';
+        var bdEv = bd.event || bd.name || '';
+        var bdData = bd.data !== undefined ? bd.data : bd.payload;
+        if (bdNs === 'cookies' && bdEv === 'onChanged') cookiesOnChanged.fire(bdData);
+        else if (bdNs === 'downloads' && bdEv === 'onCreated') downloadsOnCreated.fire(bdData);
+        else if (bdNs === 'downloads' && bdEv === 'onChanged') downloadsOnChanged.fire(bdData);
+        else if (bdNs === 'downloads' && bdEv === 'onErased') downloadsOnErased.fire(bdData);
+        else if (bdNs === 'history' && bdEv === 'onVisited') historyOnVisited.fire(bdData);
+        else if (bdNs === 'history' && bdEv === 'onVisitRemoved') historyOnVisitRemoved.fire(bdData);
+        else if (bdNs === 'bookmarks' && bdEv === 'onCreated') bookmarksOnCreated.fire(bdData && bdData.id, bdData && bdData.bookmark ? bdData.bookmark : bdData);
+        else if (bdNs === 'bookmarks' && bdEv === 'onChanged') bookmarksOnChanged.fire(bdData && bdData.id, bdData && bdData.changeInfo ? bdData.changeInfo : bdData);
+        else if (bdNs === 'bookmarks' && bdEv === 'onRemoved') bookmarksOnRemoved.fire(bdData && bdData.id, bdData && bdData.removeInfo ? bdData.removeInfo : bdData);
+        else if (bdNs === 'bookmarks' && bdEv === 'onMoved') bookmarksOnMoved.fire(bdData && bdData.id, bdData && bdData.moveInfo ? bdData.moveInfo : bdData);
+      }
+      return;
+    }
+    if (kind === 'permissions-event') {
+      var pe = payloadOf(data);
+      if (isObject(pe)) {
+        var permsObj = { permissions: Array.isArray(pe.permissions) ? pe.permissions : [], origins: Array.isArray(pe.origins) ? pe.origins : [] };
+        if (pe.event === 'added') permissionsOnAdded.fire(permsObj);
+        else if (pe.event === 'removed') permissionsOnRemoved.fire(permsObj);
+      }
+      return;
+    }
+    if (kind === 'webnavigation-event') {
+      var wn = payloadOf(data);
+      if (isObject(wn)) {
+        var wnDet = wn.details || {};
+        if (wn.event === 'onBeforeNavigate') webNavOnBeforeNavigate.fire(wnDet);
+        else if (wn.event === 'onCommitted') webNavOnCommitted.fire(wnDet);
+        else if (wn.event === 'onCompleted') webNavOnCompleted.fire(wnDet);
+        else if (wn.event === 'onDOMContentLoaded') webNavOnDOMContentLoaded.fire(wnDet);
+        else if (wn.event === 'onHistoryStateUpdated') webNavOnHistoryStateUpdated.fire(wnDet);
+        else if (wn.event === 'onReferenceFragmentUpdated') webNavOnReferenceFragmentUpdated.fire(wnDet);
+        else if (wn.event === 'onErrorOccurred') webNavOnErrorOccurred.fire(wnDet);
+      }
+      return;
+    }
+    if (kind === 'windows-event') {
+      var we = payloadOf(data);
+      if (isObject(we)) {
+        if (we.event === 'created') windowsOnCreated.fire(we.window);
+        else if (we.event === 'removed') windowsOnRemoved.fire(we.windowId);
+        else if (we.event === 'focusChanged') windowsOnFocusChanged.fire(we.windowId);
+      }
       return;
     }
     if (kind === 'tabs-event') {

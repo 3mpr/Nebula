@@ -871,6 +871,7 @@ export async function startBackgroundWorker(
 
     const deadCallbacks = new Set<(...args: any[]) => void>();
     if (onDeadOpt) deadCallbacks.add(onDeadOpt);
+    let deadNotified = false;
     // Dual-purpose: the host registers a watcher by calling
     // `handle.onDead(watcherFn)`, while other callers assign a plain
     // `(err) => void` callback to the property. Calling it with a
@@ -883,14 +884,15 @@ export async function startBackgroundWorker(
         invokeDeadCallbacks(arg);
     };
     const invokeDeadCallbacks = (reason?: unknown): void => {
+        if (deadNotified) return;
+        deadNotified = true;
         const callbacks = new Set<(...args: any[]) => void>(deadCallbacks);
+        deadCallbacks.clear();
         if (onDeadOpt) callbacks.add(onDeadOpt);
-        if (
-            handleRef &&
-            typeof handleRef.onDead === "function" &&
-            handleRef.onDead !== (handleOnDead as any)
-        ) {
-            callbacks.add(handleRef.onDead);
+        const externalOnDead = handleRef?.onDead;
+        if (handleRef && typeof externalOnDead === "function" && externalOnDead !== (handleOnDead as any)) {
+            handleRef.onDead = undefined;
+            callbacks.add(externalOnDead);
         }
         for (const callback of callbacks) {
             try {

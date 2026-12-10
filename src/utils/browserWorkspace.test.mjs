@@ -304,20 +304,27 @@ test("sharing a tab attaches its capture to the AI panel", async () => {
 });
 
 test("own Superfission sections are never proxied into a frame", async () => {
-    for (const path of ["/en_US/games/", "/en_US/browser/"]) {
-        const app = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent(`https://nebula.example${path}`)}` });
-        try {
-            assert.deepEqual(app.state.navigations, []);
-            assert.equal(app.state.frames.length, 0);
-            assert.equal(app.query("iframe"), null);
-        } finally { app.close(); }
-    }
+    // Bare /browser/ opens the workspace home tab without creating any frame.
+    const browserApp = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent("https://nebula.example/en_US/browser/")}` });
+    try {
+        assert.deepEqual(browserApp.state.navigations, []);
+        assert.equal(browserApp.state.frames.length, 0);
+        assert.equal(browserApp.query("iframe"), null);
+    } finally { browserApp.close(); }
+    // /en_US/games/ resolves into the proxied Space games tab (sf://games)
+    // without a top-level page reload.
+    const gamesApp = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent("https://nebula.example/en_US/games/")}` });
+    try {
+        assert.equal(gamesApp.query("[data-address]").value, "sf://games");
+        assert.ok(gamesApp.state.navigations.some((u) => String(u).includes("gointospace.app")));
+    } finally { gamesApp.close(); }
     for (const path of ["/en_US/catalog/?page=1", "/jp/settings/pr/"]) {
         const app = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent(`https://nebula.example${path}`)}` });
         try {
             assert.deepEqual(app.state.navigations, []);
             assert.equal(app.state.frames.length, 0);
             assert.match(app.query("iframe").getAttribute("src"), /#nebula-embed$/);
+            assert.equal(app.query("iframe").name, "superfission-embed");
         } finally { app.close(); }
     }
     const aiApp = await fixture(null, { url: `https://nebula.example/en_US/browser/?url=${encodeURIComponent("https://nebula.example/en_US/ai/")}` });
@@ -782,5 +789,38 @@ test("embedded-page open-tab messages open a workspace tab", async () => {
             app.state.navigations.some((url) => String(url).includes("example.com/bridge")),
             `bridged destination should load through the proxy, navigations: ${JSON.stringify(app.state.navigations)}`,
         );
+    } finally { app.close(); }
+});
+
+test("internal links and static-format index.svg URLs stay inside the workspace without full reloads", async () => {
+    const app = await fixture();
+    try {
+        await app.go("sf://ai");
+        const aiPanel = app.query(".workspace-ai-panel");
+        assert.ok(aiPanel, "AI panel should open");
+
+        // Re-opening sf://ai reuses the exact same panel without cloning or resetting chat state.
+        await app.go("sf://ai");
+        assert.equal(app.query(".workspace-ai-panel"), aiPanel, "AI panel should be reused");
+
+        // Clicking an SVG-rewritten same-origin settings link opens an internal tab in-workspace.
+        const link = app.window.document.createElement("a");
+        link.href = "https://nebula.example/en_US/settings/appearance/index.svg";
+        link.textContent = "Appearance";
+        app.root.append(link);
+        link.click();
+        await settle();
+        assert.equal(app.query("[data-address]").value, "sf://settings");
+        assert.equal(app.state.frames.length, 0, "internal settings must not be proxied");
+
+        // Clicking an SVG-rewritten Home link also stays internal instead of escaping the workspace.
+        const homeLink = app.window.document.createElement("a");
+        homeLink.href = "https://nebula.example/en_US/index.svg";
+        homeLink.textContent = "Home";
+        app.root.append(homeLink);
+        homeLink.click();
+        await settle();
+        assert.equal(app.query("[data-address]").value, "sf://home");
+        assert.equal(app.window.location.href, "https://nebula.example/en_US/browser/");
     } finally { app.close(); }
 });

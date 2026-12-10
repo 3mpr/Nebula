@@ -1,5 +1,5 @@
 import { contentScriptShimSource } from "./contentShim";
-import { getExtensionFile, getExtensionFileText } from "./store";
+import { getExtensionFile, getExtensionFileText, listExtensionFiles } from "./store";
 import type { InstalledExtension } from "./types";
 
 /**
@@ -10,19 +10,25 @@ import type { InstalledExtension } from "./types";
  * Local assets are therefore inlined / rewritten to blob: URLs by
  * {@link inlineLocalAssets} before the page is handed to the iframe.
  *
- * Out of scope: rewriting `chrome-extension://<id>/...` references (in HTML
- * attributes, CSS `url()`, fetch calls, ...) to blob: URLs, and resolving
- * `import` statements inside inlined `type="module"` scripts (they are kept
- * inline verbatim, so bare/relative imports stay unresolved). External
- * (`http(s):`, `data:`, `blob:`, ...) references are left untouched apart
- * from the blob rewriting of media below.
+ * Relative ES-module imports (static, side-effect, and dynamic) inside
+ * inlined module scripts — and local `type="importmap"` mappings — are
+ * rewritten to blob: URLs of recursively processed module files, so they
+ * resolve from the srcdoc document; bare specifiers stay for the import
+ * map. Import maps are moved to the start of `<head>` (before any module
+ * script, as browsers require). Out of scope: rewriting
+ * `chrome-extension://<id>/...` references (in HTML attributes, CSS
+ * `url()`, fetch calls, ...); relative `fetch()` and
+ * `chrome.runtime.getURL()` are served from the shim's resources map
+ * instead (see contentShim.ts). External (`http(s):`, `data:`, `blob:`,
+ * ...) references are left untouched apart from the blob rewriting of
+ * media below.
  */
 
 const POPUP_SANDBOX = "allow-scripts allow-forms allow-popups allow-modals allow-downloads";
 
 /** CSP injected as the first `<head>` child of rendered popup documents. */
 export const POPUP_CSP =
-    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+    "default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; " +
     "img-src data: blob: https: http:; font-src data: blob:; " +
     "connect-src https: http: data: blob:; media-src data: blob: https:; frame-src *; " +
     "object-src 'none'; base-uri 'none'; form-action 'none'";
@@ -211,6 +217,102 @@ export function escapeClosingTag(text: string, tag: "script" | "style"): string 
     return text.replace(new RegExp(`</${tag}`, "gi"), `<\\/${tag}`);
 }
 
+/**
+ * Insert `content` as the first `<head>` content of a document string:
+ * straight after an existing `<head>` open tag when there is one, else
+ * wrapped in a new `<head>` right after `<html>` / the doctype, else
+ * prepended. (A bare CSP `<meta>`/`<script>` left outside `<html>` relies
+ * on parser fix-up; an explicit head is valid in every position.)
+ */
+export function insertAtDocumentHead(html: string, content: string): string {
+    if (!content) return html;
+    const headMatch = /<head\b[^>]*>/i.exec(html);
+    if (headMatch) {
+        const at = headMatch.index + headMatch[0].length;
+        return `${html.slice(0, at)}${content}${html.slice(at)}`;
+    }
+    const htmlMatch = /<html\b[^>]*>/i.exec(html);
+    if (htmlMatch) {
+        const at = htmlMatch.index + htmlMatch[0].length;
+        return `${html.slice(0, at)}<head>${content}</head>${html.slice(at)}`;
+    }
+    const doctypeMatch = /<!doctype[^>]*>/i.exec(html);
+    if (doctypeMatch) {
+        const at = doctypeMatch.index + doctypeMatch[0].length;
+        return `${html.slice(0, at)}<head>${content}</head>${html.slice(at)}`;
+    }
+    return `<head>${content}</head>${html}`;
+}
+
+type LoadModuleBlobUrl = (resolvedPath: string) => Promise<string | null>;
+
+/**
+ * Resolve an ES-module specifier / import-map value to a package path.
+ * Only URL-like relative specifiers (`./`, `../`, leading `/`) are local;
+ * bare specifiers (`helper`, `@scope/pkg`) belong to the import map and
+ * scheme URLs (`https:`, `blob:`, `data:`, `chrome-extension:`) are left
+ * alone — unlike HTML asset references, a bare module specifier is never
+ * a package-relative file path.
+ */
+function resolveModuleSpecifier(dir: string, spec: string): string | null {
+    if (typeof spec !== "string" || !spec.trim()) return null;
+    const clean = spec.trim();
+    if (clean.startsWith("//")) return null;
+    if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(clean)) return null;
+    if (
+        !(
+            clean.startsWith("./") ||
+            clean.startsWith("../") ||
+            clean.startsWith("/") ||
+            clean.startsWith("\\") ||
+            clean === "." ||
+            clean === ".."
+        )
+    ) {
+        return null;
+    }
+    return resolveLocalRef(dir, clean);
+}
+
+/** Rewrite local mappings in an import-map JSON body to blob: URLs. */
+async function rewriteImportMapText(
+    text: string,
+    dir: string,
+    loadModuleBlobUrl: LoadModuleBlobUrl
+): Promise<string> {
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(text);
+    } catch {
+        return text;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return text;
+    let changed = false;
+    const processMap = async (map: unknown): Promise<void> => {
+        if (!map || typeof map !== "object" || Array.isArray(map)) return;
+        const record = map as Record<string, unknown>;
+        for (const key of Object.keys(record)) {
+            const value = record[key];
+            if (typeof value === "string") {
+                const resolved = resolveModuleSpecifier(dir, value);
+                if (resolved) {
+                    const url = await loadModuleBlobUrl(resolved);
+                    if (url) {
+                        record[key] = url;
+                        changed = true;
+                    }
+                }
+            } else if (value && typeof value === "object") {
+                await processMap(value);
+            }
+        }
+    };
+    const root = parsed as Record<string, unknown>;
+    await processMap(root.imports);
+    await processMap(root.scopes);
+    return changed ? JSON.stringify(root) : text;
+}
+
 function isInlineableLink(attrs: string, href: string): boolean {
     const rel = getAttr(attrs, "rel");
     if (rel) {
@@ -318,12 +420,18 @@ const MEDIA_ATTRS: Array<[string, string[]]> = [
     ["iframe", ["src"]]
 ];
 
+interface ModuleRewriteContext {
+    loadModuleBlobUrl: LoadModuleBlobUrl;
+    rewriteModuleText: (text: string, dir: string, allowStatic: boolean) => Promise<string>;
+}
+
 async function inlineAssetsWithDomParser(
     html: string,
     pageDir: string,
     loadText: (path: string) => Promise<string | null>,
     loadBlobUrl: ((path: string) => Promise<string | null>) | undefined,
-    baseForCss: string | undefined
+    baseForCss: string | undefined,
+    moduleCtx?: ModuleRewriteContext
 ): Promise<string> {
     const doc = new DOMParser().parseFromString(html, "text/html");
     if (!doc.documentElement) return html;
@@ -362,6 +470,45 @@ async function inlineAssetsWithDomParser(
 
     const styleBaseDir = resolveCssBaseDir(baseForCss, effectiveDir);
 
+    // Import maps: rewrite local mappings to blob: module URLs and move
+    // every importmap to the very start of <head> — browsers ignore an
+    // importmap that appears after the first module script.
+    if (moduleCtx) {
+        try {
+            const importMaps = Array.from(doc.querySelectorAll("script")).filter(
+                (el) => (el.getAttribute("type") ?? "").trim().toLowerCase() === "importmap"
+            );
+            for (const el of importMaps) {
+                const body = el.textContent ?? "";
+                if (!body.trim()) continue;
+                const rewritten = await rewriteImportMapText(
+                    body,
+                    effectiveDir,
+                    moduleCtx.loadModuleBlobUrl
+                );
+                if (rewritten !== body) el.textContent = escapeClosingTag(rewritten, "script");
+            }
+            if (importMaps.length > 0) {
+                let head = doc.head;
+                if (!head) {
+                    head = doc.createElement("head");
+                    if (doc.documentElement.firstChild) {
+                        doc.documentElement.insertBefore(head, doc.documentElement.firstChild);
+                    } else {
+                        doc.documentElement.appendChild(head);
+                    }
+                }
+                let anchor: ChildNode | null = head.firstChild;
+                for (const el of importMaps) {
+                    head.insertBefore(el, anchor);
+                    anchor = el.nextSibling;
+                }
+            }
+        } catch {
+            // importmap handling is best-effort; author map stays as-is
+        }
+    }
+
     // The page's own <style> elements: rewrite url()/@import against the CSS
     // base. Done before linked stylesheets are converted, so newly created
     // <style> elements are not re-processed against the wrong directory.
@@ -380,6 +527,7 @@ async function inlineAssetsWithDomParser(
     // Module scripts stay inline verbatim (imports unresolved) and are
     // deferred by the browser themselves. Async is stripped with a warning:
     // an inlined script cannot fetch asynchronously.
+    const inlinedScripts = new Set<Element>();
     for (const script of Array.from(doc.querySelectorAll("script[src]"))) {
         const src = script.getAttribute("src");
         if (!src) continue;
@@ -398,12 +546,39 @@ async function inlineAssetsWithDomParser(
             script.removeAttribute("async");
         }
         script.removeAttribute("src");
-        let body = escapeClosingTag(text, "script");
+        let processed = text;
+        if (moduleCtx) {
+            processed = await moduleCtx.rewriteModuleText(
+                text,
+                directoryOfPath(resolved),
+                module
+            );
+        }
+        let body = escapeClosingTag(processed, "script");
         if (!module && script.hasAttribute("defer")) {
             script.removeAttribute("defer");
             body = wrapDeferredBody(body);
         }
         script.textContent = body;
+        inlinedScripts.add(script);
+    }
+
+    // Inline module scripts (and classic scripts using dynamic import()):
+    // rewrite local import specifiers against the page directory.
+    if (moduleCtx) {
+        for (const script of Array.from(doc.querySelectorAll("script"))) {
+            if (inlinedScripts.has(script) || script.hasAttribute("src")) continue;
+            const type = script.getAttribute("type") ?? "";
+            if (type.trim().toLowerCase() === "importmap") continue;
+            const module = isModuleType(type);
+            if (!module && !isClassicScriptType(type)) continue;
+            const bodyText = script.textContent ?? "";
+            if (!bodyText.trim() || !/\bimport\b|\bexport\b[^'";]*\bfrom\b/.test(bodyText)) continue;
+            const rewritten = await moduleCtx.rewriteModuleText(bodyText, effectiveDir, module);
+            if (rewritten !== bodyText) {
+                script.textContent = escapeClosingTag(rewritten, "script");
+            }
+        }
     }
 
     // Stylesheets -> <style> (url()/@import rewritten against the stylesheet
@@ -498,7 +673,8 @@ async function inlineAssetsWithRegex(
     pageDir: string,
     loadText: (path: string) => Promise<string | null>,
     loadBlobUrl: ((path: string) => Promise<string | null>) | undefined,
-    baseForCss: string | undefined
+    baseForCss: string | undefined,
+    moduleCtx?: ModuleRewriteContext
 ): Promise<string> {
     let out = html
         .replace(/<base\b[^>]*>/gi, "")
@@ -506,6 +682,34 @@ async function inlineAssetsWithRegex(
             /<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy)[^>]*>/gi,
             ""
         );
+
+    // Import maps: extract, rewrite local mappings, and re-insert at the
+    // start of <head> below (browsers ignore late importmaps).
+    const importMapTags: string[] = [];
+    if (moduleCtx) {
+        const collected: Array<{ attrs: string; body: string }> = [];
+        const importMapScanRe = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+        let importMapMatch: RegExpExecArray | null;
+        while ((importMapMatch = importMapScanRe.exec(out)) !== null) {
+            const attrs = importMapMatch[1] ?? "";
+            if ((getAttr(attrs, "type") ?? "").trim().toLowerCase() !== "importmap") continue;
+            collected.push({ attrs, body: importMapMatch[2] ?? "" });
+        }
+        for (const item of collected) {
+            const rewritten = item.body.trim()
+                ? await rewriteImportMapText(item.body, pageDir, moduleCtx.loadModuleBlobUrl)
+                : item.body;
+            importMapTags.push(
+                `<script${item.attrs}>${escapeClosingTag(rewritten, "script")}</script>`
+            );
+        }
+        if (collected.length > 0) {
+            out = out.replace(
+                /<script\b[^>]*\btype\s*=\s*(?:"importmap"|'importmap'|importmap)[^>]*>[\s\S]*?<\/script\s*>/gi,
+                ""
+            );
+        }
+    }
 
     // Existing <style> contents.
     if (loadBlobUrl) {
@@ -544,7 +748,17 @@ async function inlineAssetsWithRegex(
         const type = getAttr(scriptMatch[1] ?? "", "type") ?? "";
         if (!isModuleType(type) && !isClassicScriptType(type)) continue;
         const text = await loadText(resolved);
-        if (text !== null) scriptTexts.set(src, text);
+        if (text !== null) {
+            const processed =
+                moduleCtx && text.trim()
+                    ? await moduleCtx.rewriteModuleText(
+                          text,
+                          directoryOfPath(resolved),
+                          isModuleType(type)
+                      )
+                    : text;
+            scriptTexts.set(src, processed);
+        }
     }
 
     const linkTexts = new Map<string, string>();
@@ -610,6 +824,37 @@ async function inlineAssetsWithRegex(
         }
     );
 
+    // Inline module/classic scripts: rewrite local import specifiers.
+    if (moduleCtx) {
+        const inlineRewrites = new Map<string, string>();
+        const inlineScanRe = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+        let inlineMatch: RegExpExecArray | null;
+        while ((inlineMatch = inlineScanRe.exec(out)) !== null) {
+            const attrs = inlineMatch[1] ?? "";
+            const body = inlineMatch[2] ?? "";
+            if (getAttr(attrs, "src")) continue;
+            const type = getAttr(attrs, "type") ?? "";
+            if (type.trim().toLowerCase() === "importmap") continue;
+            const module = isModuleType(type);
+            if (!module && !isClassicScriptType(type)) continue;
+            if (!body.trim() || !/\bimport\b|\bexport\b[^'";]*\bfrom\b/.test(body)) continue;
+            if (inlineRewrites.has(body)) continue;
+            const rewritten = await moduleCtx.rewriteModuleText(body, pageDir, module);
+            if (rewritten !== body) inlineRewrites.set(body, rewritten);
+        }
+        if (inlineRewrites.size > 0) {
+            out = out.replace(
+                /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi,
+                (full: string, attrs: string, body: string) => {
+                    const rewritten = inlineRewrites.get(body);
+                    return rewritten === undefined
+                        ? full
+                        : `<script${attrs}>${escapeClosingTag(rewritten, "script")}</script>`;
+                }
+            );
+        }
+    }
+
     out = out.replace(/<link\b([^>]*?)\/?>/gi, (full: string, attrs: string) => {
         const href = getAttr(attrs, "href");
         if (!href) return full;
@@ -640,6 +885,9 @@ async function inlineAssetsWithRegex(
         );
     }
 
+    if (importMapTags.length > 0) {
+        out = insertAtDocumentHead(out, importMapTags.join(""));
+    }
     return /^\s*<!doctype/i.test(out) ? out : `<!DOCTYPE html>\n${out}`;
 }
 
@@ -651,8 +899,10 @@ async function inlineAssetsWithRegex(
  * - `<script src>` (local): body inlined via `loadText(resolveLocalRef(...))`,
  *   attributes preserved except `src`. Classic `defer` scripts are wrapped
  *   in a one-shot DOMContentLoaded listener (registration order preserves
- *   execution order); `async` is stripped with a console warning;
- *   `type="module"` bodies stay inline verbatim (imports unresolved).
+ *   execution order); `async` is stripped with a console warning. Local
+ *   ES-module import specifiers (static/side-effect/dynamic) in module
+ *   scripts — and dynamic `import()` in classic scripts — are rewritten
+ *   to blob: URLs of recursively processed dependency files.
  *   Self-closing `<script .../>` tags are expanded textually first, so a
  *   missing file never swallows the rest of the document.
  * - `<link rel="stylesheet">`: replaced by a `<style>` whose CSS `url()` /
@@ -709,6 +959,104 @@ export async function inlineLocalAssets(
         };
     }
 
+    // Local module specifiers -> blob: URLs of recursively rewritten
+    // dependency sources (their own relative imports resolved first).
+    const moduleBlobCache = new Map<string, string | null>();
+    const moduleInProgress = new Set<string>();
+    const loadModuleBlobUrl: LoadModuleBlobUrl = async (
+        resolved: string
+    ): Promise<string | null> => {
+        if (moduleBlobCache.has(resolved)) return moduleBlobCache.get(resolved) ?? null;
+        if (moduleInProgress.has(resolved)) {
+            // Import cycle: fall back to the dependency's own blob URL.
+            return blobOnce ? await blobOnce(resolved) : null;
+        }
+        if (!/\.(?:m?js|ts|tsx|jsx)$/i.test(resolved)) {
+            const url = blobOnce ? await blobOnce(resolved) : null;
+            moduleBlobCache.set(resolved, url);
+            return url;
+        }
+        const text = await loadTextOnce(resolved);
+        if (text === null) {
+            const url = blobOnce ? await blobOnce(resolved) : null;
+            moduleBlobCache.set(resolved, url);
+            return url;
+        }
+        moduleInProgress.add(resolved);
+        try {
+            const processed = await rewriteModuleText(text, directoryOfPath(resolved), true);
+            let url: string | null = null;
+            try {
+                if (
+                    typeof Blob !== "undefined" &&
+                    typeof URL !== "undefined" &&
+                    typeof URL.createObjectURL === "function"
+                ) {
+                    url = URL.createObjectURL(new Blob([processed], { type: "text/javascript" }));
+                }
+            } catch {
+                url = null;
+            }
+            if (!url && blobOnce) url = await blobOnce(resolved);
+            moduleBlobCache.set(resolved, url);
+            return url;
+        } finally {
+            moduleInProgress.delete(resolved);
+        }
+    };
+    const rewriteModuleText = async (
+        text: string,
+        dir: string,
+        allowStatic: boolean
+    ): Promise<string> => {
+        if (!text || !/\bimport\b|\bexport\b[^'";]*\bfrom\b/.test(text)) return text;
+        let result = text;
+        const replaceSpecifiers = async (
+            input: string,
+            re: RegExp,
+            build: (match: RegExpExecArray, url: string) => string
+        ): Promise<string> => {
+            let out = "";
+            let last = 0;
+            let match: RegExpExecArray | null;
+            re.lastIndex = 0;
+            while ((match = re.exec(input)) !== null) {
+                const spec =
+                    match[4] ?? match[2] ?? "";
+                let replacement = match[0];
+                const resolved = resolveModuleSpecifier(dir, spec);
+                if (resolved) {
+                    const url = await loadModuleBlobUrl(resolved);
+                    if (url) replacement = build(match, url);
+                }
+                out += input.slice(last, match.index) + replacement;
+                last = match.index + match[0].length;
+                if (match[0].length === 0) re.lastIndex += 1;
+            }
+            out += input.slice(last);
+            return out;
+        };
+        if (allowStatic) {
+            result = await replaceSpecifiers(
+                result,
+                /\b(import|export)\b([^'";]*?)\bfrom\s*(['"])([^'"]+)\3/g,
+                (match, url) => `${match[1]}${match[2]}from ${match[3]}${url}${match[3]}`
+            );
+            result = await replaceSpecifiers(
+                result,
+                /\bimport\s*(['"])([^'"]+)\1/g,
+                (match, url) => `import ${match[1]}${url}${match[1]}`
+            );
+        }
+        result = await replaceSpecifiers(
+            result,
+            /\bimport\s*\(\s*(['"])([^'"]+)\1\s*\)/g,
+            (match, url) => `import(${match[1]}${url}${match[1]})`
+        );
+        return result;
+    };
+    const moduleCtx: ModuleRewriteContext = { loadModuleBlobUrl, rewriteModuleText };
+
     if (typeof DOMParser !== "undefined") {
         try {
             return await inlineAssetsWithDomParser(
@@ -716,13 +1064,14 @@ export async function inlineLocalAssets(
                 dir,
                 loadTextOnce,
                 blobOnce,
-                baseForCss
+                baseForCss,
+                moduleCtx
             );
         } catch {
             // fall through to the regex pipeline on the unmodified source
         }
     }
-    return inlineAssetsWithRegex(prepared, dir, loadTextOnce, blobOnce, baseForCss);
+    return inlineAssetsWithRegex(prepared, dir, loadTextOnce, blobOnce, baseForCss, moduleCtx);
 }
 
 function popupActionLike(ext: InstalledExtension): {
@@ -876,11 +1225,71 @@ export async function extensionActionPopup(
     return result.status === "ok" ? { html: result.html, title: result.title } : null;
 }
 
-function shimSourceFor(ext: InstalledExtension, opts?: ExtensionActionPopupOptions): string {
+/** Total blob size cap for auto-populated shim resources (mirrors host.ts). */
+const MAX_SHIM_RESOURCE_BYTES = 20 * 1024 * 1024;
+
+/**
+ * Resources map for the privileged shim: the caller's map when supplied
+ * (any non-null object, even empty), otherwise — since workspace callers
+ * pass none — every extension file as a blob: URL minted from the store,
+ * capped like the host's content-script resources. Values are URLs, which
+ * the shim serves directly from `getURL()` / its `fetch` wrapper.
+ */
+export async function extensionShimResources(
+    extId: string,
+    supplied: unknown,
+    onBlobUrl?: (url: string, path: string) => void
+): Promise<Record<string, string>> {
+    if (supplied !== null && supplied !== undefined && typeof supplied === "object") {
+        return supplied as Record<string, string>;
+    }
+    if (typeof supplied === "string") return {};
+    const resources: Record<string, string> = {};
+    try {
+        if (typeof listExtensionFiles !== "function") return resources;
+        if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return resources;
+        const files = await listExtensionFiles(extId);
+        if (!Array.isArray(files)) return resources;
+        let total = 0;
+        for (const file of files) {
+            try {
+                const path = String(file ?? "").trim();
+                if (!path) continue;
+                const blob = await getExtensionFile(extId, path);
+                if (!blob) continue;
+                const size = typeof blob.size === "number" ? blob.size : 0;
+                if (total + size > MAX_SHIM_RESOURCE_BYTES) continue;
+                const url = URL.createObjectURL(blob);
+                if (typeof url !== "string" || !url) continue;
+                resources[path] = url;
+                total += size;
+                try {
+                    onBlobUrl?.(url, path);
+                } catch {
+                    // tracking is best-effort
+                }
+            } catch {
+                // skip unreadable files
+            }
+        }
+    } catch {
+        // resource auto-population is best-effort
+    }
+    return resources;
+}
+
+async function shimSourceFor(
+    ext: InstalledExtension,
+    opts?: ExtensionActionPopupOptions,
+    pageDir = "",
+    onBlobUrl?: (url: string, path: string) => void
+): Promise<string> {
+    const resources = await extensionShimResources(ext.id, opts?.resources, onBlobUrl);
     const shimOpts = {
         manifest: opts?.manifest ?? ext.manifest,
         i18n: opts?.i18n,
-        resources: opts?.resources,
+        resources,
+        pageDir,
         privileged: true
     };
     try {
@@ -901,17 +1310,29 @@ function shimSourceFor(ext: InstalledExtension, opts?: ExtensionActionPopupOptio
     }
 }
 
+function popupPageDir(ext: InstalledExtension, opts?: ExtensionActionPopupOptions): string {
+    let popupPath = "";
+    if (opts && typeof opts.popupOverride === "string" && opts.popupOverride.trim()) {
+        popupPath = opts.popupOverride.trim();
+    } else {
+        const declared = popupActionLike(ext)?.default_popup;
+        if (typeof declared === "string") popupPath = declared;
+    }
+    return popupPath ? directoryOfPath(popupPath) : "";
+}
+
 /**
  * Inject the popup CSP meta (first `<head>` child) and the content-script
  * `chrome.*` shim (first `<script>` in `<head>`), returning a complete
  * document. DOM-based via DOMParser when available, textual otherwise.
  */
-function injectPopupCspAndShim(
+async function injectPopupCspAndShim(
     html: string,
     ext: InstalledExtension,
-    opts?: ExtensionActionPopupOptions
-): string {
-    const shim = shimSourceFor(ext, opts);
+    opts?: ExtensionActionPopupOptions,
+    onBlobUrl?: (url: string, path: string) => void
+): Promise<string> {
+    const shim = await shimSourceFor(ext, opts, popupPageDir(ext, opts), onBlobUrl);
 
     if (typeof DOMParser !== "undefined") {
         try {
@@ -943,17 +1364,7 @@ function injectPopupCspAndShim(
 
     const shimTag = shim ? `<script>${escapeClosingTag(shim, "script")}</script>` : "";
     const combined = `<meta http-equiv="Content-Security-Policy" content="${POPUP_CSP}">` + shimTag;
-    const headMatch = /<head\b[^>]*>/i.exec(html);
-    if (headMatch) {
-        const at = headMatch.index + headMatch[0].length;
-        return `${html.slice(0, at)}${combined}${html.slice(at)}`;
-    }
-    const doctypeMatch = /<!doctype[^>]*>/i.exec(html);
-    if (doctypeMatch) {
-        const at = doctypeMatch.index + doctypeMatch[0].length;
-        return `${html.slice(0, at)}${combined}${html.slice(at)}`;
-    }
-    return combined + html;
+    return insertAtDocumentHead(html, combined);
 }
 
 function clearContainer(container: HTMLElement): void {
@@ -1033,16 +1444,17 @@ export async function renderExtensionPopup(
     try {
         if (!container || !ext || typeof ext.id !== "string" || !ext.id) return false;
 
+        const trackBlobUrl = (url: string, path: string): void => {
+            blobUrls.push(url);
+            try {
+                opts?.onBlobUrl?.(url, path);
+            } catch {
+                // caller tracking is best-effort
+            }
+        };
         const detailed = await extensionActionPopupDetailed(ext, {
             ...opts,
-            onBlobUrl: (url, path) => {
-                blobUrls.push(url);
-                try {
-                    opts?.onBlobUrl?.(url, path);
-                } catch {
-                    // caller tracking is best-effort
-                }
-            }
+            onBlobUrl: trackBlobUrl
         });
         if (detailed.status === "missing-file") {
             console.warn(ext.id, detailed.path);
@@ -1059,7 +1471,7 @@ export async function renderExtensionPopup(
         }
 
         const iframe = doc.createElement("iframe") as HTMLIFrameElement;
-        const html = injectPopupCspAndShim(detailed.html, ext, opts);
+        const html = await injectPopupCspAndShim(detailed.html, ext, opts, trackBlobUrl);
 
         try {
             (iframe as unknown as Record<string, unknown>).__sfBlobUrls = blobUrls;

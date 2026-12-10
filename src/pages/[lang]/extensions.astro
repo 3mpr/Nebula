@@ -119,7 +119,7 @@ const lang = getLangFromUrl(Astro.url);
   import type { ExtensionErrorCode } from "../../utils/extensions/errors";
   import { resolveExtensionIcon, fallbackExtensionIcon } from "../../utils/extensions/icons";
   import { loadExtensionCatalogs } from "../../utils/extensions/locales";
-  import { manifestWarnings, parseExtensionManifest } from "../../utils/extensions/manifest";
+  import { deriveExtensionIdFromKey, manifestWarnings, parseExtensionManifest } from "../../utils/extensions/manifest";
   import * as permissionsModule from "../../utils/extensions/permissions";
   import {
     deleteExtension,
@@ -272,9 +272,13 @@ const lang = getLangFromUrl(Astro.url);
 
   const init = async () => {
     const root = document.getElementById("extensions-page");
-    if (!root || root.dataset.initialized) return;
+    if (!root || root.dataset.initialized || root.dataset.initializing) return;
     // dataset.initialized is only set after a successful first render
     // (and reset on failure below) so a failed first load can be retried.
+    // dataset.initializing blocks a concurrent second init (e.g. a repeat
+    // astro:page-load) from double-binding listeners while the first
+    // async render is still in flight; it is cleared on failure/success.
+    root.dataset.initializing = "true";
 
     const folderInput = document.getElementById("extensions-folder-input") as HTMLInputElement;
     const filesInput = document.getElementById("extensions-files-input") as HTMLInputElement;
@@ -310,6 +314,46 @@ const lang = getLangFromUrl(Astro.url);
         .forEach((btn) => {
           btn.disabled = next;
         });
+    };
+
+    // Notify the workspace host (when embedded in a frame) that the
+    // installed-extension set changed, so it can restart/stop workers
+    // in place instead of this page reloading. Standalone there is no
+    // host in this page; the change takes effect on next workspace load.
+    const notifyExtReload = (extId?: string) => {
+      try {
+        if (window.parent !== window) {
+          window.parent.postMessage(
+            extId
+              ? { type: "superfission-ext-reload", extId }
+              : { type: "superfission-ext-reload" },
+            location.origin,
+          );
+        }
+      } catch (e) {
+        console.error("[extensions] could not notify host of extension change", e);
+      }
+    };
+
+    // Re-rendering replaces card DOM, which drops focus. Cheap focus
+    // preservation: refocus the same action button for the same card.
+    const focusCardButton = (id: string, action: string): boolean => {
+      try {
+        const target = Array.from(
+          list.querySelectorAll<HTMLButtonElement>("button[data-ext-action]"),
+        ).find(
+          (btn) =>
+            btn.getAttribute("data-ext-id") === id &&
+            btn.getAttribute("data-ext-action") === action,
+        );
+        if (target) {
+          target.focus({ preventScroll: true });
+          return true;
+        }
+      } catch {
+        // Focus restoration is best-effort only.
+      }
+      return false;
     };
 
     const permissionLabelsFor = (ext: InstalledExtension): string[] => {
@@ -449,7 +493,7 @@ const lang = getLangFromUrl(Astro.url);
         list.innerHTML = "";
         showError(errorMessage(wrapStoreError(e)));
         status.textContent =
-          "Could not load the installed extensions list. Reload the page to try again.";
+          "Could not load the installed extensions list. Use the Reload button to try again.";
         return false;
       }
       empty.hidden = rendered.length > 0;
@@ -594,9 +638,27 @@ const lang = getLangFromUrl(Astro.url);
       rememberStatusForPicker();
       filesInput.click();
     });
-    reloadButton.addEventListener("click", () => {
+    reloadButton.addEventListener("click", async () => {
       if (busy) return;
-      location.reload();
+      clearError();
+      setBusy(true);
+      try {
+        const renderedOk = await renderExtensions();
+        if (renderedOk) {
+          notifyExtReload();
+          status.textContent = "Extensions list refreshed.";
+        }
+        // On failure renderExtensions already reported the error/status;
+        // the user can retry via this same Reload button.
+      } catch (e) {
+        console.error("[extensions] could not refresh installed list", e);
+        showError(errorMessage(wrapStoreError(e)));
+        status.textContent =
+          "Could not load the installed extensions list. Use the Reload button to try again.";
+      } finally {
+        setBusy(false);
+        reloadButton.focus({ preventScroll: true });
+      }
     });
 
     loadButton.addEventListener("click", async () => {
@@ -610,6 +672,7 @@ const lang = getLangFromUrl(Astro.url);
       setBusy(true);
       status.textContent = "Loading unpacked extension…";
       let installedName = "";
+      let installedId = "";
       let warningLines: string[] = [];
       let installOk = false;
       try {
@@ -820,7 +883,11 @@ const lang = getLangFromUrl(Astro.url);
         }
         installedName = displayName;
 
-        const id = generateId();
+        const keyId =
+          typeof (manifest as any).key === "string"
+            ? await deriveExtensionIdFromKey((manifest as any).key)
+            : null;
+        const id = keyId ?? generateId();
         const now = Date.now();
         try {
           await saveExtension(
@@ -853,6 +920,8 @@ const lang = getLangFromUrl(Astro.url);
         folderInput.value = "";
         filesInput.value = "";
         installOk = true;
+        installedId = id;
+        notifyExtReload(id);
       } catch (e) {
         const wrapped = isExtensionError(e)
           ? e
@@ -879,7 +948,7 @@ const lang = getLangFromUrl(Astro.url);
           const renderedOk = await renderExtensions();
           if (!renderedOk) {
             clearError();
-            status.textContent = `Installed “${installedName || "extension"}”, but the installed list could not be refreshed. Reload the page to see it.`;
+            status.textContent = `Installed “${installedName || "extension"}”, but the installed list could not be refreshed. Use the Reload button to see it.`;
           } else {
             status.textContent = installedStatus;
           }
@@ -890,10 +959,13 @@ const lang = getLangFromUrl(Astro.url);
             renderError,
           );
           clearError();
-          status.textContent = `Installed “${installedName || "extension"}”, but the installed list could not be displayed. Reload the page to see it.`;
+          status.textContent = `Installed “${installedName || "extension"}”, but the installed list could not be displayed. Use the Reload button to see it.`;
         }
       }
       setBusy(false);
+      if (!(installOk && installedId && focusCardButton(installedId, "toggle"))) {
+        loadButton.focus({ preventScroll: true });
+      }
     });
 
     list.addEventListener("click", async (event) => {
@@ -930,7 +1002,7 @@ const lang = getLangFromUrl(Astro.url);
       if (busy) return;
       setBusy(true);
       clearError();
-      let reloading = false;
+      let actionSucceeded = false;
       try {
         if (action === "toggle") {
           try {
@@ -938,9 +1010,21 @@ const lang = getLangFromUrl(Astro.url);
           } catch (e) {
             throw wrapStoreError(e);
           }
-          reloading = true;
-          location.reload();
-          return;
+          actionSucceeded = true;
+          notifyExtReload(id);
+          const stateLabel = ext.enabled ? "Disabled" : "Enabled";
+          status.textContent = `${stateLabel} “${ext.name || "extension"}”.`;
+          try {
+            const renderedOk = await renderExtensions();
+            if (!renderedOk) {
+              clearError();
+              status.textContent = `${stateLabel} “${ext.name || "extension"}”, but the installed list could not be refreshed. Use the Reload button to see it.`;
+            }
+          } catch (renderError) {
+            console.error("[extensions] could not render list after toggle", renderError);
+            clearError();
+            status.textContent = `${stateLabel} “${ext.name || "extension"}”, but the installed list could not be displayed. Use the Reload button to see it.`;
+          }
         }
         if (action === "remove") {
           try {
@@ -948,24 +1032,31 @@ const lang = getLangFromUrl(Astro.url);
           } catch (e) {
             throw wrapStoreError(e);
           }
+          actionSucceeded = true;
+          notifyExtReload(id);
           status.textContent = `Removed “${ext.name || "extension"}”.`;
           try {
             const renderedOk = await renderExtensions();
             if (!renderedOk) {
               clearError();
-              status.textContent = `Removed “${ext.name || "extension"}”, but the installed list could not be refreshed. Reload the page to see it.`;
+              status.textContent = `Removed “${ext.name || "extension"}”, but the installed list could not be refreshed. Use the Reload button to see it.`;
             }
           } catch (renderError) {
             console.error("[extensions] could not render list after remove", renderError);
             clearError();
-            status.textContent = `Removed “${ext.name || "extension"}”, but the installed list could not be displayed. Reload the page to see it.`;
+            status.textContent = `Removed “${ext.name || "extension"}”, but the installed list could not be displayed. Use the Reload button to see it.`;
           }
         }
       } catch (e) {
         console.error("[extensions] extension action failed", e);
         showError(errorMessage(isExtensionError(e) ? e : wrapStoreError(e)));
       } finally {
-        if (!reloading) setBusy(false);
+        setBusy(false);
+        if (actionSucceeded && action === "remove") {
+          reloadButton.focus({ preventScroll: true });
+        } else if (id && action) {
+          focusCardButton(id, action);
+        }
       }
     });
 
@@ -976,13 +1067,15 @@ const lang = getLangFromUrl(Astro.url);
       } else {
         delete root.dataset.initialized;
       }
+      delete root.dataset.initializing;
     } catch (initialError) {
       console.error("[extensions] initial render failed", initialError);
       delete root.dataset.initialized;
+      delete root.dataset.initializing;
       empty.hidden = true;
       showError(errorMessage(wrapStoreError(initialError)));
       status.textContent =
-        "Could not load the installed extensions list. Reload the page to try again.";
+        "Could not load the installed extensions list. Use the Reload button to try again.";
     }
   };
 

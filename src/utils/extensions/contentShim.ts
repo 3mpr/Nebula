@@ -37,6 +37,11 @@ export interface ContentShimOptions {
     i18n?: ContentShimI18nOptions;
     resources?: Record<string, string>;
     privileged?: boolean;
+    /**
+     * Package-relative directory of the privileged page (popup/options), used
+     * to resolve relative `fetch()` URLs against the extension package.
+     */
+    pageDir?: string;
 }
 
 export type ContentShimSourceOptions = ContentShimOptions;
@@ -61,13 +66,14 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
     const manifestJson = safeJsonForEmbed(opts?.manifest ?? {}, "{}");
     const i18nJson = safeJsonForEmbed(opts?.i18n ?? {}, "{}");
     const resourcesJson = safeJsonForEmbed(opts?.resources ?? {}, "{}");
+    const pageDirJson = safeJsonForEmbed(opts?.pageDir ?? "", '""');
     const privilegedJson = opts?.privileged ? "true" : "false";
     return `(function () {
   'use strict';
   var EXT_ID = ${idJson};
   var NS = ${nsJson};
   var MARKER = ${markerJson};
-  var OPTS = { manifest: ${manifestJson}, i18n: ${i18nJson}, resources: ${resourcesJson}, privileged: ${privilegedJson} };
+  var OPTS = { manifest: ${manifestJson}, i18n: ${i18nJson}, resources: ${resourcesJson}, pageDir: ${pageDirJson}, privileged: ${privilegedJson} };
   var PRIVILEGED = !!(OPTS && OPTS.privileged);
   var MANIFEST = OPTS && OPTS.manifest && typeof OPTS.manifest === 'object' && !Array.isArray(OPTS.manifest) ? OPTS.manifest : {};
   var I18N_OPTS = OPTS && OPTS.i18n && typeof OPTS.i18n === 'object' && !Array.isArray(OPTS.i18n) ? OPTS.i18n : {};
@@ -342,13 +348,25 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
       onChanged: listenerRegistry(storageAreaListeners[area]),
       getBytesInUse: function () {
         var split = takeCallback(arguments);
-        return withCallback(Promise.resolve(0), split.callback);
+        var keysArg = split.args.length ? split.args[0] : null;
+        return withCallback(
+          request('storage', { area: area, op: 'getBytesInUse', keys: keysArg }).then(
+            function (v) { return typeof v === 'number' ? v : Number(v || 0); },
+            function () { return 0; }
+          ),
+          split.callback
+        );
       }
     };
     if (area === 'session') {
       areaObject.setAccessLevel = function () {
         var split = takeCallback(arguments);
-        return withCallback(Promise.resolve(undefined), split.callback);
+        var details = split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {};
+        var level = typeof details.accessLevel === 'string' ? details.accessLevel : (typeof split.args[0] === 'string' ? split.args[0] : 'TRUSTED_CONTEXTS');
+        return withCallback(
+          request('storage', { area: 'session', op: 'setAccessLevel', accessLevel: level, details: details }).then(function () { return undefined; }),
+          split.callback
+        );
       };
     }
     return areaObject;
@@ -1206,27 +1224,58 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
     if (lower.slice(-4) === '.txt') return 'text/plain';
     return 'text/plain';
   }
+  var PAGE_DIR = (OPTS && typeof OPTS.pageDir === 'string' && OPTS.pageDir) || '';
   var blobUrlCache = {};
-  function getExtensionURL(path) {
-    var normalized = normalizeExtPath(path);
-    var raw = path === undefined || path === null ? '' : String(path);
-    var candidates = [normalized, raw, raw.replace(/^\\//, ''), './' + normalized, '/' + normalized];
-    var hitKey = null;
+  function isResourceUrlValue(value) {
+    return typeof value === 'string' && /^(blob:|data:|https?:\\/\\/|chrome-extension:\\/\\/)/i.test(value);
+  }
+  function resourceCandidatesForPath(rawPath, usePageDir) {
+    var raw = rawPath === undefined || rawPath === null ? '' : String(rawPath);
+    var clean = raw.split(/[?#]/)[0];
+    var normalized = normalizeExtPath(clean);
+    var list = [];
+    function push(candidate) {
+      if (candidate && list.indexOf(candidate) === -1) list.push(candidate);
+    }
+    if (usePageDir && PAGE_DIR && clean.charAt(0) !== '/') {
+      push(normalizeExtPath(PAGE_DIR + '/' + clean));
+    }
+    push(normalized);
+    try {
+      push(normalized.split('/').map(function (segment) {
+        try { return decodeURIComponent(segment); } catch (e) { return segment; }
+      }).join('/'));
+    } catch (e) {}
+    push(clean);
+    push(clean.replace(/^\\//, ''));
+    push('./' + normalized);
+    push('/' + normalized);
+    return list;
+  }
+  function lookupResource(candidates) {
+    if (!RESOURCES || typeof RESOURCES !== 'object') return null;
     for (var i = 0; i < candidates.length; i += 1) {
       var candidate = candidates[i];
       if (candidate && Object.prototype.hasOwnProperty.call(RESOURCES, candidate)) {
-        hitKey = candidate;
-        break;
+        return { key: candidate, value: RESOURCES[candidate] };
       }
     }
-    if (hitKey !== null) {
-      if (blobUrlCache[hitKey]) return blobUrlCache[hitKey];
+    return null;
+  }
+  function getExtensionURL(path) {
+    var normalized = normalizeExtPath(path);
+    var hit = lookupResource(resourceCandidatesForPath(path, false));
+    if (hit) {
+      // Host-supplied resource maps value files by blob:/data:/http(s): URL;
+      // return it directly instead of blobbing the URL text itself.
+      if (isResourceUrlValue(hit.value)) return hit.value;
+      if (blobUrlCache[hit.key]) return blobUrlCache[hit.key];
       try {
         if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-          var blob = new Blob([String(RESOURCES[hitKey])], { type: resourceMimeForPath(hitKey) });
+          var blob = new Blob([String(hit.value)], { type: resourceMimeForPath(hit.key) });
           var blobUrl = URL.createObjectURL(blob);
           if (blobUrl) {
-            blobUrlCache[hitKey] = blobUrl;
+            blobUrlCache[hit.key] = blobUrl;
             return blobUrl;
           }
         }
@@ -1234,6 +1283,111 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
     }
     return 'chrome-extension://' + EXT_ID + '/' + normalized;
   }
+  function fetchInputUrl(input) {
+    if (typeof input === 'string') return input;
+    if (input && typeof input === 'object') {
+      if (typeof input.href === 'string' && input.href) return input.href;
+      if (typeof input.url === 'string' && input.url) return input.url;
+    }
+    return null;
+  }
+  function resourceHitForFetchUrl(urlText) {
+    if (!urlText || typeof urlText !== 'string') return null;
+    var clean = urlText.split(/[?#]/)[0];
+    var chromeExt = /^chrome-extension:\\/\\/([^\\/]*)([\\s\\S]*)$/i.exec(clean);
+    if (chromeExt) {
+      var host = chromeExt[1];
+      if (host && EXT_ID && host !== EXT_ID) return null;
+      return lookupResource(resourceCandidatesForPath(chromeExt[2] || '', false));
+    }
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(clean)) return null;
+    if (clean.indexOf('//') === 0) return null;
+    return lookupResource(resourceCandidatesForPath(clean, true));
+  }
+  function decodeDataUrl(value) {
+    var comma = value.indexOf(',');
+    if (comma === -1) return null;
+    var meta = value.slice(0, comma);
+    var data = value.slice(comma + 1);
+    try {
+      if (/;base64/i.test(meta) && typeof atob === 'function') return { body: atob(data), binary: true };
+      return { body: decodeURIComponent(data), binary: false };
+    } catch (e) {
+      return null;
+    }
+  }
+  function responseForResourceHit(hit, nativeFetch, init) {
+    var value = hit.value;
+    var mime = resourceMimeForPath(hit.key);
+    var ResponseCtor = typeof Response !== 'undefined' ? Response : (typeof window !== 'undefined' ? window.Response : undefined);
+    if (isResourceUrlValue(value)) {
+      if (nativeFetch) {
+        try { return init ? nativeFetch(value, init) : nativeFetch(value); } catch (e) { return null; }
+      }
+      if (/^data:/i.test(value)) {
+        var decoded = decodeDataUrl(value);
+        if (decoded && ResponseCtor) {
+          try {
+            return Promise.resolve(new ResponseCtor(decoded.body, { status: 200, headers: { 'Content-Type': mime } }));
+          } catch (e) {}
+        }
+      }
+      return null;
+    }
+    if (ResponseCtor) {
+      try {
+        return Promise.resolve(new ResponseCtor(String(value), { status: 200, headers: { 'Content-Type': mime } }));
+      } catch (e) {}
+    }
+    if (nativeFetch && typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      try {
+        var blob = new Blob([String(value)], { type: mime });
+        var blobUrl = URL.createObjectURL(blob);
+        if (blobUrl) return init ? nativeFetch(blobUrl, init) : nativeFetch(blobUrl);
+      } catch (e) {}
+    }
+    return null;
+  }
+  function installExtensionFetchWrapper() {
+    try {
+      if (typeof window === 'undefined') return;
+      if (window.fetch && window.fetch.__sfExtFetchWrapper) return;
+      var nativeFetch = null;
+      try {
+        if (typeof window.fetch === 'function') nativeFetch = window.fetch.bind(window);
+      } catch (e) {}
+      if (!nativeFetch) {
+        try {
+          if (typeof fetch === 'function') nativeFetch = fetch;
+        } catch (e) {}
+      }
+      var hasResources = false;
+      try { hasResources = !!(RESOURCES && Object.keys(RESOURCES).length > 0); } catch (e) {}
+      if (!nativeFetch && !hasResources) return;
+      var wrapper = function (input, init) {
+        try {
+          var method = '';
+          if (init && typeof init.method === 'string') method = init.method;
+          else if (input && typeof input === 'object' && typeof input.method === 'string') method = input.method;
+          var hasBody = !!(init && init.body !== undefined && init.body !== null);
+          var methodAllows = !method || /^GET$/i.test(method) || /^HEAD$/i.test(method);
+          if (methodAllows && !hasBody) {
+            var urlText = fetchInputUrl(input);
+            var hit = urlText ? resourceHitForFetchUrl(urlText) : null;
+            if (hit) {
+              var synthesized = responseForResourceHit(hit, nativeFetch, init);
+              if (synthesized) return synthesized;
+            }
+          }
+        } catch (e) {}
+        if (nativeFetch) return nativeFetch.apply(window, arguments);
+        return Promise.reject(new TypeError('Failed to fetch'));
+      };
+      wrapper.__sfExtFetchWrapper = true;
+      window.fetch = wrapper;
+    } catch (e) {}
+  }
+  installExtensionFetchWrapper();
   var i18nMessages = {};
   try {
     var rawMessages = I18N_OPTS.messages && typeof I18N_OPTS.messages === 'object' ? I18N_OPTS.messages : {};
@@ -1405,19 +1559,83 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
       },
       reload: function () {
         var split = takeCallback(arguments);
-        return withCallback(Promise.resolve(undefined), split.callback);
+        var tabId = typeof split.args[0] === 'number' ? split.args[0] : undefined;
+        var reloadProperties = split.args[1] && typeof split.args[1] === 'object' ? split.args[1] : (split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {});
+        return withCallback(request('tabs', { op: 'reload', tabId: tabId, reloadProperties: reloadProperties }).then(function () { return undefined; }), split.callback);
       },
       discard: function () {
         var split = takeCallback(arguments);
-        return withCallback(Promise.resolve(undefined), split.callback);
+        return withCallback(request('tabs', { op: 'discard', tabId: split.args[0] }), split.callback);
+      },
+      duplicate: function () {
+        var split = takeCallback(arguments);
+        return withCallback(request('tabs', { op: 'duplicate', tabId: split.args[0] }), split.callback);
       },
       highlight: function () {
         var split = takeCallback(arguments);
-        return withCallback(Promise.resolve(undefined), split.callback);
+        var highlightInfo = split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {};
+        return withCallback(request('tabs', { op: 'highlight', highlightInfo: highlightInfo }), split.callback);
       },
       move: function () {
         var split = takeCallback(arguments);
-        return withCallback(Promise.resolve(undefined), split.callback);
+        var moveProperties = split.args[1] && typeof split.args[1] === 'object' ? split.args[1] : {};
+        return withCallback(request('tabs', { op: 'move', tabIds: split.args[0], moveProperties: moveProperties }), split.callback);
+      },
+      executeScript: function () {
+        var split = takeCallback(arguments);
+        var tabId = typeof split.args[0] === 'number' ? split.args[0] : undefined;
+        var details = split.args[1] && typeof split.args[1] === 'object' ? split.args[1] : (split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {});
+        var target = {};
+        if (tabId !== undefined) target.tabId = tabId;
+        else if (details.tabId !== undefined) target.tabId = details.tabId;
+        if (details.allFrames) target.allFrames = true;
+        if (details.frameId !== undefined) target.frameIds = [details.frameId];
+        var opts = { target: target };
+        if (typeof details.file === 'string') opts.files = [details.file];
+        else if (Array.isArray(details.files)) opts.files = details.files;
+        if (typeof details.code === 'string') opts.code = details.code;
+        if (typeof details.runAt === 'string') opts.runAt = details.runAt;
+        return withCallback(
+          request('scripting', { op: 'executeScript', options: opts }).then(function (rows) {
+            if (!Array.isArray(rows)) return [];
+            return rows.map(function (entry) {
+              return entry && typeof entry === 'object' && Object.prototype.hasOwnProperty.call(entry, 'result') ? entry.result : entry;
+            });
+          }),
+          split.callback
+        );
+      },
+      insertCSS: function () {
+        var split = takeCallback(arguments);
+        var tabId = typeof split.args[0] === 'number' ? split.args[0] : undefined;
+        var details = split.args[1] && typeof split.args[1] === 'object' ? split.args[1] : (split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {});
+        var target = {};
+        if (tabId !== undefined) target.tabId = tabId;
+        else if (details.tabId !== undefined) target.tabId = details.tabId;
+        if (details.allFrames) target.allFrames = true;
+        if (details.frameId !== undefined) target.frameIds = [details.frameId];
+        var opts = { target: target };
+        if (typeof details.file === 'string') opts.files = [details.file];
+        else if (Array.isArray(details.files)) opts.files = details.files;
+        if (typeof details.code === 'string') opts.css = details.code;
+        else if (typeof details.css === 'string') opts.css = details.css;
+        return withCallback(request('scripting', { op: 'insertCSS', options: opts }).then(function () { return undefined; }), split.callback);
+      },
+      removeCSS: function () {
+        var split = takeCallback(arguments);
+        var tabId = typeof split.args[0] === 'number' ? split.args[0] : undefined;
+        var details = split.args[1] && typeof split.args[1] === 'object' ? split.args[1] : (split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {});
+        var target = {};
+        if (tabId !== undefined) target.tabId = tabId;
+        else if (details.tabId !== undefined) target.tabId = details.tabId;
+        if (details.allFrames) target.allFrames = true;
+        if (details.frameId !== undefined) target.frameIds = [details.frameId];
+        var opts = { target: target };
+        if (typeof details.file === 'string') opts.files = [details.file];
+        else if (Array.isArray(details.files)) opts.files = details.files;
+        if (typeof details.code === 'string') opts.css = details.code;
+        else if (typeof details.css === 'string') opts.css = details.css;
+        return withCallback(request('scripting', { op: 'removeCSS', options: opts }).then(function () { return undefined; }), split.callback);
       },
       onUpdated: listenerRegistry(tabsUpdatedListeners),
       onActivated: listenerRegistry(tabsActivatedListeners),
@@ -1740,6 +1958,7 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
         var existing = findIndex(stored.id);
         if (existing >= 0) items[existing] = stored;
         else items.push(stored);
+        request('context-menus', { op: 'create', createProperties: stored, id: stored.id }).catch(function () {});
         return withCallback(Promise.resolve(stored.id), split.callback);
       },
       update: function () {
@@ -1757,17 +1976,24 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
         if (idx >= 0) {
           Object.keys(props).forEach(function (key) { items[idx][key] = props[key]; });
         }
+        if (id !== undefined && id !== null) {
+          request('context-menus', { op: 'update', id: String(id), updateProperties: props }).catch(function () {});
+        }
         return withCallback(Promise.resolve(undefined), split.callback);
       },
       remove: function () {
         var split = takeCallback(arguments);
         var idx = findIndex(split.args[0]);
         if (idx >= 0) items.splice(idx, 1);
+        if (split.args[0] !== undefined && split.args[0] !== null) {
+          request('context-menus', { op: 'remove', id: String(split.args[0]) }).catch(function () {});
+        }
         return withCallback(Promise.resolve(undefined), split.callback);
       },
       removeAll: function () {
         var split = takeCallback(arguments);
         items.length = 0;
+        request('context-menus', { op: 'removeAll' }).catch(function () {});
         return withCallback(Promise.resolve(undefined), split.callback);
       },
       getAll: function () {
@@ -1882,33 +2108,152 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
       create: function () {
         var split = takeCallback(arguments);
         var id = null;
-        if (typeof split.args[0] === 'string') id = split.args[0];
+        var options = {};
+        if (typeof split.args[0] === 'string') {
+          id = split.args[0];
+          if (split.args[1] && typeof split.args[1] === 'object') options = split.args[1];
+        } else if (split.args[0] && typeof split.args[0] === 'object') {
+          options = split.args[0];
+        }
         if (!id) {
           seq += 1;
           id = '__sf_notification_' + seq;
         }
-        return withCallback(Promise.resolve(id), split.callback);
+        return withCallback(
+          request('notifications', { op: 'create', notificationId: id, id: id, options: options }).then(
+            function (res) { return typeof res === 'string' && res ? res : id; },
+            function () { return id; }
+          ),
+          split.callback
+        );
       },
       update: function () {
         var split = takeCallback(arguments);
-        return withCallback(Promise.resolve(true), split.callback);
+        var id = typeof split.args[0] === 'string' ? split.args[0] : '';
+        var options = split.args[1] && typeof split.args[1] === 'object' ? split.args[1] : {};
+        return withCallback(
+          request('notifications', { op: 'update', notificationId: id, id: id, options: options }).then(
+            function (res) { return !!res; },
+            function () { return true; }
+          ),
+          split.callback
+        );
       },
       clear: function () {
         var split = takeCallback(arguments);
-        return withCallback(Promise.resolve(true), split.callback);
+        var id = typeof split.args[0] === 'string' ? split.args[0] : '';
+        return withCallback(
+          request('notifications', { op: 'clear', notificationId: id, id: id }).then(
+            function (res) { return !!res; },
+            function () { return true; }
+          ),
+          split.callback
+        );
       },
       getAll: function () {
         var split = takeCallback(arguments);
-        return withCallback(Promise.resolve({}), split.callback);
+        return withCallback(
+          request('notifications', { op: 'getAll' }).then(
+            function (res) { return res && typeof res === 'object' ? res : {}; },
+            function () { return {}; }
+          ),
+          split.callback
+        );
       },
       getPermissionLevel: function () {
         var split = takeCallback(arguments);
-        return withCallback(Promise.resolve('granted'), split.callback);
+        return withCallback(
+          request('notifications', { op: 'getPermissionLevel' }).then(
+            function (res) { return typeof res === 'string' ? res : 'granted'; },
+            function () { return 'granted'; }
+          ),
+          split.callback
+        );
       },
       onClicked: listenerRegistry(notificationClickedListeners),
       onClosed: listenerRegistry(notificationClosedListeners),
       onButtonClicked: listenerRegistry(notificationButtonClickedListeners),
       onShowSettings: listenerRegistry(notificationShowSettingsListeners)
+    };
+  }
+  function makeScriptingNamespace() {
+    if (!PRIVILEGED) {
+      return unsupportedApi(
+        'chrome.scripting',
+        [
+          'executeScript',
+          'getRegisteredContentScripts',
+          'insertCSS',
+          'registerContentScripts',
+          'removeCSS',
+          'unregisterContentScripts',
+          'updateContentScripts'
+        ],
+        []
+      );
+    }
+    return {
+      executeScript: function () {
+        var split = takeCallback(arguments);
+        var raw = split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {};
+        var options = {};
+        Object.keys(raw).forEach(function (k) {
+          if (k !== 'func') options[k] = raw[k];
+        });
+        if (typeof raw.func === 'function') {
+          var src = String(raw.func);
+          if (src.indexOf('[native code]') >= 0) {
+            return withCallback(Promise.reject(new TypeError('scripting.executeScript func cannot be native code')), split.callback);
+          }
+          options.funcSource = src;
+          if (raw.args !== undefined) {
+            if (!Array.isArray(raw.args)) {
+              return withCallback(Promise.reject(new TypeError('scripting.executeScript args must be an array')), split.callback);
+            }
+            for (var i = 0; i < raw.args.length; i += 1) {
+              if (raw.args[i] === undefined || typeof raw.args[i] === 'function' || typeof raw.args[i] === 'symbol' || typeof raw.args[i] === 'bigint') {
+                return withCallback(Promise.reject(new TypeError('scripting.executeScript args must be JSON-serializable')), split.callback);
+              }
+            }
+            try {
+              options.args = JSON.parse(JSON.stringify(raw.args));
+            } catch (e) {
+              return withCallback(Promise.reject(new TypeError('scripting.executeScript args must be JSON-serializable')), split.callback);
+            }
+          }
+        }
+        return withCallback(request('scripting', { op: 'executeScript', options: options }), split.callback);
+      },
+      insertCSS: function () {
+        var split = takeCallback(arguments);
+        var options = split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {};
+        return withCallback(request('scripting', { op: 'insertCSS', options: options }).then(function () { return undefined; }), split.callback);
+      },
+      removeCSS: function () {
+        var split = takeCallback(arguments);
+        var options = split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {};
+        return withCallback(request('scripting', { op: 'removeCSS', options: options }).then(function () { return undefined; }), split.callback);
+      },
+      registerContentScripts: function () {
+        var split = takeCallback(arguments);
+        var scripts = Array.isArray(split.args[0]) ? split.args[0] : [];
+        return withCallback(request('scripting', { op: 'registerContentScripts', scripts: scripts }).then(function () { return undefined; }), split.callback);
+      },
+      unregisterContentScripts: function () {
+        var split = takeCallback(arguments);
+        var filter = split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {};
+        return withCallback(request('scripting', { op: 'unregisterContentScripts', ids: filter.ids }).then(function () { return undefined; }), split.callback);
+      },
+      updateContentScripts: function () {
+        var split = takeCallback(arguments);
+        var scripts = Array.isArray(split.args[0]) ? split.args[0] : [];
+        return withCallback(request('scripting', { op: 'updateContentScripts', scripts: scripts }).then(function () { return undefined; }), split.callback);
+      },
+      getRegisteredContentScripts: function () {
+        var split = takeCallback(arguments);
+        var filter = split.args[0] && typeof split.args[0] === 'object' ? split.args[0] : {};
+        return withCallback(request('scripting', { op: 'getRegisteredContentScripts', ids: filter.ids }), split.callback);
+      }
     };
   }
   var runtimeObject = {
@@ -1918,11 +2263,19 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
       return cloneManifestValue(MANIFEST);
     },
     getURL: getExtensionURL,
-    sendMessage: function (message, callback) {
-      var cb = typeof callback === 'function' ? callback : null;
-      if (arguments.length > 2 && typeof arguments[2] === 'function') cb = arguments[2];
-      else if (arguments.length === 2 && typeof arguments[1] === 'function') cb = arguments[1];
-      return withCallback(request('runtime-message', message), cb);
+    getBackgroundPage: function () {
+      var split = takeCallback(arguments);
+      return withCallback(Promise.resolve(null), split.callback);
+    },
+    sendMessage: function () {
+      var split = takeCallback(arguments);
+      if (typeof split.args[0] === 'string' && split.args.length >= 2) {
+        return withCallback(
+          request('runtime-message', { targetExtId: split.args[0], extensionId: split.args[0], message: split.args[1], options: split.args[2] }),
+          split.callback
+        );
+      }
+      return withCallback(request('runtime-message', split.args[0]), split.callback);
     },
     onMessage: listenerRegistry(listeners),
     onMessageExternal: listenerRegistry(externalMessageListeners),
@@ -1938,16 +2291,40 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
     }
   };
   runtimeRef = runtimeObject;
+  var actionNs = makeActionNamespace();
+  var managedArea = {
+    get: function (keys, callback) {
+      var cb = typeof callback === 'function' ? callback : typeof keys === 'function' ? keys : null;
+      var k = typeof keys === 'function' ? null : keys === undefined ? null : keys;
+      return withCallback(request('storage', { area: 'managed', op: 'get', key: k, keys: k }).then(function (r) { return r && typeof r === 'object' ? r : {}; }, function () { return {}; }), cb);
+    },
+    getBytesInUse: function () {
+      var split = takeCallback(arguments);
+      return withCallback(Promise.resolve(0), split.callback);
+    },
+    set: function () { var s = takeCallback(arguments); return withCallback(Promise.reject(new Error('storage.managed is read-only')), s.callback); },
+    remove: function () { var s = takeCallback(arguments); return withCallback(Promise.reject(new Error('storage.managed is read-only')), s.callback); },
+    clear: function () { var s = takeCallback(arguments); return withCallback(Promise.reject(new Error('storage.managed is read-only')), s.callback); },
+    onChanged: listenerRegistry([])
+  };
   var chromeObject = {
     runtime: runtimeObject,
     extension: {
       id: EXT_ID,
-      getURL: getExtensionURL
+      getURL: getExtensionURL,
+      inIncognitoContext: false,
+      sendMessage: runtimeObject.sendMessage,
+      onMessage: runtimeObject.onMessage,
+      getBackgroundPage: function () { return null; },
+      getViews: function () { return []; },
+      isAllowedIncognitoAccess: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve(false), s.callback); },
+      isAllowedFileSchemeAccess: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve(false), s.callback); }
     },
     storage: {
       local: storageArea('local'),
       session: storageArea('session'),
       sync: storageArea('sync'),
+      managed: managedArea,
       onChanged: listenerRegistry(storageTopListeners)
     },
     i18n: {
@@ -1969,20 +2346,8 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
         );
       }
     },
-    action: makeActionNamespace(),
-    scripting: unsupportedApi(
-      'chrome.scripting',
-      [
-        'executeScript',
-        'getRegisteredContentScripts',
-        'insertCSS',
-        'registerContentScripts',
-        'removeCSS',
-        'unregisterContentScripts',
-        'updateContentScripts'
-      ],
-      []
-    ),
+    action: actionNs,
+    scripting: makeScriptingNamespace(),
     tabs: makeTabsNamespace(),
     alarms: makeAlarmsNamespace(),
     permissions: makePermissionsNamespace(),
@@ -1990,6 +2355,151 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
     commands: makeCommandsNamespace(),
     notifications: makeNotificationsNamespace()
   };
+  if (PRIVILEGED) {
+    chromeObject.browserAction = actionNs;
+    chromeObject.pageAction = actionNs;
+    chromeObject.windows = {
+      WINDOW_ID_NONE: -1,
+      WINDOW_ID_CURRENT: -2,
+      getAll: function () { var s = takeCallback(arguments); return withCallback(request('windows', { op: 'getAll', queryOptions: s.args[0] || {} }), s.callback); },
+      get: function () { var s = takeCallback(arguments); return withCallback(request('windows', { op: 'get', windowId: s.args[0], getInfo: s.args[1] || {} }), s.callback); },
+      getCurrent: function () { var s = takeCallback(arguments); return withCallback(request('windows', { op: 'getCurrent', getInfo: s.args[0] || {} }), s.callback); },
+      getLastFocused: function () { var s = takeCallback(arguments); return withCallback(request('windows', { op: 'getLastFocused', getInfo: s.args[0] || {} }), s.callback); },
+      create: function () { var s = takeCallback(arguments); return withCallback(request('windows', { op: 'create', createData: s.args[0] || {} }), s.callback); },
+      update: function () { var s = takeCallback(arguments); return withCallback(request('windows', { op: 'update', windowId: s.args[0], updateInfo: s.args[1] || {} }), s.callback); },
+      remove: function () { var s = takeCallback(arguments); return withCallback(request('windows', { op: 'remove', windowId: s.args[0] }).then(function () { return undefined; }), s.callback); },
+      onCreated: listenerRegistry([]),
+      onRemoved: listenerRegistry([]),
+      onFocusChanged: listenerRegistry([])
+    };
+    chromeObject.cookies = {
+      get: function () { var s = takeCallback(arguments); return withCallback(request('cookies', { op: 'get', details: s.args[0] || {} }), s.callback); },
+      getAll: function () { var s = takeCallback(arguments); return withCallback(request('cookies', { op: 'getAll', details: s.args[0] || {} }), s.callback); },
+      set: function () { var s = takeCallback(arguments); return withCallback(request('cookies', { op: 'set', details: s.args[0] || {} }), s.callback); },
+      remove: function () { var s = takeCallback(arguments); return withCallback(request('cookies', { op: 'remove', details: s.args[0] || {} }), s.callback); },
+      getAllCookieStores: function () { var s = takeCallback(arguments); return withCallback(request('cookies', { op: 'getAllCookieStores' }), s.callback); },
+      onChanged: listenerRegistry([])
+    };
+    chromeObject.downloads = {
+      download: function () { var s = takeCallback(arguments); return withCallback(request('downloads', { op: 'download', options: s.args[0] || {} }), s.callback); },
+      search: function () { var s = takeCallback(arguments); return withCallback(request('downloads', { op: 'search', query: s.args[0] || {} }), s.callback); },
+      cancel: function () { var s = takeCallback(arguments); return withCallback(request('downloads', { op: 'cancel', id: s.args[0] }).then(function () { return undefined; }), s.callback); },
+      pause: function () { var s = takeCallback(arguments); return withCallback(request('downloads', { op: 'pause', id: s.args[0] }).then(function () { return undefined; }), s.callback); },
+      resume: function () { var s = takeCallback(arguments); return withCallback(request('downloads', { op: 'resume', id: s.args[0] }).then(function () { return undefined; }), s.callback); },
+      erase: function () { var s = takeCallback(arguments); return withCallback(request('downloads', { op: 'erase', query: s.args[0] || {} }), s.callback); },
+      onCreated: listenerRegistry([]),
+      onChanged: listenerRegistry([]),
+      onErased: listenerRegistry([])
+    };
+    chromeObject.history = {
+      search: function () { var s = takeCallback(arguments); return withCallback(request('history', { op: 'search', query: s.args[0] || {} }), s.callback); },
+      getVisits: function () { var s = takeCallback(arguments); return withCallback(request('history', { op: 'getVisits', details: s.args[0] || {} }), s.callback); },
+      addUrl: function () { var s = takeCallback(arguments); return withCallback(request('history', { op: 'addUrl', details: s.args[0] || {} }).then(function () { return undefined; }), s.callback); },
+      deleteUrl: function () { var s = takeCallback(arguments); return withCallback(request('history', { op: 'deleteUrl', details: s.args[0] || {} }).then(function () { return undefined; }), s.callback); },
+      deleteRange: function () { var s = takeCallback(arguments); return withCallback(request('history', { op: 'deleteRange', details: s.args[0] || {} }).then(function () { return undefined; }), s.callback); },
+      onVisited: listenerRegistry([]),
+      onVisitRemoved: listenerRegistry([])
+    };
+    chromeObject.bookmarks = {
+      getTree: function () { var s = takeCallback(arguments); return withCallback(request('bookmarks', { op: 'getTree' }), s.callback); },
+      get: function () { var s = takeCallback(arguments); return withCallback(request('bookmarks', { op: 'get', id: s.args[0], ids: s.args[0] }), s.callback); },
+      getRecent: function () { var s = takeCallback(arguments); return withCallback(request('bookmarks', { op: 'getRecent', n: s.args[0] }), s.callback); },
+      getSubTree: function () { var s = takeCallback(arguments); return withCallback(request('bookmarks', { op: 'getSubTree', id: s.args[0] }), s.callback); },
+      getChildren: function () { var s = takeCallback(arguments); return withCallback(request('bookmarks', { op: 'getChildren', id: s.args[0] }), s.callback); },
+      search: function () { var s = takeCallback(arguments); return withCallback(request('bookmarks', { op: 'search', query: s.args[0] }), s.callback); },
+      create: function () { var s = takeCallback(arguments); return withCallback(request('bookmarks', { op: 'create', details: s.args[0] || {} }), s.callback); },
+      update: function () { var s = takeCallback(arguments); return withCallback(request('bookmarks', { op: 'update', id: s.args[0], changes: s.args[1] || {} }), s.callback); },
+      move: function () { var s = takeCallback(arguments); return withCallback(request('bookmarks', { op: 'move', id: s.args[0], destination: s.args[1] || {} }), s.callback); },
+      remove: function () { var s = takeCallback(arguments); return withCallback(request('bookmarks', { op: 'remove', id: s.args[0] }).then(function () { return undefined; }), s.callback); },
+      removeTree: function () { var s = takeCallback(arguments); return withCallback(request('bookmarks', { op: 'removeTree', id: s.args[0] }).then(function () { return undefined; }), s.callback); },
+      onCreated: listenerRegistry([]),
+      onChanged: listenerRegistry([]),
+      onRemoved: listenerRegistry([]),
+      onMoved: listenerRegistry([])
+    };
+    chromeObject.declarativeNetRequest = {
+      ResourceType: { MAIN_FRAME: 'main_frame', SUB_FRAME: 'sub_frame', STYLESHEET: 'stylesheet', SCRIPT: 'script', IMAGE: 'image', FONT: 'font', OBJECT: 'object', XMLHTTPREQUEST: 'xmlhttprequest', PING: 'ping', MEDIA: 'media', WEBSOCKET: 'websocket', OTHER: 'other' },
+      RuleActionType: { BLOCK: 'block', REDIRECT: 'redirect', ALLOW: 'allow', UPGRADE_SCHEME: 'upgradeScheme', MODIFY_HEADERS: 'modifyHeaders', ALLOW_ALL_REQUESTS: 'allowAllRequests' },
+      HeaderOperation: { APPEND: 'append', SET: 'set', REMOVE: 'remove' },
+      updateDynamicRules: function () { var s = takeCallback(arguments); var o = s.args[0] || {}; return withCallback(request('declarative-net-request', { op: 'updateDynamicRules', options: o, addRules: o.addRules, removeRuleIds: o.removeRuleIds }).then(function () { return undefined; }), s.callback); },
+      updateSessionRules: function () { var s = takeCallback(arguments); var o = s.args[0] || {}; return withCallback(request('declarative-net-request', { op: 'updateSessionRules', options: o, addRules: o.addRules, removeRuleIds: o.removeRuleIds }).then(function () { return undefined; }), s.callback); },
+      getDynamicRules: function () { var s = takeCallback(arguments); return withCallback(request('declarative-net-request', { op: 'getDynamicRules' }), s.callback); },
+      getSessionRules: function () { var s = takeCallback(arguments); return withCallback(request('declarative-net-request', { op: 'getSessionRules' }), s.callback); },
+      getEnabledRulesets: function () { var s = takeCallback(arguments); return withCallback(request('declarative-net-request', { op: 'getEnabledRulesets' }), s.callback); },
+      updateEnabledRulesets: function () { var s = takeCallback(arguments); var o = s.args[0] || {}; return withCallback(request('declarative-net-request', { op: 'updateEnabledRulesets', options: o, enableRulesetIds: o.enableRulesetIds, disableRulesetIds: o.disableRulesetIds }).then(function () { return undefined; }), s.callback); },
+      getMatchedRules: function () { var s = takeCallback(arguments); return withCallback(request('declarative-net-request', { op: 'getMatchedRules', options: s.args[0] || {} }), s.callback); },
+      onRuleMatchedDebug: listenerRegistry([])
+    };
+    chromeObject.sidePanel = {
+      setOptions: function () { var s = takeCallback(arguments); return withCallback(request('side-panel', { op: 'setOptions', options: s.args[0] || {} }).then(function () { return undefined; }), s.callback); },
+      getOptions: function () { var s = takeCallback(arguments); return withCallback(request('side-panel', { op: 'getOptions', options: s.args[0] || {} }), s.callback); },
+      open: function () { var s = takeCallback(arguments); return withCallback(request('side-panel', { op: 'open', options: s.args[0] || {} }).then(function () { return undefined; }), s.callback); },
+      setPanelBehavior: function () { var s = takeCallback(arguments); return withCallback(request('side-panel', { op: 'setPanelBehavior', behavior: s.args[0] || {} }).then(function () { return undefined; }), s.callback); },
+      getPanelBehavior: function () { var s = takeCallback(arguments); return withCallback(request('side-panel', { op: 'getPanelBehavior' }), s.callback); }
+    };
+    chromeObject.webNavigation = {
+      getFrame: function () { var s = takeCallback(arguments); return withCallback(request('webnavigation', { op: 'getFrame', details: s.args[0] || {} }), s.callback); },
+      getAllFrames: function () { var s = takeCallback(arguments); return withCallback(request('webnavigation', { op: 'getAllFrames', details: s.args[0] || {} }), s.callback); },
+      onBeforeNavigate: listenerRegistry([]),
+      onCommitted: listenerRegistry([]),
+      onCompleted: listenerRegistry([]),
+      onDOMContentLoaded: listenerRegistry([]),
+      onHistoryStateUpdated: listenerRegistry([]),
+      onReferenceFragmentUpdated: listenerRegistry([]),
+      onErrorOccurred: listenerRegistry([])
+    };
+    chromeObject.management = {
+      getSelf: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve({ id: EXT_ID, name: (MANIFEST && MANIFEST.name) || '', version: (MANIFEST && MANIFEST.version) || '0.0.0', enabled: true, installType: 'development', type: 'extension' }), s.callback); },
+      getAll: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve([{ id: EXT_ID, name: (MANIFEST && MANIFEST.name) || '', version: (MANIFEST && MANIFEST.version) || '0.0.0', enabled: true, installType: 'development', type: 'extension' }]), s.callback); },
+      onInstalled: listenerRegistry([]),
+      onUninstalled: listenerRegistry([]),
+      onEnabled: listenerRegistry([]),
+      onDisabled: listenerRegistry([])
+    };
+    chromeObject.tabGroups = {
+      TAB_GROUP_ID_NONE: -1,
+      query: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve([]), s.callback); },
+      onCreated: listenerRegistry([]),
+      onUpdated: listenerRegistry([]),
+      onRemoved: listenerRegistry([])
+    };
+    chromeObject.idle = {
+      queryState: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve('active'), s.callback); },
+      setDetectionInterval: function () {},
+      onStateChanged: listenerRegistry([])
+    };
+    chromeObject.topSites = {
+      get: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve([]), s.callback); }
+    };
+    chromeObject.sessions = {
+      MAX_SESSION_RESULTS: 25,
+      getRecentlyClosed: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve([]), s.callback); },
+      onChanged: listenerRegistry([])
+    };
+    chromeObject.identity = {
+      getProfileUserInfo: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve({ email: '', id: '', link: '' }), s.callback); },
+      getRedirectURL: function () { return 'https://' + EXT_ID + '.chromiumapp.org/'; },
+      getAuthToken: function () { var s = takeCallback(arguments); return dualReject('chrome.identity.getAuthToken', s.callback); },
+      launchWebAuthFlow: function () { var s = takeCallback(arguments); return dualReject('chrome.identity.launchWebAuthFlow', s.callback); },
+      onSignInChanged: listenerRegistry([])
+    };
+    chromeObject.omnibox = {
+      setDefaultSuggestion: function () {},
+      onInputStarted: listenerRegistry([]),
+      onInputChanged: listenerRegistry([]),
+      onInputEntered: listenerRegistry([]),
+      onInputCancelled: listenerRegistry([])
+    };
+    chromeObject.offscreen = {
+      createDocument: function () { var s = takeCallback(arguments); return dualReject('chrome.offscreen.createDocument', s.callback); },
+      closeDocument: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve(undefined), s.callback); },
+      hasDocument: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve(false), s.callback); }
+    };
+    chromeObject.system = {
+      cpu: { getInfo: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve({ numOfProcessors: 4, archName: 'x86_64', modelName: '', features: [], processors: [] }), s.callback); } },
+      memory: { getInfo: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve({ capacity: 8589934592, availableCapacity: 4294967296 }), s.callback); } }
+    };
+  }
   try {
     window.__sfExtChrome = window.__sfExtChrome || {};
     window.__sfExtChrome[EXT_ID] = chromeObject;

@@ -11,12 +11,23 @@ export const EXT_MESSAGE_NS = "superfission-ext";
 
 export type ExtMessageKind =
     | "runtime-message"
+    | "runtime-external-message"
     | "storage"
     | "tabs"
     | "action"
     | "alarms"
     | "scripting"
     | "permissions"
+    | "declarative-net-request"
+    | "cookies"
+    | "downloads"
+    | "history"
+    | "bookmarks"
+    | "context-menus"
+    | "windows"
+    | "notifications"
+    | "webnavigation"
+    | "side-panel"
     | "open-options-page"
     | "ready";
 
@@ -46,12 +57,23 @@ export interface ExtResponse extends ExtMessage {
 
 const EXT_MESSAGE_KINDS: ReadonlySet<string> = new Set<string>([
     "runtime-message",
+    "runtime-external-message",
     "storage",
     "tabs",
     "action",
     "alarms",
     "scripting",
     "permissions",
+    "declarative-net-request",
+    "cookies",
+    "downloads",
+    "history",
+    "bookmarks",
+    "context-menus",
+    "windows",
+    "notifications",
+    "webnavigation",
+    "side-panel",
     "open-options-page",
     "ready"
 ]);

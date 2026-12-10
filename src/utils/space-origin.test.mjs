@@ -53,7 +53,8 @@ test('games page redirects into the workspace instead of hosting its own frame',
 	);
 	assert.match(page, /gamesBrowserUrl/);
 	assert.match(page, /id="games-browser-link"/);
-	assert.match(page, /data-astro-reload/);
-	assert.match(page, /location\.replace/);
+	assert.doesNotMatch(page, /data-astro-reload/);
+	assert.match(page, /navigate\(link\.href/);
+	assert.match(page, /superfission-navigate-frame/);
 	assert.doesNotMatch(page, /createFrame|id="chango"/);
 });

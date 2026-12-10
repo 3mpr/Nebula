@@ -1,5 +1,12 @@
 import { contentScriptShimSource } from "./contentShim";
-import { escapeClosingTag, inlineLocalAssets, revokeExtensionPopupBlobUrls } from "./popup";
+import {
+    POPUP_CSP,
+    escapeClosingTag,
+    extensionShimResources,
+    inlineLocalAssets,
+    insertAtDocumentHead,
+    revokeExtensionPopupBlobUrls
+} from "./popup";
 import { getExtensionFile, getExtensionFileText } from "./store";
 import type { InstalledExtension } from "./types";
 
@@ -102,16 +109,19 @@ export function resolveOptionsPage(
     return null;
 }
 
-function resolveShimSource(
+async function resolveShimSource(
     extId: string,
     manifest?: unknown,
-    opts?: ExtensionOptionsOptions
-): string {
+    opts?: ExtensionOptionsOptions,
+    pageDir = ""
+): Promise<string> {
     const raw: unknown = contentScriptShimSource;
+    const resources = await extensionShimResources(extId, opts?.resources, opts?.onBlobUrl);
     const shimOpts = {
         manifest: manifest ?? opts?.manifest,
         i18n: opts?.i18n,
-        resources: opts?.resources,
+        resources,
+        pageDir,
         privileged: true
     };
     try {
@@ -139,7 +149,34 @@ function resolveShimSource(
 }
 
 function injectShim(html: string, shimSource: string): string {
-    if (!shimSource) return html;
+    // inlineLocalAssets strips author CSP metas; replace them with the
+    // popup CSP (first <head> child) ahead of the privileged shim, exactly
+    // like renderExtensionPopup — otherwise options pages ship CSP-less.
+    const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${POPUP_CSP}">`;
+    if (!shimSource) {
+        if (typeof DOMParser !== "undefined") {
+            try {
+                const doc = new DOMParser().parseFromString(html, "text/html");
+                let head = doc.head;
+                if (!head) {
+                    head = doc.createElement("head");
+                    if (doc.documentElement.firstChild) {
+                        doc.documentElement.insertBefore(head, doc.documentElement.firstChild);
+                    } else {
+                        doc.documentElement.appendChild(head);
+                    }
+                }
+                const meta = doc.createElement("meta");
+                meta.setAttribute("http-equiv", "Content-Security-Policy");
+                meta.setAttribute("content", POPUP_CSP);
+                head.insertBefore(meta, head.firstChild);
+                return `<!DOCTYPE html>\n${doc.documentElement.outerHTML}`;
+            } catch {
+                // fall through to the textual insertion below
+            }
+        }
+        return insertAtDocumentHead(html, cspMeta);
+    }
     const escaped = escapeClosingTag(shimSource, "script");
 
     if (typeof DOMParser !== "undefined") {
@@ -154,31 +191,21 @@ function injectShim(html: string, shimSource: string): string {
                     doc.documentElement.appendChild(head);
                 }
             }
+            const meta = doc.createElement("meta");
+            meta.setAttribute("http-equiv", "Content-Security-Policy");
+            meta.setAttribute("content", POPUP_CSP);
+            head.insertBefore(meta, head.firstChild);
             const script = doc.createElement("script");
             script.textContent = escaped;
-            head.insertBefore(script, head.firstChild);
+            head.insertBefore(script, meta.nextSibling);
             return `<!DOCTYPE html>\n${doc.documentElement.outerHTML}`;
         } catch {
             // fall through to the textual insertion below
         }
     }
 
-    const shimTag = `<script>${escaped}</script>`;
-    const headIndex = html.search(/<head\b[^>]*>/i);
-    if (headIndex !== -1) {
-        const openEnd = html.indexOf(">", headIndex) + 1;
-        return html.slice(0, openEnd) + shimTag + html.slice(openEnd);
-    }
-    const scriptIndex = html.search(/<script(?=[\s/>])/i);
-    if (scriptIndex !== -1) {
-        return html.slice(0, scriptIndex) + shimTag + html.slice(scriptIndex);
-    }
-    const doctype = /<!doctype[^>]*>/i.exec(html);
-    if (doctype) {
-        const at = doctype.index + doctype[0].length;
-        return html.slice(0, at) + shimTag + html.slice(at);
-    }
-    return shimTag + html;
+    const combined = cspMeta + `<script>${escaped}</script>`;
+    return insertAtDocumentHead(html, combined);
 }
 
 /**
@@ -307,7 +334,10 @@ export async function extensionOptionsHtml(
             pageDir
         );
         return {
-            html: injectShim(inlined, resolveShimSource(ext.id, ext.manifest, opts)),
+            html: injectShim(
+                inlined,
+                await resolveShimSource(ext.id, ext.manifest, opts, pageDir)
+            ),
             openInTab: resolved.openInTab
         };
     } catch (error) {

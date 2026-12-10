@@ -62,21 +62,22 @@ test('the Superfission logo replaces the old Nebula mark', () => {
 	assert.doesNotMatch(logo, /id="(svgg|path0)"/);
 });
 
-test('header and mobile Discord links open through the workspace in a new tab', () => {
+test('header and mobile Discord links open through the workspace without full reloads', () => {
 	for (const file of ['../components/Header.astro', '../components/MobileNavigation.astro']) {
 		const source = readFileSync(new URL(file, import.meta.url), 'utf8');
 		assert.match(source, /browserDestUrl\(lang, "https:\/\/discord\.gg\/g6aHY2Ufhx"\)/);
-		assert.match(source, /target="_blank" rel="noopener noreferrer" reload/);
+		assert.doesNotMatch(source, /target="_blank"/);
+		assert.doesNotMatch(source, /\breload\b/);
 		assert.doesNotMatch(source, /route="https:\/\/discord\.gg/);
 	}
 	const button = readFileSync(new URL('../components/HeaderButton.astro', import.meta.url), 'utf8');
-	assert.match(button, /data-astro-reload=\{reload \|\| undefined\}/);
+	assert.match(button, /data-astro-reload=\{reload === true \? true : undefined\}/);
 	assert.match(button, /searchParams\.has\("url"\)/);
 });
 
 const ORIGIN = 'https://nebula.example';
 
-test('browserLinkDestination unwraps workspace deep links and external links', () => {
+test('browserLinkDestination unwraps workspace deep links and external links (incl. CDN and static SVG/XML paths)', () => {
 	assert.equal(browserLinkDestination('https://gpt.crax.lol', ORIGIN), 'https://gpt.crax.lol/');
 	assert.equal(browserLinkDestination('http://example.com/page?a=1', ORIGIN), 'http://example.com/page?a=1');
 	assert.equal(
@@ -84,7 +85,11 @@ test('browserLinkDestination unwraps workspace deep links and external links', (
 		'https://gpt.crax.lol',
 	);
 	assert.equal(
-		browserLinkDestination(`/jp/browser/?url=${encodeURIComponent('sf://ai')}`, ORIGIN),
+		browserLinkDestination(`/gh/3mpr/Superfission@abc/dist/en_US/browser/index.svg?url=${encodeURIComponent('https://gpt.crax.lol')}`, ORIGIN),
+		'https://gpt.crax.lol',
+	);
+	assert.equal(
+		browserLinkDestination(`/jp/browser/index.xml?url=${encodeURIComponent('sf://ai')}`, ORIGIN),
 		'sf://ai',
 	);
 	assert.equal(
@@ -111,7 +116,7 @@ test('browserLinkDestination leaves ordinary and unsafe links alone', () => {
 	}
 });
 
-test('standalone pages route external plain clicks into the Superfission browser', () => {
+test('standalone pages soft-navigate external plain clicks into the Superfission browser', async () => {
 	const dom = new JSDOM(`<!doctype html>
 		<a id="ext" href="https://gpt.crax.lol" target="_blank" rel="noopener">crax</a>
 		<a id="deep" href="/en_US/browser/?url=https%3A%2F%2Fdiscord.gg%2Fabc" target="_blank">discord</a>
@@ -119,10 +124,12 @@ test('standalone pages route external plain clicks into the Superfission browser
 		<a id="download" href="https://example.com/file.zip" download>file</a>`, {
 		url: 'https://nebula.example/en_US/ai/',
 	});
+	const navigated = [];
 	const assigned = [];
 	const fakeWindow = {
 		document: dom.window.document,
 		location: { origin: ORIGIN, pathname: '/en_US/ai/', assign: (url) => assigned.push(url) },
+		__sfNavigate: (url, opts) => { navigated.push({ url, opts }); },
 		self: null,
 		top: null,
 	};
@@ -140,17 +147,42 @@ test('standalone pages route external plain clicks into the Superfission browser
 
 	const ext = click('ext');
 	assert.equal(ext.defaultPrevented, true);
-	assert.deepEqual(assigned, [`/en_US/browser/?url=${encodeURIComponent('https://gpt.crax.lol/')}`]);
+	assert.deepEqual(navigated, [{ url: `/en_US/browser/?url=${encodeURIComponent('https://gpt.crax.lol/')}`, opts: { history: 'push' } }]);
+	assert.deepEqual(assigned, [], 'soft navigation must not call location.assign');
 
 	const deep = click('deep');
 	assert.equal(deep.defaultPrevented, true);
-	assert.deepEqual(assigned.at(-1), `/en_US/browser/?url=${encodeURIComponent('https://discord.gg/abc')}`);
+	assert.equal(navigated.at(-1).url, `/en_US/browser/?url=${encodeURIComponent('https://discord.gg/abc')}`);
 
-	const before = assigned.length;
+	const before = navigated.length;
 	assert.equal(click('internal').defaultPrevented, false, 'internal links keep native routing');
 	assert.equal(click('download').defaultPrevented, false, 'downloads are never intercepted');
 	assert.equal(click('ext', { ctrlKey: true }).defaultPrevented, false, 'modified clicks keep the native escape hatch');
-	assert.equal(assigned.length, before);
+	assert.equal(navigated.length, before);
+	dom.window.close();
+});
+
+test('standalone pages preserve CDN package prefix and format suffix on external link clicks', () => {
+	const dom = new JSDOM(`<!doctype html><a id="ext" href="https://gpt.crax.lol">crax</a>`, {
+		url: 'https://cdn.example/gh/3mpr/Superfission@abc/dist/jp/ai/index.svg',
+	});
+	const navigated = [];
+	const fakeWindow = {
+		document: dom.window.document,
+		location: { origin: 'https://cdn.example', pathname: '/gh/3mpr/Superfission@abc/dist/jp/ai/index.svg', assign: () => {} },
+		__sfNavigate: (url) => navigated.push(url),
+		self: null,
+		top: null,
+	};
+	fakeWindow.self = fakeWindow;
+	fakeWindow.top = fakeWindow;
+	initSuperfissionBrowserLinks(fakeWindow);
+	const event = new dom.window.MouseEvent('click', { bubbles: true, cancelable: true });
+	dom.window.document.getElementById('ext').dispatchEvent(event);
+	assert.equal(event.defaultPrevented, true);
+	assert.deepEqual(navigated, [
+		`/gh/3mpr/Superfission@abc/dist/jp/browser/index.svg?url=${encodeURIComponent('https://gpt.crax.lol/')}`,
+	]);
 	dom.window.close();
 });
 
