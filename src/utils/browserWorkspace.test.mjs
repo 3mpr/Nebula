@@ -130,8 +130,11 @@ test("the tab strip stays width-constrained and hides its scrollbar at narrow de
     assert.match(componentSource, /\.workspace-tabs\s*\{[^}]*max-width:\s*100%[^}]*overflow:\s*hidden/s);
     assert.match(componentSource, /\[data-tabs\]\s*\{[^}]*min-width:\s*0[^}]*scrollbar-width:\s*none/s);
     assert.match(componentSource, /\.workspace-new-tab\s*\{[^}]*flex:\s*0\s+0\s+30px/s);
+    assert.match(componentSource, /\.workspace-tab-spacer\s*\{\s*display:\s*none/s, "spacer must not steal half the tab strip width");
     assert.match(componentSource, /@media\s*\(max-width:\s*640px\)[\s\S]*?\[data-tabs\]\s*\{[^}]*scroll-snap-type:\s*x\s+proximity/s);
     assert.match(componentSource, /is-vertical-tabs\s+\[data-tabs\]\s*\{[^}]*scrollbar-width:\s*thin/s);
+    assert.doesNotMatch(componentSource, /@media\s*\(max-width:\s*640px\)[\s\S]*?\.workspace-status-row\s*\{\s*display:\s*none/, "status feedback stays visible on mobile");
+    assert.doesNotMatch(componentSource, /\.workspace-site-icon\s*\{\s*display:\s*none/, "site-info trigger stays visible on mobile");
 });
 
 test("workspace starts without contacting or saving any destination", async () => {
@@ -538,6 +541,45 @@ test("a stalled proxy navigation times out visibly and can be retried without re
         assert.deepEqual(app.state.navigations, ["https://slow.example/path", "https://slow.example/path"]);
         assert.equal(app.query("[data-load-error]").hidden, true);
         assert.ok(app.query(".workspace-tab-loading"), "retry shows an active loading indicator");
+    } finally { app.close(); }
+});
+
+test("a stalled internal sf:// page times out visibly and re-entering the route retries it", async () => {
+    const app = await fixture();
+    try {
+        await app.go("sf://catalog");
+        assert.match(app.query("iframe").getAttribute("src"), /catalog/);
+        assert.equal(app.query("[data-load-error]").hidden, true);
+        await app.expireProxyLoad();
+        assert.equal(app.query("[data-load-error]").hidden, false, "internal iframe stall surfaces the error panel");
+        await app.go("sf://catalog");
+        assert.equal(app.query("[data-load-error]").hidden, true, "re-entering a failed internal route retries instead of reselecting the dead frame");
+        assert.match(app.query("iframe").getAttribute("src"), /catalog/);
+    } finally { app.close(); }
+});
+
+test("sf://history and sf://bookmarks open the library sections", async () => {
+    const app = await fixture();
+    try {
+        await app.go("sf://history");
+        assert.equal(app.query("[data-library]").hidden, false);
+        assert.equal(app.query("[data-library-title]").textContent, "History");
+        await app.go("sf://bookmarks");
+        assert.equal(app.query("[data-library-title]").textContent, "Bookmarks");
+    } finally { app.close(); }
+});
+
+test("Ctrl+Tab and Ctrl+Shift+Tab cycle tabs", async () => {
+    const app = await fixture();
+    try {
+        await app.go("one.example");
+        await app.click("new-tab");
+        await app.go("two.example");
+        assert.equal(app.query("[data-address]").value, "https://two.example/");
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Tab", ctrlKey: true, bubbles: true }));
+        assert.equal(app.query("[data-address]").value, "https://one.example/", "Ctrl+Tab wraps to the first tab");
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Tab", ctrlKey: true, shiftKey: true, bubbles: true }));
+        assert.equal(app.query("[data-address]").value, "https://two.example/", "Ctrl+Shift+Tab wraps back");
     } finally { app.close(); }
 });
 
@@ -1123,7 +1165,7 @@ test("Chrome tab features: pinning, real media muting, grouping, duplicating, cl
         await app.click("tab-ctx-pin");
         const afterPin = Array.from(app.root.querySelectorAll(".workspace-tab"));
         assert.equal(afterPin[0].classList.contains("is-pinned"), true);
-        assert.equal(afterPin[0].querySelector('[role="tab"]').getAttribute("aria-label"), "second.example");
+        assert.match(afterPin[0].querySelector('[role="tab"]').getAttribute("aria-label"), /^second\.example, pinned/);
 
         // Enable vertical tabs -> pinned/unpinned divider renders between pinned and regular tabs.
         await app.click("toggle-vertical-tabs");

@@ -571,8 +571,10 @@ const tips = locale === "jp"
   nebula-browser .workspace-tab [data-action="close-tab"] svg { width: 14px; height: 14px; }
   nebula-browser .workspace-new-tab { flex: 0 0 30px; width: 30px; height: 30px; margin: 0 0 4px 4px; padding: 6px; }
   nebula-browser .workspace-new-tab-label { display: none; }
-  nebula-browser .workspace-tab-spacer { flex: 1; }
-  nebula-browser .workspace-window-label { align-self: center; margin: 0 4px 4px 12px; color: var(--workspace-muted); font-size: 11px; letter-spacing: .02em; }
+  nebula-browser .workspace-tab-spacer { display: none; }
+  nebula-browser .workspace-tab-pinned-divider { display: none; }
+  nebula-browser .workspace-tab [role="tab"]:focus-visible { outline-offset: -2px; }
+  nebula-browser .workspace-window-label { flex: 0 0 auto; white-space: nowrap; align-self: center; margin: 0 4px 4px 12px; color: var(--workspace-muted); font-size: 11px; letter-spacing: .02em; }
 
   /* Vertical Tabs Layout (desktop & tablet >640px) */
   @media (min-width: 641px) {
@@ -651,8 +653,9 @@ const tips = locale === "jp"
       border: 1px solid color-mix(in srgb, var(--workspace-border) 80%, transparent);
     }
     nebula-browser.is-vertical-tabs .workspace-tab.is-pinned.is-muted { flex-basis: 56px; width: 56px; }
-    nebula-browser.is-vertical-tabs .workspace-tab-pinned-divider { flex: 0 0 100%; height: 1px; margin: 2px 2px 6px; background: var(--workspace-border); }
+    nebula-browser.is-vertical-tabs .workspace-tab-pinned-divider { display: block; flex: 0 0 100%; height: 1px; margin: 2px 0 6px; background: var(--workspace-border); }
     nebula-browser.is-vertical-tabs .workspace-new-tab {
+      flex: 0 0 36px;
       width: 100%;
       height: 36px;
       margin: 0;
@@ -669,6 +672,7 @@ const tips = locale === "jp"
     nebula-browser.is-vertical-tabs.is-rail-collapsed .workspace-rail-brand,
     nebula-browser.is-vertical-tabs.is-rail-collapsed .workspace-new-tab-label,
     nebula-browser.is-vertical-tabs.is-rail-collapsed .workspace-tab-title,
+    nebula-browser.is-vertical-tabs.is-rail-collapsed .workspace-tab-mute,
     nebula-browser.is-vertical-tabs.is-rail-collapsed .workspace-tab [data-action="close-tab"] { display: none; }
     nebula-browser.is-vertical-tabs.is-rail-collapsed .workspace-tab { flex: 0 0 100%; width: 100%; justify-content: center; padding: 0 4px; }
     nebula-browser.is-vertical-tabs.is-rail-collapsed .workspace-tab [role="tab"] { justify-content: center; padding: 0; gap: 0; }
@@ -804,7 +808,7 @@ const tips = locale === "jp"
 
   nebula-browser .workspace-content { display: flex; position: relative; flex: 1; min-height: 0; }
   nebula-browser .workspace-stage { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; background: var(--workspace-surface); }
-  nebula-browser iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: white; }
+  nebula-browser iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--workspace-surface); }
   nebula-browser .workspace-load-error { position: absolute; inset: 0; z-index: 12; display: grid; place-items: center; padding: 24px; background: color-mix(in srgb, var(--workspace-surface) 94%, black); }
   nebula-browser .workspace-load-error-card { display: flex; flex-direction: column; align-items: center; gap: 10px; width: min(420px, 100%); padding: 28px; border: 1px solid var(--workspace-border); border-radius: 18px; background: var(--workspace-toolbar); text-align: center; box-shadow: 0 18px 54px rgb(0 0 0 / 30%); }
   nebula-browser .workspace-load-error-icon { display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid color-mix(in srgb, #e37455 55%, transparent); border-radius: 50%; color: #e37455; font-size: 20px; font-weight: 700; }
@@ -1052,12 +1056,16 @@ const tips = locale === "jp"
     nebula-browser .workspace-toolbar > .workspace-icon-button,
     nebula-browser .workspace-menu > summary.workspace-icon-button { width: 38px; height: 38px; padding: 8px; }
     nebula-browser [data-address-form] { height: 40px; margin-inline: 2px; padding: 2px 4px 2px 8px; }
-    nebula-browser .workspace-site-icon { display: none; }
+    nebula-browser .workspace-site-icon { flex-basis: 34px; width: 34px; height: 34px; }
     nebula-browser [data-address] { height: 34px; padding-inline: 6px; font-size: 16px; }
     nebula-browser [data-address-form] .workspace-icon-button { width: 34px; height: 34px; padding: 7px; }
+    nebula-browser .workspace-ext-actions { max-width: 104px; overflow-x: auto; scrollbar-width: none; }
+    nebula-browser .workspace-ext-actions::-webkit-scrollbar { display: none; }
     nebula-browser .workspace-bookmarks-bar { display: none; }
     nebula-browser .workspace-mobile-bar { display: flex; }
-    nebula-browser .workspace-status-row { display: none; }
+    nebula-browser .workspace-status-row { flex-basis: 26px; font-size: 11px; }
+    nebula-browser .workspace-find-bar { left: 8px; right: 8px; max-width: none; }
+    nebula-browser .workspace-find-bar input { flex: 1; width: auto; min-width: 0; font-size: 16px; }
     nebula-browser [data-library] { inset: 0; width: 100%; border-left: 0; padding: 16px 16px max(16px, env(safe-area-inset-bottom)); }
     nebula-browser [data-filter] { height: 42px; font-size: 16px; }
     nebula-browser [data-library-items] li button:first-child { min-height: 44px; }
