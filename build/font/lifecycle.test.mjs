@@ -738,7 +738,7 @@ test("observer handles actual text mutations, fragments, replacement and exclude
   assert.equal(host.lastElementChild.textContent, api.encode("fragment"));
 });
 
-test("attribute and input exceptions retain placeholder opt-out", async (t) => {
+test("attribute and input exceptions keep hover titles readable and retain placeholder opt-out", async (t) => {
   const environment = await createDOMRuntime({
     html: `<p id="label" title="abc">abc</p><img id="image" alt="abc">
       <input id="input" placeholder="abc"><textarea id="textarea">abc</textarea>
@@ -747,7 +747,9 @@ test("attribute and input exceptions retain placeholder opt-out", async (t) => {
   t.after(environment.close);
   const { document, window, flush } = environment;
   const api = window.fontObfuscation;
-  assert.equal(document.getElementById("label").title, api.encode("abc"));
+  // Hover tooltips (`title`) use the OS system font and must stay readable
+  // unless `obfuscateTitle: true` is explicitly opted in.
+  assert.equal(document.getElementById("label").title, "abc");
   assert.equal(document.getElementById("image").alt, api.encode("abc"));
   assert.equal(document.getElementById("input").placeholder, api.encode("abc"));
   assert.equal(document.getElementById("excluded").title, "abc");
@@ -755,14 +757,17 @@ test("attribute and input exceptions retain placeholder opt-out", async (t) => {
     assert.equal(document.getElementById(id).style.fontFamily, "");
     assert.equal(document.getElementById(id).classList.contains("ob-p"), false);
   }
-  window.FONT_OBFUSCATION_CONFIG = { obfuscatePlaceholders: false };
+  window.FONT_OBFUSCATION_CONFIG = { obfuscatePlaceholders: false, obfuscateTitle: false };
   const input = document.createElement("input");
   input.setAttribute("placeholder", "abc");
   document.getElementById("label").setAttribute("title", "def");
   document.body.appendChild(input);
   await flush();
   assert.equal(input.placeholder, "abc");
-  assert.equal(document.getElementById("label").title, api.encode("def"));
+  assert.equal(document.getElementById("label").title, "def");
+  window.FONT_OBFUSCATION_CONFIG = { obfuscateTitle: true };
+  document.getElementById("label").setAttribute("title", "ghi");
+  assert.equal(document.getElementById("label").title, api.encode("ghi"));
 });
 
 test("clipboard selection and writeText decode real DOM content", async (t) => {

@@ -973,6 +973,26 @@ test("proxied iframe auto-recovers once if a CDN 404 lands on the proxy prefix",
     } finally { app.close(); }
 });
 
+test("dynamic hover tooltips use English on en_US routes and Japanese on jp routes", async () => {
+    const en = await fixture(null, { url: "https://nebula.example/en_US/browser/" });
+    try {
+        await en.go("https://example.com/");
+        assert.equal(en.query('[data-action="bookmark"]').title, "Bookmark this page");
+        assert.equal(en.query('[data-action="close-tab"]').title, "Close example.com");
+        await en.click("bookmark");
+        assert.equal(en.query('[data-action="bookmark"]').title, "Remove bookmark for this page");
+    } finally { en.close(); }
+
+    const jp = await fixture(null, { url: "https://nebula.example/jp/browser/" });
+    try {
+        await jp.go("https://example.com/");
+        assert.equal(jp.query('[data-action="bookmark"]').title, "このページをブックマーク");
+        assert.equal(jp.query('[data-action="close-tab"]').title, "example.com を閉じる");
+        await jp.click("bookmark");
+        assert.equal(jp.query('[data-action="bookmark"]').title, "このページのブックマークを削除");
+    } finally { jp.close(); }
+});
+
 test("internal destinations preserve CDN package prefix even when hosted at root or locale root", async () => {
     for (const hostUrl of [
         "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/index.svg",

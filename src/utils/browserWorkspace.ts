@@ -270,6 +270,14 @@ export function defineBrowserWorkspace(): void {
             return this.querySelector<T>(selector)!;
         }
 
+        private isJapanese(): boolean {
+            const declared = this.dataset.lang || this.querySelector<HTMLElement>("[data-lang]")?.dataset.lang;
+            if (declared === "jp") return true;
+            if (declared === "en_US") return false;
+            return /(?:^|\/)jp(?:\/|$)/.test(window.location.pathname)
+                || (document.documentElement?.lang || "").toLowerCase().startsWith("ja");
+        }
+
         connectedCallback(): void {
             if (!this.isConnected || this.events) return;
             this.events = new AbortController();
@@ -657,7 +665,9 @@ export function defineBrowserWorkspace(): void {
                 close.type = "button";
                 close.dataset.action = "close-tab";
                 close.dataset.id = tab.id;
-                close.setAttribute("aria-label", `Close ${tab.title}`);
+                const closeLabel = this.isJapanese() ? `${tab.title} を閉じる` : `Close ${tab.title}`;
+                close.setAttribute("aria-label", closeLabel);
+                close.title = closeLabel;
                 close.append(this.icon("m6 6 12 12M6 18 18 6"));
                 wrapper.append(select, close);
                 fragment.append(wrapper);
@@ -2401,8 +2411,9 @@ export function defineBrowserWorkspace(): void {
             close.type = "button";
             close.className = "workspace-ext-popup-close";
             close.dataset.action = "close-extension-popup";
-            close.setAttribute("aria-label", "Close extension popup");
-            close.title = "Close extension popup";
+            const closePopupLabel = this.isJapanese() ? "拡張機能のポップアップを閉じる" : "Close extension popup";
+            close.setAttribute("aria-label", closePopupLabel);
+            close.title = closePopupLabel;
             close.append(this.icon("m6 6 12 12M6 18 18 6"));
             close.addEventListener("click", () => {
                 try { this.closeExtensionPopup(); } catch {}
@@ -3174,8 +3185,9 @@ export function defineBrowserWorkspace(): void {
                 close.type = "button";
                 close.className = "workspace-icon-button";
                 close.dataset.action = "lens-close-dock";
-                close.setAttribute("aria-label", "Close Lens panel");
-                close.title = "Close Lens panel";
+                const closeLensLabel = this.isJapanese() ? "レンズパネルを閉じる" : "Close Lens panel";
+                close.setAttribute("aria-label", closeLensLabel);
+                close.title = closeLensLabel;
                 close.append(this.icon("m6 6 12 12M6 18 18 6"));
 
                 actions.append(reselect, expand, close);
@@ -3693,8 +3705,11 @@ export function defineBrowserWorkspace(): void {
             const saved = !!tab?.url && this.data.bookmarks.some((page) => page.url === tab.url);
             button.disabled = !tab?.url;
             button.setAttribute("aria-pressed", String(saved));
-            button.setAttribute("aria-label", saved ? "Remove bookmark for this page" : "Bookmark this page");
-            button.title = saved ? "Remove bookmark for this page" : "Bookmark this page";
+            const bookmarkLabel = this.isJapanese()
+                ? (saved ? "このページのブックマークを削除" : "このページをブックマーク")
+                : (saved ? "Remove bookmark for this page" : "Bookmark this page");
+            button.setAttribute("aria-label", bookmarkLabel);
+            button.title = bookmarkLabel;
         }
 
         private toggleBookmark(): void {

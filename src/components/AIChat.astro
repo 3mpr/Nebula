@@ -6,6 +6,13 @@ interface Props {
 }
 
 const { lang } = Astro.props;
+const isJp = lang === "jp";
+const agentToggleTitle = isJp
+    ? "オンにすると、AIがこのタブでの操作をリクエストできます。実行前に必ずあなたの承認が必要です。"
+    : "When on, the AI may request actions in this tab. Actions need your approval before they run.";
+const agentInputTitle = isJp
+    ? "AIがこのタブで操作する前にあなたの承認が必要です。"
+    : "Actions need your approval before the AI can act in this tab.";
 ---
 
 <nebula-ai-chat class="ai-chat">
@@ -60,7 +67,7 @@ const { lang } = Astro.props;
         <section class="ai-card ai-conversation" aria-label="Conversation">
             <div class="ai-conversation-heading">
                 <h2>Your conversation</h2>
-                <label class="ai-agent-toggle" title="When on, the AI may request actions in this tab. Actions need your approval before they run."><input type="checkbox" data-agent-mode aria-describedby="ai-agent-mode-hint" title="Actions need your approval before the AI can act in this tab." /> Let AI control this tab</label>
+                <label class="ai-agent-toggle" title={agentToggleTitle}><input type="checkbox" data-agent-mode aria-describedby="ai-agent-mode-hint" title={agentInputTitle} /> Let AI control this tab</label>
                 <span class="ai-badge">Via Wisp</span>
                 <small id="ai-agent-mode-hint" class="ai-agent-hint">Actions need your approval before the AI can act in this tab.</small>
             </div>

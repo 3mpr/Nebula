@@ -316,6 +316,12 @@ function fontObfuscationRuntime() {
   };
 
   function shouldObfuscateAttribute(attributeName) {
+    if (attributeName === "title") {
+      // Native browser hover tooltips render in the OS/system font rather than
+      // the page's obfuscated @font-face, so obfuscating `title` displays raw
+      // CJK characters. Leave `title` readable unless explicitly opted in.
+      return window.FONT_OBFUSCATION_CONFIG?.obfuscateTitle === true;
+    }
     return attributeName !== "placeholder" ||
       window.FONT_OBFUSCATION_CONFIG?.obfuscatePlaceholders !== false;
   }
