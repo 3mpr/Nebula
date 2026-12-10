@@ -54,6 +54,20 @@
     display: block;
 }
 
+/* Mobile ergonomics: prevent iOS auto-zoom on form focus & keep scrolling smooth. */
+@media (max-width: 768px), (pointer: coarse) {
+    .sf-fission-surface {
+        -webkit-overflow-scrolling: touch;
+        overscroll-behavior-y: contain;
+        padding-bottom: max(1.5rem, env(safe-area-inset-bottom));
+    }
+    .sf-fission-surface input,
+    .sf-fission-surface select,
+    .sf-fission-surface textarea {
+        font-size: 16px;
+    }
+}
+
 @media (prefers-reduced-motion: no-preference) {
     .sf-orbit-drift {
         transform-box: fill-box;
