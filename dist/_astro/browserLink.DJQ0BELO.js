@@ -1,0 +1,1 @@
+function t(t,r){try{const o=new URL(t,r);return"sf:"===o.protocol?o.href:"http:"!==o.protocol&&"https:"!==o.protocol?null:o.origin===r?/(?:^|\/)(?:en_US|jp)\/browser(?:\/(?:index\.[a-z0-9]+)?)?$/i.test(o.pathname)&&o.searchParams.get("url")?.trim()||null:o.href}catch{return null}}export{t};

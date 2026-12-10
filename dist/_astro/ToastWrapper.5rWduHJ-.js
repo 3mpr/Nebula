@@ -1,0 +1,1 @@
+import{n as a}from"./dist.eXKtGM7D.js";import{E as s,J as r,L as t,O as i,V as d,h as o}from"./client.B0aHZT49.js";var e=i('<div class="hidden" id="toastwrapper"><!> <!></div>');function l(i,l){var n=e(),f=t(n);a(f,{});var p=d(f,2);o(p,l,"default",{},null),r(n),s(i,n)}export{l as default};
