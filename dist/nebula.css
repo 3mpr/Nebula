@@ -1,22 +1,85 @@
 :root {
-    /* Nebula's default theme: quiet surfaces, crisp text, and a browser-like blue accent. */
-    --background-primary: #202124;
-    --background-lighter: #292a2d;
-    --navbar-color: #202124;
+    /* Superfission's default theme: deep reactor obsidian, crisp text, and Cherenkov blue-cyan energy accents. */
+    --background-primary: #14171f;
+    --background-lighter: #1d222e;
+    --navbar-color: #171b24;
     --navbar-height: 60px;
-    --navbar-text-color: #8ab4f8;
-    --navbar-link-color: #e8eaed;
-    --navbar-link-hover-color: #aecbfa;
+    --navbar-text-color: #7cc4ff;
+    --navbar-link-color: #edf2ff;
+    --navbar-link-hover-color: #a8d8ff;
     --navbar-font: "Roboto", sans-serif;
     --font-family: "Roboto", sans-serif;
-    --input-text-color: #e8eaed;
-    --input-placeholder-color: #9aa0a6;
-    --input-background-color: #292a2d;
-    --input-border-color: #5f6368;
+    --input-text-color: #edf2ff;
+    --input-placeholder-color: #93a0b8;
+    --input-background-color: #1f2533;
+    --input-border-color: #424c63;
     --input-border-size: 1px;
     --navbar-logo-filter: none;
-    --dropdown-option-hover-color: #303134;
-    --tab-color: #202124;
-    --border-color: #3c4043;
-    --focus-ring-color: #8ab4f8;
+    --dropdown-option-hover-color: #283044;
+    --tab-color: #171b24;
+    --border-color: #2c3447;
+    --focus-ring-color: #7cc4ff;
+    --sf-cherenkov: color-mix(in srgb, var(--navbar-text-color, #7cc4ff) 70%, #38bdf8);
+    --sf-plasma: color-mix(in srgb, var(--navbar-text-color, #7cc4ff) 40%, #a78bfa);
+    --sf-spark: #fbbf24;
+}
+
+/* Shared Superfission atomic-fission chamber backdrop for internal sf:// pages. */
+.sf-fission-surface {
+    position: relative;
+    isolation: isolate;
+    background-color: var(--background-primary);
+    background-image:
+        radial-gradient(ellipse 46rem 28rem at 18% -4%, color-mix(in srgb, var(--sf-cherenkov) 20%, transparent), transparent 68%),
+        radial-gradient(ellipse 42rem 28rem at 86% 106%, color-mix(in srgb, var(--sf-plasma) 17%, transparent), transparent 68%),
+        radial-gradient(circle 22rem at 52% 18%, color-mix(in srgb, var(--sf-spark) 7%, transparent), transparent 70%),
+        linear-gradient(color-mix(in srgb, var(--sf-cherenkov) 6%, transparent) 1px, transparent 1px),
+        linear-gradient(90deg, color-mix(in srgb, var(--sf-cherenkov) 6%, transparent) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 100% 100%, 48px 48px, 48px 48px;
+    background-position: 0 0, 0 0, 0 0, -1px -1px, -1px -1px;
+}
+
+.sf-fission-orbits {
+    pointer-events: none;
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    overflow: hidden;
+    opacity: 0.72;
+}
+
+.sf-fission-orbits svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .sf-orbit-drift {
+        transform-box: fill-box;
+        transform-origin: center;
+        animation: sf-orbit-spin 64s linear infinite;
+    }
+    .sf-orbit-drift-reverse {
+        transform-box: fill-box;
+        transform-origin: center;
+        animation: sf-orbit-spin-reverse 88s linear infinite;
+    }
+    .sf-core-pulse {
+        transform-box: fill-box;
+        transform-origin: center;
+        animation: sf-core-breathe 9s ease-in-out infinite;
+    }
+    @keyframes sf-orbit-spin {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+    }
+    @keyframes sf-orbit-spin-reverse {
+        from { transform: rotate(360deg); }
+        to { transform: rotate(0deg); }
+    }
+    @keyframes sf-core-breathe {
+        0%, 100% { opacity: 0.48; transform: scale(0.96); }
+        50% { opacity: 0.85; transform: scale(1.05); }
+    }
 }
