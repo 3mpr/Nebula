@@ -33,13 +33,13 @@ test('each static route emits SVGZ, SVG.GZ, XML, SVG, XHTML, and XSL variants', 
             assert.deepEqual(compressed, readFileSync(`${base}svg.gz`));
             const source = gunzipSync(compressed).toString();
             assert.match(source, /index\.svgz/);
-            assert.match(source, /id="blank-screen"/);
+            assert.doesNotMatch(source, /blank-screen/);
             for (const format of ['xml', 'svg', 'xhtml', 'xsl']) {
                 const output = readFileSync(`${base}${format}`, 'utf8');
                 assert.match(output, /^<\?xml version="1\.0" encoding="UTF-8"\?>/);
                 assert.match(output, new RegExp(`index\\.${format}`));
                 assert.doesNotMatch(output, /index\.svgz/);
-                assert.match(output, /id="blank-screen"/);
+                assert.doesNotMatch(output, /blank-screen/);
                 assert.doesNotMatch(output, /href="\.\/favicon\.(?:svgz|xml|xhtml|xsl)"/);
                 const dom = new JSDOM(output, { contentType: 'image/svg+xml' });
                 assert.equal(dom.window.document.documentElement.localName, 'svg');

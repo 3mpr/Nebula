@@ -65,24 +65,6 @@ function rewriteRouteFormat(source: string, format: string): string {
 		.replace(ROUTE_PATTERN, `(?:html|${format})`);
 }
 
-function withBlankScreen(svg: string): string {
-	if (svg.includes('id="blank-screen"')) return svg;
-	const overlay = `
-  <rect xmlns="http://www.w3.org/2000/svg" id="blank-screen" x="0" y="0" width="100%" height="100%" fill="#ffffff"/>
-  <script xmlns="http://www.w3.org/2000/svg"><![CDATA[
-(function () {
-  var blank = document.getElementById("blank-screen");
-  if (!blank) return;
-  setTimeout(function () {
-    if (blank.parentNode) blank.parentNode.removeChild(blank);
-  }, 5000);
-})();
-  ]]></script>`;
-	const closingTag = /<\/svg>\s*$/i;
-	if (!closingTag.test(svg)) throw new Error('Static SVG route has no closing </svg> element');
-	return svg.replace(closingTag, `${overlay}\n</svg>`);
-}
-
 function generatedDocument(sourceSvgz: string, format: Exclude<StaticFormat, 'svgz' | 'svg.gz'>): Buffer {
 	const content = rewriteRouteFormat(sourceSvgz, format);
 	return Buffer.from(
@@ -116,7 +98,11 @@ export function emitStaticRouteFormats(
 	const files: string[] = [];
 
 	for (const route of routes) {
-		const routeSvg = withBlankScreen(readFileSync(route, 'utf8'));
+		// Keep the finalized route visible immediately. A previous workaround
+		// painted an opaque SVG rectangle over every page and removed it with a
+		// timer; if SVG script execution was delayed or blocked, internal pages
+		// appeared blank indefinitely.
+		const routeSvg = readFileSync(route, 'utf8');
 		const sourceSvgz = rewriteRouteFormat(routeSvg, 'svgz');
 		const routeBase = route.slice(0, -'svg'.length);
 
