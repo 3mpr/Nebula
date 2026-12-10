@@ -284,6 +284,14 @@ const tips = locale === "jp"
           </button>
         </div>
       </section>
+      <section data-load-error class="workspace-load-error" role="alert" hidden>
+        <div class="workspace-load-error-card">
+          <span class="workspace-load-error-icon" aria-hidden="true">!</span>
+          <h2 data-load-error-title>Page didn’t load</h2>
+          <p data-load-error-message>The page did not finish loading. Check your connection and try again.</p>
+          <button type="button" data-action="retry-navigation">Retry</button>
+        </div>
+      </section>
       <div data-find-bar class="workspace-find-bar" role="search" aria-label="Find in page" hidden>
         <label class="workspace-sr" for="workspace-find-input">Find in page</label>
         <input id="workspace-find-input" data-find-input type="search" placeholder="Find in page" autocomplete="off" spellcheck="false" />
@@ -516,7 +524,7 @@ const tips = locale === "jp"
   nebula-browser .workspace-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 
   /* The selected tab and toolbar are one continuous surface, as in Chrome. */
-  nebula-browser .workspace-tabs { display: flex; flex: 0 0 44px; align-items: flex-end; gap: 6px; min-width: 0; padding: 4px 12px 0 8px; background: var(--workspace-strip); }
+  nebula-browser .workspace-tabs { display: flex; flex: 0 0 44px; align-items: flex-end; gap: 6px; width: 100%; max-width: 100%; min-width: 0; padding: 4px 12px 0 8px; overflow: hidden; background: var(--workspace-strip); }
   nebula-browser .workspace-rail-top { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; margin-bottom: 4px; }
   nebula-browser .workspace-rail-brand { display: none; flex: 1; overflow: hidden; color: var(--workspace-text); font-size: 13px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; text-overflow: ellipsis; }
   nebula-browser .workspace-rail-collapse { display: none; width: 28px; height: 28px; padding: 5px; }
@@ -529,10 +537,8 @@ const tips = locale === "jp"
   nebula-browser .workspace-logo svg { width: 100%; height: 100%; fill: currentColor; stroke: none; }
   nebula-browser .workspace-app-logo { width: 23px; height: 23px; }
   nebula-browser .workspace-tab-error { color: #e37455; }
-  nebula-browser [data-tabs] { display: flex; align-items: flex-end; flex: 0 1 auto; gap: 4px; min-width: 0; max-width: calc(100% - 130px); overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--workspace-border) transparent; }
-  nebula-browser [data-tabs]::-webkit-scrollbar { height: 3px; width: 4px; }
-  nebula-browser [data-tabs]::-webkit-scrollbar-track { background: transparent; }
-  nebula-browser [data-tabs]::-webkit-scrollbar-thumb { background: var(--workspace-border); border: 0; }
+  nebula-browser [data-tabs] { display: flex; align-items: flex-end; flex: 1 1 0%; width: 0; gap: 4px; min-width: 0; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+  nebula-browser [data-tabs]::-webkit-scrollbar { display: none; }
   nebula-browser .workspace-tab { position: relative; display: flex; flex: 0 1 232px; align-items: center; gap: 4px; width: 232px; min-width: 120px; height: 36px; padding: 0 6px 0 10px; border-radius: 10px 10px 0 0; }
   nebula-browser .workspace-tab[data-group-color]::after { content: none; }
   nebula-browser .workspace-tab[data-group-color="blue"] { box-shadow: inset 0 2.5px 0 #8ab4f8; }
@@ -563,7 +569,7 @@ const tips = locale === "jp"
   nebula-browser .workspace-tab-mute svg { width: 14px; height: 14px; }
   nebula-browser .workspace-tab [data-action="close-tab"] { flex: 0 0 24px; width: 24px; height: 24px; padding: 5px; border-radius: 50%; }
   nebula-browser .workspace-tab [data-action="close-tab"] svg { width: 14px; height: 14px; }
-  nebula-browser .workspace-new-tab { width: 30px; height: 30px; margin: 0 0 4px 4px; padding: 6px; }
+  nebula-browser .workspace-new-tab { flex: 0 0 30px; width: 30px; height: 30px; margin: 0 0 4px 4px; padding: 6px; }
   nebula-browser .workspace-new-tab-label { display: none; }
   nebula-browser .workspace-tab-spacer { flex: 1; }
   nebula-browser .workspace-window-label { align-self: center; margin: 0 4px 4px 12px; color: var(--workspace-muted); font-size: 11px; letter-spacing: .02em; }
@@ -616,7 +622,11 @@ const tips = locale === "jp"
       overflow-x: hidden;
       overflow-y: auto;
       padding-right: 2px;
+      scrollbar-width: thin;
+      scrollbar-color: var(--workspace-border) transparent;
     }
+    nebula-browser.is-vertical-tabs [data-tabs]::-webkit-scrollbar { display: block; width: 4px; height: 4px; }
+    nebula-browser.is-vertical-tabs [data-tabs]::-webkit-scrollbar-thumb { background: var(--workspace-border); }
     nebula-browser.is-vertical-tabs .workspace-tab {
       flex: 0 0 100%;
       width: 100%;
@@ -795,6 +805,12 @@ const tips = locale === "jp"
   nebula-browser .workspace-content { display: flex; position: relative; flex: 1; min-height: 0; }
   nebula-browser .workspace-stage { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; background: var(--workspace-surface); }
   nebula-browser iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: white; }
+  nebula-browser .workspace-load-error { position: absolute; inset: 0; z-index: 12; display: grid; place-items: center; padding: 24px; background: color-mix(in srgb, var(--workspace-surface) 94%, black); }
+  nebula-browser .workspace-load-error-card { display: flex; flex-direction: column; align-items: center; gap: 10px; width: min(420px, 100%); padding: 28px; border: 1px solid var(--workspace-border); border-radius: 18px; background: var(--workspace-toolbar); text-align: center; box-shadow: 0 18px 54px rgb(0 0 0 / 30%); }
+  nebula-browser .workspace-load-error-icon { display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid color-mix(in srgb, #e37455 55%, transparent); border-radius: 50%; color: #e37455; font-size: 20px; font-weight: 700; }
+  nebula-browser .workspace-load-error-card h2 { margin: 0; font-size: 17px; font-weight: 650; }
+  nebula-browser .workspace-load-error-card p { margin: 0; color: var(--workspace-muted); font-size: 13px; line-height: 1.6; }
+  nebula-browser .workspace-load-error-card button { min-width: 96px; min-height: 38px; margin-top: 4px; padding: 8px 18px; border-radius: 999px; background: var(--workspace-accent); color: #10151c; font-weight: 650; }
   nebula-browser .workspace-empty { position: relative; isolation: isolate; display: flex; justify-content: center; width: 100%; height: 100%; overflow-y: auto; overflow-x: hidden; background: var(--workspace-surface); }
   nebula-browser .workspace-fission-bg { pointer-events: none; position: fixed; inset: 0; z-index: 0; overflow: hidden; }
   nebula-browser .workspace-empty > .workspace-fission-bg { position: absolute; }
@@ -1021,8 +1037,8 @@ const tips = locale === "jp"
     }
     nebula-browser .workspace-vertical-toggle,
     nebula-browser .workspace-rail-collapse { display: none; }
-    nebula-browser [data-tabs] { max-width: calc(100% - 82px); -webkit-overflow-scrolling: touch; scroll-snap-type: x proximity; scrollbar-width: none; }
-    nebula-browser [data-tabs]::-webkit-scrollbar { display: none; }
+    nebula-browser .workspace-tab-spacer { display: none; }
+    nebula-browser [data-tabs] { flex: 1 1 0%; width: 0; max-width: 100%; -webkit-overflow-scrolling: touch; scroll-snap-type: x proximity; }
     nebula-browser .workspace-tab { flex: 0 0 148px; width: 148px; min-width: 112px; height: 38px; scroll-snap-align: start; }
     nebula-browser .workspace-tab [data-action="close-tab"] { flex: 0 0 28px; width: 28px; height: 28px; }
     nebula-browser .workspace-toolbar {

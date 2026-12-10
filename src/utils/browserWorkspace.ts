@@ -30,6 +30,7 @@ interface BrowserTab {
     title: string;
     frame?: Frame;
     iframe?: HTMLIFrameElement;
+    frameLoadHandler?: EventListener;
     panel?: HTMLElement;
     panelKind?: "ai" | "connection";
     attempt: number;
@@ -40,6 +41,7 @@ interface BrowserTab {
     zoom?: number;
     groupColor?: TabGroupColor;
     muteObserver?: MutationObserver;
+    loadTimeout?: number;
     discarded?: boolean;
     blobUrl?: string;
     sfRoute?: string;
@@ -50,6 +52,7 @@ interface BrowserTab {
 
 const VERTICAL_TABS_KEY = "superfission-vertical-tabs";
 const MAX_CLOSED_TABS = 15;
+const PROXY_FRAME_LOAD_TIMEOUT_MS = 30_000;
 const ZOOM_LEVELS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200] as const;
 const TAB_GROUP_COLORS = new Set<TabGroupColor>(["blue", "cyan", "purple", "green", "yellow", "red"]);
 const MEDIA_PREV_MUTED = new WeakMap<HTMLMediaElement, boolean>();
@@ -239,7 +242,7 @@ const REQUIRED_ELEMENTS = [
     "[data-tabs]", "[data-address-form]", "[data-address]", '[data-action="bookmark"]',
     '[data-action="bookmarks"]', '[data-action="history"]', "[data-status]", "[data-network]",
     "[data-restore]", "[data-library]", "[data-library-title]", "[data-filter]",
-    "[data-save-visits]", "[data-import]", "[data-library-items]", "[data-stage]", "[data-empty]",
+    "[data-save-visits]", "[data-import]", "[data-library-items]", "[data-stage]", "[data-empty]", "[data-load-error]",
     "[data-newtab-form]", "[data-newtab-address]", "[data-bookmarks-bar]", "[data-shortcuts]",
     "[data-site-icon]",
 ];
@@ -624,11 +627,7 @@ export function defineBrowserWorkspace(): void {
                     this.viewPageSource();
                 } else if (((mod && !event.shiftKey && key === "r") || event.key === "F5") && this.active()?.iframe) {
                     event.preventDefault();
-                    const active = this.active();
-                    try {
-                        if (active?.frame) active.frame.reload();
-                        else active?.iframe?.contentWindow?.location.reload();
-                    } catch {}
+                    this.reloadTab(this.active());
                 } else if (mod && !event.shiftKey && (event.key === "=" || event.key === "+") && this.active()?.iframe) {
                     event.preventDefault();
                     this.stepZoom(1);
@@ -896,6 +895,7 @@ export function defineBrowserWorkspace(): void {
             }
             this.element("[data-empty]").hidden = !!active?.iframe || !!active?.panel;
             this.element<HTMLInputElement>("[data-address]").value = active ? (this.sfDisplay(active) ?? active.url) : "";
+            this.syncLoadError();
             for (const action of ["back", "forward", "reload"]) {
                 for (const btn of Array.from(this.querySelectorAll<HTMLButtonElement>(`[data-action="${action}"]`))) {
                     btn.disabled = !active?.iframe;
@@ -1432,23 +1432,125 @@ export function defineBrowserWorkspace(): void {
             if (menu) menu.hidden = true;
         }
 
+        private clearProxyLoadTimeout(tab: BrowserTab): void {
+            if (tab.loadTimeout === undefined) return;
+            window.clearTimeout(tab.loadTimeout);
+            tab.loadTimeout = undefined;
+        }
+
+        private detachFrameLoadHandler(tab: BrowserTab): void {
+            if (!tab.frameLoadHandler) return;
+            if (tab.iframe) tab.iframe.removeEventListener("load", tab.frameLoadHandler);
+            tab.frameLoadHandler = undefined;
+        }
+
+        private syncLoadError(): void {
+            const panel = this.querySelector<HTMLElement>("[data-load-error]");
+            if (!panel) return;
+            const tab = this.active();
+            panel.hidden = !tab?.failed;
+            if (panel.hidden) return;
+            const jp = this.isJapanese();
+            const title = panel.querySelector<HTMLElement>("[data-load-error-title]");
+            const message = panel.querySelector<HTMLElement>("[data-load-error-message]");
+            const retry = panel.querySelector<HTMLButtonElement>('[data-action="retry-navigation"]');
+            if (title) title.textContent = jp ? "ページを読み込めませんでした" : "Page didn’t load";
+            if (message) message.textContent = jp
+                ? "接続に時間がかかっているか、応答がありません。接続を確認して再試行してください。"
+                : "The page took too long to respond. Check your connection and retry.";
+            if (retry) retry.textContent = jp ? "再試行" : "Retry";
+        }
+
+        private armProxyLoadTimeout(tab: BrowserTab, attempt: number, signal: AbortSignal): void {
+            this.clearProxyLoadTimeout(tab);
+            tab.loadTimeout = window.setTimeout(() => {
+                tab.loadTimeout = undefined;
+                if (!this.current(signal) || !this.tabs.includes(tab) || tab.attempt !== attempt || !tab.loading) return;
+                tab.loading = false;
+                tab.failed = true;
+                this.renderTabs();
+                if (this.active() === tab) {
+                    this.syncLoadError();
+                    this.status(this.isJapanese()
+                        ? "ページの応答がタイムアウトしました。接続を確認して再試行してください。"
+                        : "Page load timed out. Check your connection and retry.");
+                }
+                if (tab.extId !== undefined) {
+                    this.broadcastTabsEvent({
+                        name: "updated",
+                        tabId: tab.extId,
+                        changeInfo: { status: "error", url: tab.url, title: tab.title },
+                        tab: this.extensionTabInfo(tab, this.tabs.indexOf(tab)),
+                    });
+                }
+            }, PROXY_FRAME_LOAD_TIMEOUT_MS);
+        }
+
+        private reloadTab(tab = this.active()): void {
+            if (!tab?.iframe) return;
+            if (tab.frame && tab.url) {
+                void this.navigate(this.sfDisplay(tab) ?? tab.url, tab, { skipOmnibox: true });
+                return;
+            }
+            if (!tab.frame) {
+                try { tab.iframe.contentWindow?.location.reload(); } catch {
+                    this.status("This page could not be reloaded. Try entering its address again.");
+                }
+                return;
+            }
+            const attempt = ++tab.attempt;
+            this.clearProxyLoadTimeout(tab);
+            tab.loading = true;
+            tab.failed = false;
+            this.renderTabs();
+            this.syncLoadError();
+            const signal = this.events?.signal;
+            if (signal) this.armProxyLoadTimeout(tab, attempt, signal);
+            try {
+                tab.frame.reload();
+            } catch {
+                this.clearProxyLoadTimeout(tab);
+                tab.loading = false;
+                tab.failed = true;
+                this.renderTabs();
+                this.syncLoadError();
+                this.status("This page could not be reloaded. Try entering its address again.");
+            }
+        }
+
         private async runtime(): Promise<Controller> {
-            const controller = await waitForProxyController(window) as Controller;
+            const controller = await waitForProxyController(window, 10_000) as Controller;
             let timer: ReturnType<typeof setTimeout> | undefined;
             try {
                 await Promise.race([
                     controller.wait(),
                     new Promise<never>((_, reject) => {
-                        timer = setTimeout(() => reject(new Error("Proxy startup timed out. Check your connection and proxy settings, then try again.")), 15000);
+                        timer = setTimeout(() => reject(new Error("Proxy startup timed out. Check your connection and proxy settings, then try again.")), 10_000);
                     }),
                 ]);
             } finally {
                 clearTimeout(timer);
             }
-            if (typeof ensureControllerWorkerRouteReady === "function") {
-                try { await ensureControllerWorkerRouteReady(controller, window); } catch {}
-            }
+            await this.ensureWorkerRoute(controller);
             return controller;
+        }
+
+        private async ensureWorkerRoute(controller: Controller, forceRebind = false): Promise<void> {
+            if (typeof ensureControllerWorkerRouteReady !== "function") return;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+                await Promise.race([
+                    ensureControllerWorkerRouteReady(controller, window, forceRebind ? { forceRebind: true } : undefined),
+                    new Promise<never>((_, reject) => {
+                        timer = setTimeout(() => reject(new Error("Proxy worker route check timed out.")), 2500);
+                    }),
+                ]);
+            } catch {
+                // A stuck route probe must not block navigation. The iframe
+                // load handler can recover a missed worker route once.
+            } finally {
+                clearTimeout(timer);
+            }
         }
 
         private isMissedProxyFrameLoad(tab: BrowserTab, controller: Controller): boolean {
@@ -1468,6 +1570,16 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
+        private isProxyFrameDocument(tab: BrowserTab, controller: Controller): boolean {
+            try {
+                const framePath = tab.iframe?.contentWindow?.location.pathname;
+                const prefix = tab.frame?.prefix || (controller as { prefix?: string }).prefix || "";
+                return !!framePath && !!prefix && framePath.startsWith(prefix);
+            } catch {
+                return false;
+            }
+        }
+
         private async retryMissedProxyFrame(
             tab: BrowserTab,
             controller: Controller,
@@ -1478,13 +1590,10 @@ export function defineBrowserWorkspace(): void {
             tab.loading = true;
             this.renderTabs();
             if (this.active() === tab) this.status("Reconnecting proxy worker…");
-            if (typeof ensureControllerWorkerRouteReady === "function") {
-                try {
-                    await ensureControllerWorkerRouteReady(controller, window, { forceRebind: true });
-                } catch {}
-            }
+            await this.ensureWorkerRoute(controller, true);
             if (!this.current(signal) || !this.tabs.includes(tab) || tab.attempt !== attempt) return;
             try {
+                this.armProxyLoadTimeout(tab, attempt, signal);
                 tab.frame?.go(tab.url);
             } catch {}
         }
@@ -1497,6 +1606,8 @@ export function defineBrowserWorkspace(): void {
             const signal = this.events?.signal;
             if (!target || !signal || !this.current(signal) || !this.tabs.includes(target)) return;
             const attempt = ++target.attempt;
+            this.clearProxyLoadTimeout(target);
+            this.detachFrameLoadHandler(target);
             const current = () => this.current(signal) && target.attempt === attempt && this.tabs.includes(target);
             try {
                 const depth = opts?.depth ?? 0;
@@ -1510,7 +1621,12 @@ export function defineBrowserWorkspace(): void {
                         return;
                     }
                 }
-                if (depth < 3 && !opts?.skipOmnibox && await this.tryOmniboxKeyword(input, target, depth, opts)) return;
+                const trimmedInput = input.trim();
+                const directInput = !!webUrl(trimmedInput)
+                    || this.isDirectHostAddress(trimmedInput)
+                    || /^[a-z][a-z\d+.-]*:/i.test(trimmedInput);
+                if (depth < 3 && !opts?.skipOmnibox && !directInput
+                    && await this.tryOmniboxKeyword(input, target, depth, opts)) return;
                 if (!current()) return;
                 const sf = this.parseSf(input);
                 if (sf === null) {
@@ -1521,10 +1637,14 @@ export function defineBrowserWorkspace(): void {
                 const direct = sf === "games"
                     ? spaceGamesUrl(SPACE_ORIGIN || "")
                     : sf !== undefined ? null : webUrl(input.trim());
-                const engine = direct || sf !== undefined ? null : await defaultStore.getVal(SettingsVals.proxy.searchEngine).catch(() => null);
+                const isDirectHost = sf === undefined && !direct && this.isDirectHostAddress(input);
+                const directHostUrl = isDirectHost ? webUrl(`https://${input.trim()}`) : null;
+                const engine = direct || isDirectHost || sf !== undefined
+                    ? null
+                    : await defaultStore.getVal(SettingsVals.proxy.searchEngine).catch(() => null);
                 if (!current()) return;
                 const template = engine && Object.prototype.hasOwnProperty.call(SearchEngines, engine) ? SearchEngines[engine] : SearchEngines.ddg;
-                let url = direct ?? (sf !== undefined ? this.internalUrl(sf) : resolveAddress(input, template));
+                let url = direct ?? directHostUrl ?? (sf !== undefined ? this.internalUrl(sf) : resolveAddress(input, template));
                 if (sf === "downloads") {
                     this.showLibrary("downloads");
                     return;
@@ -1589,6 +1709,7 @@ export function defineBrowserWorkspace(): void {
                         target.failed = true;
                         target.title = new URL(url).hostname;
                         this.renderTabs();
+                        this.syncLoadError();
                         this.status("Blocked by an extension request rule.");
                         return;
                     }
@@ -1600,19 +1721,44 @@ export function defineBrowserWorkspace(): void {
                 target.loading = true;
                 target.failed = false;
                 target.swRetries = 0;
+                target.url = url;
+                target.title = new URL(url).hostname;
+                this.syncLoadError();
+                this.renderTabs();
+                if (this.active() === target) {
+                    this.element<HTMLInputElement>("[data-address]").value = this.sfDisplay(target) ?? url;
+                    this.updateSiteIcon(target);
+                }
                 this.status("Connecting…");
                 const controller = await this.runtime();
                 if (!current()) return;
                 const onProxyLoad = () => {
-                    if (!this.current(signal) || !this.tabs.includes(target)) return;
-                    if ((target.swRetries ?? 0) < 1 && this.isMissedProxyFrameLoad(target, controller)) {
-                        void this.retryMissedProxyFrame(target, controller, signal);
+                    if (!current()) return;
+                    if (this.isMissedProxyFrameLoad(target, controller)) {
+                        if ((target.swRetries ?? 0) < 1) {
+                            this.clearProxyLoadTimeout(target);
+                            void this.retryMissedProxyFrame(target, controller, signal);
+                            return;
+                        }
+                        this.clearProxyLoadTimeout(target);
+                        target.loading = false;
+                        target.failed = true;
+                        this.renderTabs();
+                        this.syncLoadError();
+                        if (this.active() === target) this.status(this.isJapanese()
+                            ? "プロキシワーカーが応答していません。接続を確認して再試行してください。"
+                            : "The proxy worker did not recover. Check your connection and retry.");
                         return;
                     }
+                    // Creating an iframe produces an initial about:blank load.
+                    // Ignore it so it cannot cancel the real navigation timeout.
+                    if (!this.isProxyFrameDocument(target, controller)) return;
+                    this.clearProxyLoadTimeout(target);
                     target.agentRefs?.clear();
                     this.agentDescribes.clear();
                     target.loading = false;
                     target.failed = false;
+                    this.syncLoadError();
                     this.syncFrame(target);
                     if (target.muted) this.applyTabMute(target);
                     if (target.zoom && target.zoom !== 100) this.applyTabZoom(target);
@@ -1636,15 +1782,15 @@ export function defineBrowserWorkspace(): void {
                     iframe.allowFullscreen = true;
                     target.iframe = iframe;
                     target.frame = controller.createFrame(iframe);
-                    iframe.addEventListener("load", onProxyLoad, { signal });
                     this.element("[data-stage]").append(iframe);
                 } else if (!target.frame) {
                     // Internal/blob iframe reused for a proxied page (e.g. a
                     // navigate-frame message from an embedded page): attach a
                     // proxy frame instead of navigating the top level.
                     target.frame = controller.createFrame(target.iframe);
-                    target.iframe.addEventListener("load", onProxyLoad, { signal });
                 }
+                target.frameLoadHandler = onProxyLoad;
+                target.iframe.addEventListener("load", onProxyLoad, { signal });
                 target.url = url;
                 target.title = new URL(url).hostname;
                 if (target.extId !== undefined) {
@@ -1663,6 +1809,7 @@ export function defineBrowserWorkspace(): void {
                         });
                     } catch {}
                 }
+                this.armProxyLoadTimeout(target, attempt, signal);
                 target.frame!.go(url);
                 if (target.extId !== undefined) {
                     try {
@@ -1679,9 +1826,11 @@ export function defineBrowserWorkspace(): void {
                 this.select(this.activeId);
             } catch (error) {
                 if (current()) {
+                    this.clearProxyLoadTimeout(target);
                     target.loading = false;
                     target.failed = true;
                     this.renderTabs();
+                    this.syncLoadError();
                     this.status(error instanceof Error ? error.message : "Could not open this page. Try again.");
                 }
             }
@@ -1726,6 +1875,22 @@ export function defineBrowserWorkspace(): void {
             const resolved = new URL(`${locale}/${route ? `${route}/` : ""}`, this.packageBaseUrl());
             if (route === "catalog") resolved.search = "?page=1";
             return resolved.href;
+        }
+
+        private isDirectHostAddress(value: string): boolean {
+            const input = value.trim();
+            if (!input || /\s/.test(input)) return false;
+            const searchOperator = /^(?:site|filetype|ext|intitle|allintitle|inurl|allinurl|intext|allintext|before|after):/i.test(input);
+            const hostPort = /^[\w.-]+:\d+(?:[/?#]|$)/.test(input);
+            if (/^[a-z][a-z\d+.-]*:/i.test(input) && !hostPort && !searchOperator) return false;
+            const candidate = webUrl(`https://${input}`);
+            if (!candidate) return false;
+            try {
+                const hostname = new URL(candidate).hostname;
+                return hostname.includes(".") || hostname === "localhost" || hostname.startsWith("[");
+            } catch {
+                return false;
+            }
         }
 
         private routeKeyForUrl(value: string): string | null {
@@ -1924,6 +2089,7 @@ export function defineBrowserWorkspace(): void {
         }
 
         private detachProxiedFrame(tab: BrowserTab): void {
+            this.detachFrameLoadHandler(tab);
             try {
                 if (tab.frame) {
                     const frames = tab.frame.controller.frames;
@@ -2126,6 +2292,7 @@ export function defineBrowserWorkspace(): void {
                 this.detachTabPanel(target);
             }
             if (target.frame) this.detachProxiedFrame(target);
+            this.detachFrameLoadHandler(target);
             if (target.blobUrl) {
                 try { URL.revokeObjectURL(target.blobUrl); } catch {}
                 target.blobUrl = undefined;
@@ -2137,14 +2304,6 @@ export function defineBrowserWorkspace(): void {
                 iframe.referrerPolicy = "same-origin";
                 iframe.allowFullscreen = true;
                 target.iframe = iframe;
-                iframe.addEventListener("load", () => {
-                    if (!this.current(signal) || !this.tabs.includes(target)) return;
-                    target.loading = false;
-                    target.failed = false;
-                    this.syncFrame(target);
-                    try { iframe.contentWindow?.postMessage({ type: "superfission-embed" }, window.location.origin); } catch {}
-                    if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
-                }, { signal });
                 this.element("[data-stage]").append(iframe);
             } else {
                 target.iframe.referrerPolicy = "same-origin";
@@ -2155,6 +2314,22 @@ export function defineBrowserWorkspace(): void {
             target.sfRoute = undefined;
             target.loading = true;
             target.failed = false;
+            const internalAttempt = target.attempt;
+            const onInternalLoad: EventListener = () => {
+                if (!this.current(signal) || !this.tabs.includes(target) || target.attempt !== internalAttempt || target.frame) return;
+                try {
+                    const frameUrl = target.iframe?.contentWindow?.location.href;
+                    if (!frameUrl || frameUrl === "about:blank" || new URL(frameUrl).origin !== window.location.origin) return;
+                } catch { return; }
+                target.loading = false;
+                target.failed = false;
+                this.syncLoadError();
+                this.syncFrame(target);
+                try { target.iframe?.contentWindow?.postMessage({ type: "superfission-embed" }, window.location.origin); } catch {}
+                if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
+            };
+            target.frameLoadHandler = onInternalLoad;
+            target.iframe.addEventListener("load", onInternalLoad, { signal });
             try { sessionStorage.setItem("superfission-embed", "1"); } catch {}
             target.iframe.src = this.firstPartySrc(url);
             this.record(target);
@@ -4347,6 +4522,8 @@ export function defineBrowserWorkspace(): void {
                 });
             }
             this.pendingExtensionTabs.delete(tab);
+            this.clearProxyLoadTimeout(tab);
+            this.detachFrameLoadHandler(tab);
             try {
                 const win = tab.iframe?.contentWindow;
                 if (win) {
@@ -5211,10 +5388,7 @@ export function defineBrowserWorkspace(): void {
                     this.newTab(Math.max(this.pinnedCount(), ctxIndex + 1));
                     this.element<HTMLInputElement>("[data-address]").focus();
                 } else if (action === "tab-ctx-reload" && ctxTab) {
-                    try {
-                        if (ctxTab.frame) ctxTab.frame.reload();
-                        else ctxTab.iframe?.contentWindow?.location.reload();
-                    } catch {}
+                    this.reloadTab(ctxTab);
                 } else if (action === "tab-ctx-duplicate") this.duplicateTab(ctxId);
                 else if (action === "tab-ctx-pin") this.togglePinTab(ctxId);
                 else if (action === "tab-ctx-mute") this.toggleMuteTab(ctxId);
@@ -5255,14 +5429,17 @@ export function defineBrowserWorkspace(): void {
                 if (!target.dataset.id) return;
                 this.closeTabById(target.dataset.id);
                 this.element<HTMLElement>('[role="tab"][aria-selected="true"]').focus();
-            } else if (action === "back" || action === "forward" || action === "reload") {
+            } else if (action === "reload") {
+                this.reloadTab(tab);
+            } else if (action === "back" || action === "forward") {
                 try {
                     if (tab?.frame) tab.frame[action]();
                     else if (tab?.iframe?.contentWindow) {
-                        if (action === "reload") tab.iframe.contentWindow.location.reload();
-                        else tab.iframe.contentWindow.history[action]();
+                        tab.iframe.contentWindow.history[action]();
                     }
                 } catch { this.status("This page could not be navigated. Try entering its address again."); }
+            } else if (action === "retry-navigation") {
+                if (tab?.url) void this.navigate(this.sfDisplay(tab) ?? tab.url, tab, { skipOmnibox: true });
             } else if (action === "focus-address") this.element<HTMLInputElement>("[data-address]").focus();
             else if (action === "bookmark") this.toggleBookmark();
             else if (action === "open-extensions") void this.navigate("sf://extensions");

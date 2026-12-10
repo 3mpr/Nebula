@@ -12,7 +12,8 @@ import * as browserLink from "./browserLink.ts";
 import { buildLensPrompt, LENS_PRESETS } from "./tabCapture.ts";
 
 const source = await readFile(new URL("./browserWorkspace.ts", import.meta.url), "utf8");
-const markup = (await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8")).split("<script>")[0];
+const componentSource = await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8");
+const markup = componentSource.split("<script>")[0];
 const compiled = ts.transpileModule(source, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText;
@@ -21,7 +22,15 @@ const settle = async () => { for (let index = 0; index < 30; index++) await Prom
 async function fixture(initial = null, options = {}) {
     const dom = new JSDOM(markup, { url: options.url ?? "https://nebula.example/en_US/browser/", runScripts: "outside-only" });
     const { window } = dom;
-    const state = { raw: initial, navigations: [], reads: [], writes: [], frames: [], pageNormalizationCandidates: 0 };
+    const state = { raw: initial, navigations: [], reads: [], writes: [], frames: [], proxyLoadTimers: [], pageNormalizationCandidates: 0 };
+    const nativeSetTimeout = window.setTimeout.bind(window);
+    window.setTimeout = (callback, delay, ...args) => {
+        const id = nativeSetTimeout(callback, delay, ...args);
+        if (delay === 30_000 && typeof callback === "function") {
+            state.proxyLoadTimers.push({ id, callback, args });
+        }
+        return id;
+    };
     const runtime = {
         frames: state.frames,
         config: { codec: { decode: decodeURIComponent } },
@@ -106,9 +115,24 @@ async function fixture(initial = null, options = {}) {
             input.dispatchEvent(new window.Event("change", { bubbles: true }));
             await settle();
         },
+        async expireProxyLoad(index = state.proxyLoadTimers.length - 1) {
+            const timer = state.proxyLoadTimers[index];
+            assert.ok(timer, "a pending proxy frame load timer should be registered");
+            window.clearTimeout(timer.id);
+            timer.callback.apply(window, timer.args);
+            await settle();
+        },
         close() { root.remove(); dom.window.close(); },
     };
 }
+
+test("the tab strip stays width-constrained and hides its scrollbar at narrow desktop breakpoints", () => {
+    assert.match(componentSource, /\.workspace-tabs\s*\{[^}]*max-width:\s*100%[^}]*overflow:\s*hidden/s);
+    assert.match(componentSource, /\[data-tabs\]\s*\{[^}]*min-width:\s*0[^}]*scrollbar-width:\s*none/s);
+    assert.match(componentSource, /\.workspace-new-tab\s*\{[^}]*flex:\s*0\s+0\s+30px/s);
+    assert.match(componentSource, /@media\s*\(max-width:\s*640px\)[\s\S]*?\[data-tabs\]\s*\{[^}]*scroll-snap-type:\s*x\s+proximity/s);
+    assert.match(componentSource, /is-vertical-tabs\s+\[data-tabs\]\s*\{[^}]*scrollbar-width:\s*thin/s);
+});
 
 test("workspace starts without contacting or saving any destination", async () => {
     const app = await fixture();
@@ -481,15 +505,39 @@ test("direct web addresses bypass search-engine storage while searches read the 
     try {
         await app.go(" https://example.com/path ");
         await app.go("http://two.example/");
+        await app.go("third.example/path");
         assert.equal(app.state.reads.filter((key) => key === "searchEngine").length, 0);
         await app.go("first search");
         options.engine = "other";
         await app.go("second search");
         assert.equal(app.state.reads.filter((key) => key === "searchEngine").length, 2);
         assert.deepEqual(app.state.navigations, [
-            "https://example.com/path", "http://two.example/",
+            "https://example.com/path", "http://two.example/", "https://third.example/path",
             "https://duckduckgo.com/?q=first%20search", "https://search.example/?q=second%20search",
         ]);
+    } finally { app.close(); }
+});
+
+test("a stalled proxy navigation times out visibly and can be retried without recreating the workspace", async () => {
+    const app = await fixture();
+    try {
+        await app.go("slow.example/path");
+        assert.deepEqual(app.state.navigations, ["https://slow.example/path"]);
+        assert.equal(app.query("[data-load-error]").hidden, true);
+        assert.ok(app.state.proxyLoadTimers.length > 0, "proxy navigation has a bounded iframe-load timer");
+        app.query("iframe").dispatchEvent(new app.window.Event("load"));
+        assert.equal(app.query("[data-load-error]").hidden, true, "an initial about:blank load does not finish the real navigation");
+
+        await app.expireProxyLoad();
+        assert.equal(app.query("[data-load-error]").hidden, false);
+        assert.match(app.query("[data-load-error-message]").textContent, /took too long/);
+        assert.match(app.query("[data-status]").textContent, /timed out/);
+        assert.equal(app.root.querySelectorAll("[role=\"tab\"]").length, 1, "timeout keeps the workspace tab available");
+
+        await app.click("retry-navigation");
+        assert.deepEqual(app.state.navigations, ["https://slow.example/path", "https://slow.example/path"]);
+        assert.equal(app.query("[data-load-error]").hidden, true);
+        assert.ok(app.query(".workspace-tab-loading"), "retry shows an active loading indicator");
     } finally { app.close(); }
 });
 
@@ -512,7 +560,7 @@ test("tabs isolate frames, switch visibility, support arrows, and release closed
         await app.click("back");
         await app.click("forward");
         await app.click("reload");
-        assert.deepEqual(app.state.navigations.slice(-3), ["back", "forward", "reload"]);
+        assert.deepEqual(app.state.navigations.slice(-3), ["back", "forward", "https://two.example/"]);
     } finally { app.close(); }
 });
 
