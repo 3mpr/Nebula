@@ -614,7 +614,9 @@ export function defineBrowserWorkspace(): void {
             this.element("[data-empty]").hidden = !!active?.iframe || !!active?.panel;
             this.element<HTMLInputElement>("[data-address]").value = active ? (this.sfDisplay(active) ?? active.url) : "";
             for (const action of ["back", "forward", "reload"]) {
-                this.element<HTMLButtonElement>(`[data-action="${action}"]`).disabled = !active?.iframe;
+                for (const btn of Array.from(this.querySelectorAll<HTMLButtonElement>(`[data-action="${action}"]`))) {
+                    btn.disabled = !active?.iframe;
+                }
             }
             this.updateSiteIcon(active);
             const stage = this.element("[data-stage]");
@@ -3248,7 +3250,9 @@ export function defineBrowserWorkspace(): void {
             this.resetLensSelection();
             overlay.hidden = false;
             this.lensActive = true;
-            this.querySelector<HTMLButtonElement>('[data-action="lens-start"]')?.setAttribute("aria-pressed", "true");
+            for (const btn of Array.from(this.querySelectorAll<HTMLButtonElement>('[data-action="lens-start"]'))) {
+                btn.setAttribute("aria-pressed", "true");
+            }
             this.status("Superfission Lens active. Drag over anything on this page or click an element to ask AI.");
         }
 
@@ -3276,7 +3280,9 @@ export function defineBrowserWorkspace(): void {
             const overlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
             if (overlay) overlay.hidden = true;
             this.lensActive = false;
-            this.querySelector<HTMLButtonElement>('[data-action="lens-start"]')?.setAttribute("aria-pressed", "false");
+            for (const btn of Array.from(this.querySelectorAll<HTMLButtonElement>('[data-action="lens-start"]'))) {
+                btn.setAttribute("aria-pressed", "false");
+            }
         }
 
         private positionLensBox(rect: LensRect): void {
@@ -3314,7 +3320,7 @@ export function defineBrowserWorkspace(): void {
         }
 
         private handleLensPointerDown(event: PointerEvent): void {
-            if (!this.lensActive || event.button !== 0) return;
+            if (!this.lensActive || event.button !== 0 || event.isPrimary === false) return;
             const target = event.target as HTMLElement | null;
             if (target?.closest("[data-lens-banner], [data-lens-actions]")) return;
             const overlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
@@ -3332,6 +3338,7 @@ export function defineBrowserWorkspace(): void {
 
         private handleLensPointerMove(event: PointerEvent): void {
             if (!this.lensDragging || (this.lensPointerId !== null && event.pointerId !== this.lensPointerId)) return;
+            event.preventDefault();
             const overlay = this.querySelector<HTMLElement>("[data-lens-overlay]");
             if (!overlay) return;
             const oBox = overlay.getBoundingClientRect();
@@ -3701,15 +3708,16 @@ export function defineBrowserWorkspace(): void {
 
         private updateBookmark(): void {
             const tab = this.active();
-            const button = this.element<HTMLButtonElement>('[data-action="bookmark"]');
             const saved = !!tab?.url && this.data.bookmarks.some((page) => page.url === tab.url);
-            button.disabled = !tab?.url;
-            button.setAttribute("aria-pressed", String(saved));
             const bookmarkLabel = this.isJapanese()
                 ? (saved ? "このページのブックマークを削除" : "このページをブックマーク")
                 : (saved ? "Remove bookmark for this page" : "Bookmark this page");
-            button.setAttribute("aria-label", bookmarkLabel);
-            button.title = bookmarkLabel;
+            for (const button of Array.from(this.querySelectorAll<HTMLButtonElement>('[data-action="bookmark"]'))) {
+                button.disabled = !tab?.url;
+                button.setAttribute("aria-pressed", String(saved));
+                button.setAttribute("aria-label", bookmarkLabel);
+                button.title = bookmarkLabel;
+            }
         }
 
         private toggleBookmark(): void {

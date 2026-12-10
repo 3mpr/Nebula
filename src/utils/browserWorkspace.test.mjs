@@ -993,6 +993,37 @@ test("dynamic hover tooltips use English on en_US routes and Japanese on jp rout
     } finally { jp.close(); }
 });
 
+test("mobile bottom navigation bar stays synchronized with desktop toolbar controls", async () => {
+    const app = await fixture();
+    try {
+        const backButtons = Array.from(app.root.querySelectorAll('[data-action="back"]'));
+        const lensButtons = Array.from(app.root.querySelectorAll('[data-action="lens-start"]'));
+        assert.ok(backButtons.length >= 2, "renders both desktop and mobile back buttons");
+        assert.ok(lensButtons.length >= 2, "renders both desktop and mobile Lens buttons");
+        for (const btn of backButtons) assert.equal(btn.disabled, true, "back disabled on empty tab");
+
+        await app.go("https://example.com/");
+        for (const btn of backButtons) assert.equal(btn.disabled, false, "all back buttons enable once a page loads");
+
+        // Trigger Lens from the mobile bottom bar button and verify all Lens buttons sync aria-pressed.
+        const mobileLens = app.query('.workspace-mobile-bar [data-action="lens-start"]');
+        assert.ok(mobileLens);
+        mobileLens.click();
+        await settle();
+        assert.equal(app.query("[data-lens-overlay]").hidden, false);
+        for (const btn of lensButtons) assert.equal(btn.getAttribute("aria-pressed"), "true");
+
+        await app.click("lens-cancel");
+        for (const btn of lensButtons) assert.equal(btn.getAttribute("aria-pressed"), "false");
+
+        // Mobile bottom bar New tab button creates a new tab cleanly.
+        const mobileNewTab = app.query('.workspace-mobile-bar [data-action="new-tab"]');
+        mobileNewTab.click();
+        await settle();
+        assert.equal(app.root.querySelectorAll('[role="tab"]').length, 2);
+    } finally { app.close(); }
+});
+
 test("internal destinations preserve CDN package prefix even when hosted at root or locale root", async () => {
     for (const hostUrl of [
         "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/index.svg",

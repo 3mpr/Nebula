@@ -185,20 +185,27 @@ const agentInputTitle = isJp
     .ai-thread :global(.ai-message-thumb) { max-height: 120px; max-width: 100%; border-radius: 10px; border: 1px solid var(--border-color); object-fit: contain; background: var(--background-primary); }
     .ai-thread :global(.ai-message-content) { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.7; }
     @media (max-width: 900px) {
-        .ai-chat { padding: 24px 16px; }
+        .ai-chat { padding: 20px 14px max(24px, env(safe-area-inset-bottom)); -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; }
         .ai-layout { grid-template-columns: 1fr; }
         .ai-sidebar { position: static; }
         .ai-sidebar { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
-        .ai-conversation { height: 680px; min-height: 520px; }
+        .ai-conversation { height: auto; min-height: min(520px, 65dvh); }
     }
-    @media (max-width: 560px) {
-        .ai-heading { align-items: flex-start; gap: 16px; }
-        .ai-heading .ai-button { flex-shrink: 0; }
-        .ai-heading > div > p:last-child { max-width: 240px; }
-        .ai-sidebar { grid-template-columns: 1fr; }
-        .ai-card { padding: 16px; }
-        .ai-composer-footer { align-items: flex-start; flex-direction: column; }
-        .ai-composer-actions { align-self: flex-end; }
-        .ai-empty { padding: 24px 8px; }
+    @media (max-width: 600px) {
+        .ai-heading { align-items: flex-start; gap: 12px; margin-bottom: 18px; }
+        .ai-heading .ai-button { flex-shrink: 0; min-height: 40px; padding: 8px 14px; }
+        .ai-heading > div > p:last-child { max-width: 100%; }
+        .ai-sidebar { grid-template-columns: 1fr; gap: 12px; }
+        .ai-card { padding: 14px; border-radius: 16px; }
+        .ai-partner h2 { font-size: 20px; }
+        .ai-conversation { min-height: min(420px, 58dvh); }
+        .ai-composer-footer { align-items: stretch; flex-direction: column; gap: 10px; }
+        .ai-composer-actions { width: 100%; justify-content: flex-end; }
+        .ai-composer-actions .ai-button { flex: 1 1 auto; }
+        .ai-empty { padding: 20px 8px; }
+        input, textarea { font-size: 16px; }
+    }
+    @media (pointer: coarse) {
+        input, textarea { font-size: 16px; }
     }
 </style>

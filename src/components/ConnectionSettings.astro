@@ -170,4 +170,18 @@ const { lang = "en_US" } = Astro.props;
     .conn-feedback { font-size: 13px; min-height: 20px; overflow-wrap: anywhere; opacity: 0.9; }
     .conn-feedback[data-state="error"] { border-left: 3px solid #ef4444; padding-left: 10px; }
     .conn-feedback[data-state="success"] { border-left: 3px solid #22c55e; padding-left: 10px; }
+    @media (max-width: 600px) {
+        .conn-panel { padding: 16px 14px max(28px, env(safe-area-inset-bottom)); -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; }
+        .conn-heading { gap: 14px; margin-bottom: 18px; }
+        .conn-chip { min-height: 38px; padding: 6px 14px; }
+        .conn-summary { grid-template-columns: 1fr; gap: 10px; }
+        .conn-grid { grid-template-columns: 1fr; gap: 14px; }
+        .conn-card { padding: 16px; border-radius: 16px; }
+        .conn-actions { flex-direction: column; }
+        .conn-button { width: 100%; min-height: 44px; }
+        select, input { font-size: 16px; }
+    }
+    @media (pointer: coarse) {
+        select, input { font-size: 16px; }
+    }
 </style>
