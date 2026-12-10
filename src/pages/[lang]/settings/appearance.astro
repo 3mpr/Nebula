@@ -14,6 +14,48 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
 <Layout title="Settings">
   <SettingsLayout title={t("settings.appearance")}>
     <SettingsSection
+      title="Tab Layout"
+      subtitle="Switch between classic horizontal tabs at the top and a collapsible vertical tab sidebar on the left."
+    >
+      <div class="grid max-w-2xl grid-cols-1 gap-4 font-roboto sm:grid-cols-2">
+        <button
+          type="button"
+          id="layout-horizontal"
+          data-tab-layout="horizontal"
+          aria-pressed="true"
+          class="group flex flex-col items-start gap-2 rounded-2xl border border-border-color bg-navbar-color/80 p-4 text-left backdrop-blur-md transition hover:border-navbar-text-color/70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+        >
+          <span class="flex h-10 w-10 items-center justify-center rounded-xl bg-input text-navbar-text-color">
+            <svg viewBox="0 0 24 24" class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <path d="M3 9h18M9 4v5M15 4v5" />
+            </svg>
+          </span>
+          <strong class="text-sm font-semibold text-text-color">Horizontal tabs</strong>
+          <span class="text-xs leading-5 text-text-color/65">Classic Chrome tab strip across the top of the browser.</span>
+        </button>
+        <button
+          type="button"
+          id="layout-vertical"
+          data-tab-layout="vertical"
+          aria-pressed="false"
+          class="group flex flex-col items-start gap-2 rounded-2xl border border-border-color bg-navbar-color/80 p-4 text-left backdrop-blur-md transition hover:border-navbar-text-color/70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+        >
+          <span class="flex h-10 w-10 items-center justify-center rounded-xl bg-input text-navbar-text-color">
+            <svg viewBox="0 0 24 24" class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <path d="M9 4v16M5 8h2M5 12h2M5 16h2" />
+            </svg>
+          </span>
+          <strong class="text-sm font-semibold text-text-color">Vertical tabs</strong>
+          <span class="text-xs leading-5 text-text-color/65">Collapsible sidebar on the left with a pinned-tab grid and more vertical page room.</span>
+        </button>
+      </div>
+      <p id="tab-layout-status" role="status" aria-live="polite" class="mt-3 text-xs text-text-color/70">
+        Right-click any tab to pin, mute, duplicate, color-group, reopen closed tabs, or toggle vertical tabs.
+      </p>
+    </SettingsSection>
+    <SettingsSection
       title="Theme"
       subtitle="Choose a theme so your eyes don't hate us.">
       <div class="font-roboto">
@@ -35,3 +77,50 @@ import { MARKETPLACE_ENABLED } from "astro:env/client";
     </SettingsSection>
   </SettingsLayout>
 </Layout>
+
+<script>
+  const STORAGE_KEY = "superfission-vertical-tabs";
+  const bindTabLayout = () => {
+    const horiz = document.getElementById("layout-horizontal");
+    const vert = document.getElementById("layout-vertical");
+    const status = document.getElementById("tab-layout-status");
+    if (!horiz || !vert || horiz.dataset.bound === "1") return;
+    horiz.dataset.bound = "1";
+
+    const readEnabled = (): boolean => {
+      try { return localStorage.getItem(STORAGE_KEY) === "1"; } catch { return false; }
+    };
+
+    const render = (enabled: boolean) => {
+      horiz.setAttribute("aria-pressed", String(!enabled));
+      vert.setAttribute("aria-pressed", String(enabled));
+      horiz.classList.toggle("border-navbar-text-color", !enabled);
+      horiz.classList.toggle("ring-1", !enabled);
+      horiz.classList.toggle("ring-navbar-text-color", !enabled);
+      vert.classList.toggle("border-navbar-text-color", enabled);
+      vert.classList.toggle("ring-1", enabled);
+      vert.classList.toggle("ring-navbar-text-color", enabled);
+    };
+
+    const apply = (enabled: boolean) => {
+      try { localStorage.setItem(STORAGE_KEY, enabled ? "1" : "0"); } catch {}
+      render(enabled);
+      if (status) {
+        status.textContent = enabled
+          ? "Vertical tabs enabled inside Superfission."
+          : "Horizontal tabs enabled inside Superfission.";
+      }
+      try {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: "superfission-vertical-tabs", enabled }, location.origin);
+        }
+      } catch {}
+    };
+
+    render(readEnabled());
+    horiz.addEventListener("click", () => apply(false));
+    vert.addEventListener("click", () => apply(true));
+  };
+  bindTabLayout();
+  document.addEventListener("astro:page-load", bindTabLayout);
+</script>

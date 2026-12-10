@@ -1024,6 +1024,111 @@ test("mobile bottom navigation bar stays synchronized with desktop toolbar contr
     } finally { app.close(); }
 });
 
+test("vertical tabs toggle, rail collapse, and settings postMessage work live and persist", async () => {
+    const app = await fixture();
+    try {
+        assert.equal(app.root.classList.contains("is-vertical-tabs"), false);
+        await app.click("toggle-vertical-tabs");
+        assert.equal(app.root.classList.contains("is-vertical-tabs"), true);
+        assert.equal(app.window.localStorage.getItem("superfission-vertical-tabs"), "1");
+        assert.equal(app.query('[data-action="toggle-vertical-tabs"]').getAttribute("aria-pressed"), "true");
+
+        await app.click("toggle-rail-collapse");
+        assert.equal(app.root.classList.contains("is-rail-collapsed"), true);
+
+        // ArrowDown / ArrowUp navigate vertical tabs.
+        await app.click("new-tab");
+        const activeTab = app.query('[role="tab"][aria-selected="true"]');
+        activeTab.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+        await settle();
+        assert.equal(app.root.querySelectorAll('[role="tab"]')[0].getAttribute("aria-selected"), "true");
+
+        // Embedded Appearance settings can toggle vertical tabs live via postMessage.
+        app.window.dispatchEvent(new app.window.MessageEvent("message", {
+            origin: "https://nebula.example",
+            data: { type: "superfission-vertical-tabs", enabled: false },
+        }));
+        await settle();
+        assert.equal(app.root.classList.contains("is-vertical-tabs"), false);
+        assert.equal(app.root.classList.contains("is-rail-collapsed"), false);
+        assert.equal(app.window.localStorage.getItem("superfission-vertical-tabs"), "0");
+    } finally { app.close(); }
+});
+
+test("Chrome tab features: pinning, real media muting, grouping, duplicating, closing others, and Ctrl+Shift+T reopen", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://first.example/");
+        await app.click("new-tab");
+        await app.go("https://second.example/");
+        await app.click("new-tab");
+        await app.go("https://third.example/");
+
+        const openCtxFor = (index) => {
+            const tabEl = app.root.querySelectorAll(".workspace-tab")[index];
+            tabEl.dispatchEvent(new app.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 20 }));
+        };
+
+        // Pin the second tab -> moves to index 0 ahead of unpinned tabs.
+        openCtxFor(1);
+        assert.equal(app.query("[data-tab-menu]").hidden, false);
+        await app.click("tab-ctx-pin");
+        const afterPin = Array.from(app.root.querySelectorAll(".workspace-tab"));
+        assert.equal(afterPin[0].classList.contains("is-pinned"), true);
+        assert.equal(afterPin[0].querySelector('[role="tab"]').getAttribute("aria-label"), "second.example");
+
+        // Enable vertical tabs -> pinned/unpinned divider renders between pinned and regular tabs.
+        await app.click("toggle-vertical-tabs");
+        assert.ok(app.query(".workspace-tab-pinned-divider"), "vertical mode separates pinned tabs from regular tabs");
+
+        // Mute the pinned tab (second.example) -> mutes <video> inside its iframe and shows mute badge.
+        const secondIframe = Array.from(app.root.querySelectorAll("iframe"))[1];
+        const fakeVideo = { muted: false };
+        Object.defineProperty(secondIframe, "contentDocument", {
+            configurable: true,
+            value: {
+                documentElement: null,
+                querySelectorAll: (sel) => (sel === "audio, video" ? [fakeVideo] : []),
+            },
+        });
+        openCtxFor(0);
+        await app.click("tab-ctx-mute");
+        assert.equal(fakeVideo.muted, true, "tab mute mutes media elements inside the tab");
+        assert.ok(app.query(".workspace-tab.is-muted .workspace-tab-mute"), "muted tab shows clickable mute badge");
+
+        // Clicking the mute badge on the tab unmutes the media element directly.
+        app.query(".workspace-tab-mute").click();
+        await settle();
+        assert.equal(fakeVideo.muted, false, "unmuting restores media element muted state");
+        assert.equal(app.query(".workspace-tab-mute"), null);
+
+        // Group color swatch applies data-group-color="cyan" to the tab.
+        openCtxFor(1);
+        app.query('[data-action="tab-ctx-group"][data-color="cyan"]').click();
+        await settle();
+        assert.equal(app.root.querySelectorAll(".workspace-tab")[1].dataset.groupColor, "cyan");
+
+        // Duplicate clones the tab (including URL & group color) right beside it.
+        const countBeforeDup = app.root.querySelectorAll(".workspace-tab").length;
+        openCtxFor(1);
+        await app.click("tab-ctx-duplicate");
+        await settle();
+        assert.equal(app.root.querySelectorAll(".workspace-tab").length, countBeforeDup + 1);
+        assert.equal(app.root.querySelectorAll(".workspace-tab")[2].dataset.groupColor, "cyan");
+
+        // Close other tabs keeps the pinned tab (index 0) and the selected target tab (index 1).
+        openCtxFor(1);
+        await app.click("tab-ctx-close-others");
+        await settle();
+        assert.equal(app.root.querySelectorAll(".workspace-tab").length, 2, "pinned tab + kept tab survive close-others");
+
+        // Ctrl+Shift+T reopens the most recently closed tab!
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "T", ctrlKey: true, shiftKey: true, bubbles: true }));
+        await settle();
+        assert.equal(app.root.querySelectorAll(".workspace-tab").length, 3, "Ctrl+Shift+T reopens a closed tab");
+    } finally { app.close(); }
+});
+
 test("internal destinations preserve CDN package prefix even when hosted at root or locale root", async () => {
     for (const hostUrl of [
         "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/index.svg",

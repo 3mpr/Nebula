@@ -21,6 +21,8 @@ import { browserLinkDestination } from "./browserLink";
 import { isDestructiveText, isSensitiveField, registerAgentExecutor } from "./agentTools";
 import { SPACE_ORIGIN } from "astro:env/client";
 
+type TabGroupColor = "blue" | "cyan" | "purple" | "green" | "yellow" | "red";
+
 interface BrowserTab {
     id: string;
     extId?: number;
@@ -34,6 +36,9 @@ interface BrowserTab {
     loading?: boolean;
     failed?: boolean;
     pinned?: boolean;
+    muted?: boolean;
+    groupColor?: TabGroupColor;
+    muteObserver?: MutationObserver;
     discarded?: boolean;
     blobUrl?: string;
     sfRoute?: string;
@@ -41,6 +46,11 @@ interface BrowserTab {
     agentRefs?: Map<number, Element>;
     agentFingerprints?: Map<number, string>;
 }
+
+const VERTICAL_TABS_KEY = "superfission-vertical-tabs";
+const MAX_CLOSED_TABS = 15;
+const TAB_GROUP_COLORS = new Set<TabGroupColor>(["blue", "cyan", "purple", "green", "yellow", "red"]);
+const MEDIA_PREV_MUTED = new WeakMap<HTMLMediaElement, boolean>();
 
 type AgentExecutorResult = { tabId?: string | number; url?: string; title?: string; host?: string; target?: string; requiresApproval?: boolean; output?: unknown; error?: string };
 type AgentExecutor = (call: { id: string; name: string; args: Record<string, unknown> }, phase: 'describe' | 'execute') => Promise<AgentExecutorResult>;
@@ -65,6 +75,7 @@ interface ChromeTabLike {
     active: boolean;
     selected: boolean;
     pinned: boolean;
+    mutedInfo?: { muted: boolean };
     discarded: boolean;
     status: string;
 }
@@ -175,6 +186,7 @@ const COMPASS_PATH = "M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM8 16l3-7 5-1-3 7-5 1
 const LOCK_PATH = "M7 11V8a5 5 0 0 1 10 0v3M5 11h14v10H5zM12 15.5v2";
 const RELOAD_PATH = "M20 7v5h-5M19 12a7 7 0 1 0-2 5M20 12l-3-5";
 const ALERT_PATH = "M12 4 2.5 20h19ZM12 10v4m0 3h.01";
+const MUTE_PATH = "M11 5 6 9H2v6h4l5 4V5Zm4.5 4.5 5 5m0-5-5 5";
 const SITE_GLYPHS: Array<[string, string]> = [
     ["youtube.com", "M4 6.8A1.8 1.8 0 0 1 5.8 5h12.4A1.8 1.8 0 0 1 20 6.8v10.4a1.8 1.8 0 0 1-1.8 1.8H5.8A1.8 1.8 0 0 1 4 17.2Zm6 3v4.4L14.5 12z"],
     ["google.", "M11 4.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm4.9 12.3L21 21"],
@@ -246,6 +258,11 @@ export function defineBrowserWorkspace(): void {
         private lensPointerId: number | null = null;
         private lensStart = { x: 0, y: 0 };
         private lensSelection?: { rect: LensRect; capture: LensCaptureResult };
+        private verticalTabs = false;
+        private verticalRailCollapsed = false;
+        private closedTabs: Array<{ url: string; title: string; pinned?: boolean; muted?: boolean; groupColor?: TabGroupColor }> = [];
+        private tabMenuTargetId = "";
+        private draggingTabId = "";
         private extensionHost?: ExtensionHostLike;
         private extensionPopup?: HTMLElement;
         private extensionPopupExtId = "";
@@ -298,6 +315,7 @@ export function defineBrowserWorkspace(): void {
             this.extensionHostReady = false;
             this.pendingExtensionTabs.clear();
             this.cancelLens();
+            this.closeTabContextMenu();
             this.lensDocked = false;
             try {
                 this.closeExtensionPopup();
@@ -350,6 +368,12 @@ export function defineBrowserWorkspace(): void {
             this.restorable = [...this.data.session];
             this.element("[data-restore]").hidden = this.restorable.length === 0;
             this.element<HTMLInputElement>("[data-save-visits]").checked = this.data.saveVisits;
+            try {
+                this.verticalTabs = localStorage.getItem(VERTICAL_TABS_KEY) === "1";
+            } catch {
+                this.verticalTabs = false;
+            }
+            this.applyVerticalTabs(this.verticalTabs, false);
             this.newTab();
             this.renderSavedPages();
             this.addEventListener("click", (event) => this.handleClick(event), { signal });
@@ -387,6 +411,10 @@ export function defineBrowserWorkspace(): void {
                         // workspace tab).
                         const extId = typeof data.extId === "string" && data.extId ? data.extId : undefined;
                         void this.handleExtReloadMessage(extId);
+                        return;
+                    }
+                    if (data.type === "superfission-vertical-tabs") {
+                        this.applyVerticalTabs(Boolean((data as { enabled?: unknown }).enabled), true);
                         return;
                     }
                     if (data.type === "superfission-connection-updated") {
@@ -454,13 +482,21 @@ export function defineBrowserWorkspace(): void {
                     event.preventDefault();
                     if (this.lensActive) this.cancelLens();
                     else this.startLens();
+                } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "t") {
+                    event.preventDefault();
+                    this.reopenClosedTab();
+                } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "v") {
+                    event.preventDefault();
+                    this.applyVerticalTabs(!this.verticalTabs, true);
                 } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
                     event.preventDefault();
                     const address = this.element<HTMLInputElement>("[data-address]");
                     address.focus();
                     address.select();
                 } else if (event.key === "Escape") {
-                    if (this.lensActive) {
+                    if (this.tabMenuTargetId) {
+                        this.closeTabContextMenu();
+                    } else if (this.lensActive) {
                         this.cancelLens();
                     } else if (this.extensionPopup) {
                         this.closeExtensionPopup();
@@ -493,7 +529,70 @@ export function defineBrowserWorkspace(): void {
             this.element<HTMLInputElement>("[data-import]").addEventListener("change", (event) => {
                 void this.importBookmarks(event.target as HTMLInputElement);
             }, { signal });
-            this.element("[data-tabs]").addEventListener("keydown", (event) => this.tabKeys(event as KeyboardEvent), { signal });
+            const tabsContainer = this.element("[data-tabs]");
+            tabsContainer.addEventListener("keydown", (event) => this.tabKeys(event as KeyboardEvent), { signal });
+            tabsContainer.addEventListener("contextmenu", (event) => {
+                const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
+                const tabId = tabEl?.dataset.id;
+                if (!tabId) return;
+                event.preventDefault();
+                this.openTabContextMenu(tabId, (event as MouseEvent).clientX, (event as MouseEvent).clientY);
+            }, { signal });
+            tabsContainer.addEventListener("auxclick", (event) => {
+                if ((event as MouseEvent).button !== 1) return;
+                const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
+                const tabId = tabEl?.dataset.id;
+                if (!tabId) return;
+                const found = this.tabs.find((item) => item.id === tabId);
+                if (!found || found.pinned) return;
+                event.preventDefault();
+                this.closeTabById(tabId);
+            }, { signal });
+            tabsContainer.addEventListener("dragstart", (event) => {
+                const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
+                const tabId = tabEl?.dataset.id;
+                if (!tabId) return;
+                this.draggingTabId = tabId;
+                try {
+                    (event as DragEvent).dataTransfer?.setData("text/plain", tabId);
+                    if ((event as DragEvent).dataTransfer) (event as DragEvent).dataTransfer!.effectAllowed = "move";
+                } catch {}
+            }, { signal });
+            tabsContainer.addEventListener("dragover", (event) => {
+                if (!this.draggingTabId) return;
+                const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
+                if (!tabEl || tabEl.dataset.id === this.draggingTabId) return;
+                event.preventDefault();
+                for (const el of Array.from(tabsContainer.querySelectorAll(".is-drop-target"))) el.classList.remove("is-drop-target");
+                tabEl.classList.add("is-drop-target");
+            }, { signal });
+            tabsContainer.addEventListener("dragleave", (event) => {
+                const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
+                tabEl?.classList.remove("is-drop-target");
+            }, { signal });
+            tabsContainer.addEventListener("drop", (event) => {
+                if (!this.draggingTabId) return;
+                const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
+                const targetId = tabEl?.dataset.id;
+                event.preventDefault();
+                for (const el of Array.from(tabsContainer.querySelectorAll(".is-drop-target"))) el.classList.remove("is-drop-target");
+                const sourceId = this.draggingTabId;
+                this.draggingTabId = "";
+                if (targetId && targetId !== sourceId) {
+                    this.moveTab(sourceId, targetId);
+                }
+            }, { signal });
+            tabsContainer.addEventListener("dragend", () => {
+                this.draggingTabId = "";
+                for (const el of Array.from(tabsContainer.querySelectorAll(".is-drop-target"))) el.classList.remove("is-drop-target");
+            }, { signal });
+            this.querySelector<HTMLElement>(".workspace-tabs")?.addEventListener("dblclick", (event) => {
+                const raw = event.target as HTMLElement | null;
+                if (raw?.closest("button, .workspace-tab")) return;
+                this.newTab();
+                this.element<HTMLInputElement>("[data-address]").focus();
+            }, { signal });
+            window.addEventListener("blur", () => this.closeTabContextMenu(), { signal });
             window.addEventListener("online", () => this.network(), { signal });
             window.addEventListener("offline", () => this.network(), { signal });
             this.network();
@@ -547,24 +646,32 @@ export function defineBrowserWorkspace(): void {
 
         private newTab(
             insertIndex?: number,
-            opts?: { pinned?: boolean; discarded?: boolean; url?: string },
+            opts?: { pinned?: boolean; muted?: boolean; groupColor?: TabGroupColor; discarded?: boolean; url?: string },
         ): BrowserTab | undefined {
             if (this.tabs.length >= MAX_TABS) {
                 this.status(`Up to ${MAX_TABS} tabs can be open. Close a tab to add another.`);
                 return;
             }
+            const pinned = opts?.pinned === true;
             const tab: BrowserTab = {
                 id: crypto.randomUUID(),
                 extId: this.nextExtTabId++,
                 title: "New tab",
                 url: opts?.url ?? "",
                 attempt: 0,
-                pinned: opts?.pinned ?? false,
+                pinned,
+                muted: opts?.muted === true,
+                groupColor: opts?.groupColor,
                 discarded: opts?.discarded ?? false,
             };
+            const pinnedBoundary = this.pinnedCount();
             let index: number;
             if (typeof insertIndex === "number" && Number.isFinite(insertIndex)) {
-                index = Math.max(0, Math.min(this.tabs.length, Math.trunc(insertIndex)));
+                const raw = Math.max(0, Math.min(this.tabs.length, Math.trunc(insertIndex)));
+                index = pinned ? Math.min(raw, pinnedBoundary) : Math.max(raw, pinnedBoundary);
+                this.tabs.splice(index, 0, tab);
+            } else if (pinned) {
+                index = pinnedBoundary;
                 this.tabs.splice(index, 0, tab);
             } else {
                 this.tabs.push(tab);
@@ -641,9 +748,22 @@ export function defineBrowserWorkspace(): void {
             const focusedTabId = activeElement?.closest<HTMLElement>('[role="tab"]')?.dataset.id;
             const focusedCloseId = activeElement?.dataset.action === "close-tab" ? activeElement.dataset.id : undefined;
             const fragment = document.createDocumentFragment();
-            for (const tab of this.tabs) {
+            const totalPinned = this.pinnedCount();
+            const hasUnpinned = totalPinned < this.tabs.length;
+            const jp = this.isJapanese();
+            for (let index = 0; index < this.tabs.length; index++) {
+                const tab = this.tabs[index];
+                if (this.verticalTabs && totalPinned > 0 && hasUnpinned && index === totalPinned) {
+                    const divider = document.createElement("div");
+                    divider.className = "workspace-tab-pinned-divider";
+                    divider.setAttribute("aria-hidden", "true");
+                    fragment.append(divider);
+                }
                 const wrapper = document.createElement("div");
-                wrapper.className = `workspace-tab${tab.id === this.activeId ? " is-active" : ""}`;
+                wrapper.className = `workspace-tab${tab.id === this.activeId ? " is-active" : ""}${tab.pinned ? " is-pinned" : ""}${tab.muted ? " is-muted" : ""}`;
+                wrapper.dataset.id = tab.id;
+                wrapper.draggable = true;
+                if (tab.groupColor) wrapper.dataset.groupColor = tab.groupColor;
                 const select = document.createElement("button");
                 select.type = "button";
                 select.setAttribute("role", "tab");
@@ -662,19 +782,44 @@ export function defineBrowserWorkspace(): void {
                 title.className = "workspace-tab-title";
                 title.textContent = tab.title;
                 select.append(icon, title);
-                select.title = tab.url || tab.title;
+                const tags: string[] = [];
+                if (tab.pinned) tags.push(jp ? "固定済み" : "Pinned");
+                if (tab.muted) tags.push(jp ? "ミュート中" : "Muted");
+                const baseTip = tab.url || tab.title;
+                select.title = tags.length ? `${baseTip} (${tags.join(", ")})` : baseTip;
+                wrapper.append(select);
+                if (tab.pinned) {
+                    const dot = document.createElement("span");
+                    dot.className = "workspace-tab-pin-dot";
+                    dot.setAttribute("aria-hidden", "true");
+                    wrapper.append(dot);
+                }
+                if (tab.muted) {
+                    const muteBtn = document.createElement("button");
+                    muteBtn.type = "button";
+                    muteBtn.className = "workspace-tab-mute";
+                    muteBtn.dataset.action = "toggle-mute-tab";
+                    muteBtn.dataset.id = tab.id;
+                    const unmuteLabel = jp ? `${tab.title} のミュートを解除` : `Unmute ${tab.title}`;
+                    muteBtn.setAttribute("aria-label", unmuteLabel);
+                    muteBtn.title = unmuteLabel;
+                    muteBtn.append(this.icon(MUTE_PATH));
+                    wrapper.append(muteBtn);
+                }
                 const close = document.createElement("button");
                 close.type = "button";
                 close.dataset.action = "close-tab";
                 close.dataset.id = tab.id;
-                const closeLabel = this.isJapanese() ? `${tab.title} を閉じる` : `Close ${tab.title}`;
+                const closeLabel = jp ? `${tab.title} を閉じる` : `Close ${tab.title}`;
                 close.setAttribute("aria-label", closeLabel);
                 close.title = closeLabel;
                 close.append(this.icon("m6 6 12 12M6 18 18 6"));
-                wrapper.append(select, close);
+                wrapper.append(close);
                 fragment.append(wrapper);
             }
             root.replaceChildren(fragment);
+            const reopenBtn = this.querySelector<HTMLButtonElement>("[data-menu-reopen]");
+            if (reopenBtn) reopenBtn.disabled = this.closedTabs.length === 0;
             if (focusedCloseId) {
                 root.querySelector<HTMLElement>(`[data-action="close-tab"][data-id="${focusedCloseId}"]`)?.focus();
             } else if (focusedTabId) {
@@ -764,13 +909,350 @@ export function defineBrowserWorkspace(): void {
 
         private tabKeys(event: KeyboardEvent): void {
             const target = (event.target as HTMLElement).closest<HTMLElement>('[role="tab"]');
-            if (!target || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+            if (!target || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
             event.preventDefault();
             const index = this.tabs.findIndex((tab) => tab.id === target.dataset.id);
+            const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
             const next = event.key === "Home" ? 0 : event.key === "End" ? this.tabs.length - 1
-                : (index + (event.key === "ArrowRight" ? 1 : -1) + this.tabs.length) % this.tabs.length;
+                : (index + step + this.tabs.length) % this.tabs.length;
             this.select(this.tabs[next].id);
             this.element<HTMLElement>('[role="tab"][aria-selected="true"]').focus();
+        }
+
+        private pinnedCount(): number {
+            let count = 0;
+            for (const tab of this.tabs) {
+                if (tab.pinned) count++;
+                else break;
+            }
+            return count;
+        }
+
+        private applyVerticalTabs(enabled: boolean, save = true): void {
+            this.verticalTabs = enabled;
+            if (!enabled) {
+                this.verticalRailCollapsed = false;
+                this.classList.remove("is-rail-collapsed");
+            }
+            this.classList.toggle("is-vertical-tabs", enabled);
+            for (const btn of Array.from(this.querySelectorAll<HTMLButtonElement>('[data-action="toggle-vertical-tabs"]'))) {
+                btn.setAttribute("aria-pressed", String(enabled));
+            }
+            const jp = this.isJapanese();
+            const label = this.querySelector<HTMLElement>("[data-vertical-label]");
+            if (label) {
+                label.textContent = enabled
+                    ? (jp ? "水平タブに切り替え" : "Horizontal tabs")
+                    : (jp ? "垂直タブに切り替え" : "Vertical tabs");
+            }
+            const collapseBtn = this.querySelector<HTMLButtonElement>('[data-action="toggle-rail-collapse"]');
+            if (collapseBtn) collapseBtn.setAttribute("aria-pressed", String(this.verticalRailCollapsed));
+            if (save) {
+                try { localStorage.setItem(VERTICAL_TABS_KEY, enabled ? "1" : "0"); } catch {}
+                this.status(enabled ? "Vertical tabs enabled." : "Horizontal tabs enabled.");
+            }
+            if (this.tabs.length) this.renderTabs();
+        }
+
+        private toggleRailCollapse(): void {
+            if (!this.verticalTabs) return;
+            this.verticalRailCollapsed = !this.verticalRailCollapsed;
+            this.classList.toggle("is-rail-collapsed", this.verticalRailCollapsed);
+            const btn = this.querySelector<HTMLButtonElement>('[data-action="toggle-rail-collapse"]');
+            if (btn) btn.setAttribute("aria-pressed", String(this.verticalRailCollapsed));
+        }
+
+        private togglePinTab(id: string): void {
+            const index = this.tabs.findIndex((item) => item.id === id);
+            if (index < 0) return;
+            const tab = this.tabs[index];
+            const nextPinned = !tab.pinned;
+            this.tabs.splice(index, 1);
+            const boundary = this.pinnedCount();
+            tab.pinned = nextPinned;
+            const dest = boundary;
+            this.tabs.splice(dest, 0, tab);
+            this.renderTabs();
+            this.persist();
+            if (tab.extId !== undefined) {
+                if (dest !== index) {
+                    this.broadcastTabsEvent({
+                        name: "moved",
+                        tabId: tab.extId,
+                        moveInfo: { windowId: 1, fromIndex: index, toIndex: dest },
+                    });
+                }
+                this.broadcastTabsEvent({
+                    name: "updated",
+                    tabId: tab.extId,
+                    changeInfo: { pinned: nextPinned },
+                    tab: this.extensionTabInfo(tab, dest),
+                });
+            }
+            this.status(nextPinned ? `Pinned ${tab.title}.` : `Unpinned ${tab.title}.`);
+        }
+
+        private applyTabMute(tab: BrowserTab): void {
+            try {
+                tab.muteObserver?.disconnect();
+                tab.muteObserver = undefined;
+            } catch {}
+            const muteDocs = (docs: Document[]) => {
+                for (const doc of docs) {
+                    try {
+                        for (const media of Array.from(doc.querySelectorAll<HTMLMediaElement>("audio, video"))) {
+                            if (tab.muted) {
+                                if (!MEDIA_PREV_MUTED.has(media)) MEDIA_PREV_MUTED.set(media, media.muted);
+                                media.muted = true;
+                            } else if (MEDIA_PREV_MUTED.has(media)) {
+                                media.muted = MEDIA_PREV_MUTED.get(media) ?? false;
+                                MEDIA_PREV_MUTED.delete(media);
+                            } else {
+                                media.muted = false;
+                            }
+                        }
+                    } catch {}
+                }
+            };
+            const docs: Document[] = [];
+            try {
+                if (tab.iframe?.contentDocument) docs.push(tab.iframe.contentDocument);
+                for (const frame of this.enumerateFrames(tab)) {
+                    if (frame.document && !docs.includes(frame.document)) docs.push(frame.document);
+                }
+            } catch {}
+            muteDocs(docs);
+            if (tab.muted && docs[0]?.documentElement && typeof MutationObserver === "function") {
+                try {
+                    const topDoc = docs[0];
+                    const observer = new MutationObserver(() => {
+                        if (!tab.muted) {
+                            observer.disconnect();
+                            return;
+                        }
+                        muteDocs([topDoc]);
+                    });
+                    observer.observe(topDoc.documentElement, { childList: true, subtree: true });
+                    tab.muteObserver = observer;
+                } catch {}
+            }
+        }
+
+        private toggleMuteTab(id: string): void {
+            const index = this.tabs.findIndex((item) => item.id === id);
+            if (index < 0) return;
+            const tab = this.tabs[index];
+            tab.muted = !tab.muted;
+            this.applyTabMute(tab);
+            this.renderTabs();
+            if (tab.extId !== undefined) {
+                this.broadcastTabsEvent({
+                    name: "updated",
+                    tabId: tab.extId,
+                    changeInfo: { mutedInfo: { muted: tab.muted } },
+                    tab: this.extensionTabInfo(tab, index),
+                });
+            }
+            this.status(tab.muted ? `Muted ${tab.title}.` : `Unmuted ${tab.title}.`);
+        }
+
+        private setTabGroup(id: string, color: string): void {
+            const tab = this.tabs.find((item) => item.id === id);
+            if (!tab) return;
+            tab.groupColor = TAB_GROUP_COLORS.has(color as TabGroupColor) ? (color as TabGroupColor) : undefined;
+            this.renderTabs();
+            this.status(tab.groupColor ? `Grouped ${tab.title} (${tab.groupColor}).` : `Removed ${tab.title} from tab group.`);
+        }
+
+        private duplicateTab(id: string): void {
+            const index = this.tabs.findIndex((item) => item.id === id);
+            if (index < 0) return;
+            const source = this.tabs[index];
+            const destination = this.sfDisplay(source) ?? source.url;
+            const created = this.newTab(Math.max(this.pinnedCount(), index + 1), {
+                muted: source.muted,
+                groupColor: source.groupColor,
+            });
+            if (!created) return;
+            if (destination) void this.navigate(destination, created);
+        }
+
+        private recordClosedTab(tab: BrowserTab): void {
+            const destination = this.sfDisplay(tab) ?? tab.url;
+            if (!destination) return;
+            this.closedTabs.push({
+                url: destination,
+                title: tab.title,
+                pinned: tab.pinned,
+                muted: tab.muted,
+                groupColor: tab.groupColor,
+            });
+            if (this.closedTabs.length > MAX_CLOSED_TABS) {
+                this.closedTabs.splice(0, this.closedTabs.length - MAX_CLOSED_TABS);
+            }
+        }
+
+        private closeTabById(id: string): void {
+            const index = this.tabs.findIndex((item) => item.id === id);
+            if (index < 0) return;
+            const target = this.tabs[index];
+            this.recordClosedTab(target);
+            this.dispose(target);
+            this.tabs.splice(index, 1);
+            if (!this.tabs.length) this.newTab();
+            else this.select(this.active() ? this.activeId : this.tabs[Math.min(index, this.tabs.length - 1)].id);
+            this.persist();
+        }
+
+        private closeOtherTabs(keepId: string): void {
+            if (!this.tabs.some((item) => item.id === keepId)) return;
+            let closed = 0;
+            for (let i = this.tabs.length - 1; i >= 0; i--) {
+                const candidate = this.tabs[i];
+                if (candidate.id === keepId || candidate.pinned) continue;
+                this.recordClosedTab(candidate);
+                this.dispose(candidate);
+                this.tabs.splice(i, 1);
+                closed++;
+            }
+            if (!this.tabs.length) this.newTab();
+            else this.select(this.active() ? this.activeId : keepId);
+            this.persist();
+            if (closed > 0) this.status(`Closed ${closed} other ${closed === 1 ? "tab" : "tabs"}.`);
+        }
+
+        private closeTabsAfter(id: string): void {
+            const index = this.tabs.findIndex((item) => item.id === id);
+            if (index < 0) return;
+            let closed = 0;
+            for (let i = this.tabs.length - 1; i > index; i--) {
+                const candidate = this.tabs[i];
+                if (candidate.pinned) continue;
+                this.recordClosedTab(candidate);
+                this.dispose(candidate);
+                this.tabs.splice(i, 1);
+                closed++;
+            }
+            if (!this.tabs.length) this.newTab();
+            else this.select(this.active() ? this.activeId : id);
+            this.persist();
+            if (closed > 0) this.status(`Closed ${closed} ${closed === 1 ? "tab" : "tabs"}.`);
+        }
+
+        private reopenClosedTab(): void {
+            const entry = this.closedTabs.pop();
+            if (!entry) {
+                this.status("No recently closed tabs to reopen.");
+                return;
+            }
+            const created = this.newTab(undefined, {
+                pinned: entry.pinned,
+                muted: entry.muted,
+                groupColor: entry.groupColor,
+            });
+            if (!created) {
+                this.closedTabs.push(entry);
+                return;
+            }
+            void this.navigate(entry.url, created);
+            this.status(`Reopened ${entry.title || entry.url}.`);
+        }
+
+        private moveTab(fromId: string, toId: string): void {
+            const fromIndex = this.tabs.findIndex((item) => item.id === fromId);
+            const toIndex = this.tabs.findIndex((item) => item.id === toId);
+            if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return;
+            const tab = this.tabs[fromIndex];
+            const boundary = this.pinnedCount();
+            // Respect Chrome's pinned/unpinned boundary when dragging tabs.
+            let targetIndex = toIndex;
+            if (tab.pinned) {
+                targetIndex = Math.max(0, Math.min(boundary - 1, targetIndex));
+            } else {
+                targetIndex = Math.max(boundary, Math.min(this.tabs.length - 1, targetIndex));
+            }
+            if (targetIndex === fromIndex) return;
+            this.tabs.splice(fromIndex, 1);
+            this.tabs.splice(targetIndex, 0, tab);
+            this.renderTabs();
+            this.persist();
+            if (tab.extId !== undefined) {
+                this.broadcastTabsEvent({
+                    name: "moved",
+                    tabId: tab.extId,
+                    moveInfo: { windowId: 1, fromIndex, toIndex: targetIndex },
+                });
+            }
+        }
+
+        private openTabContextMenu(tabId: string, clientX: number, clientY: number): void {
+            const menu = this.querySelector<HTMLElement>("[data-tab-menu]");
+            const index = this.tabs.findIndex((item) => item.id === tabId);
+            if (!menu || index < 0) return;
+            const tab = this.tabs[index];
+            this.tabMenuTargetId = tabId;
+            const jp = this.isJapanese();
+
+            const newLabel = menu.querySelector<HTMLElement>("[data-ctx-new-label]");
+            if (newLabel) {
+                newLabel.textContent = this.verticalTabs
+                    ? (jp ? "下に新しいタブ" : "New tab below")
+                    : (jp ? "右側に新しいタブ" : "New tab to the right");
+            }
+            const pinLabel = menu.querySelector<HTMLElement>("[data-ctx-pin-label]");
+            if (pinLabel) {
+                pinLabel.textContent = tab.pinned
+                    ? (jp ? "固定を解除" : "Unpin")
+                    : (jp ? "固定" : "Pin");
+            }
+            const muteLabel = menu.querySelector<HTMLElement>("[data-ctx-mute-label]");
+            if (muteLabel) {
+                muteLabel.textContent = tab.muted
+                    ? (jp ? "サイトのミュートを解除" : "Unmute site")
+                    : (jp ? "サイトをミュート" : "Mute site");
+            }
+            const closeRightLabel = menu.querySelector<HTMLElement>("[data-ctx-close-right-label]");
+            if (closeRightLabel) {
+                closeRightLabel.textContent = this.verticalTabs
+                    ? (jp ? "下のタブを閉じる" : "Close tabs below")
+                    : (jp ? "右側のタブを閉じる" : "Close tabs to the right");
+            }
+            const vertLabel = menu.querySelector<HTMLElement>("[data-ctx-vertical-label]");
+            if (vertLabel) {
+                vertLabel.textContent = this.verticalTabs
+                    ? (jp ? "水平タブに切り替え" : "Use horizontal tabs")
+                    : (jp ? "垂直タブに切り替え" : "Use vertical tabs");
+            }
+
+            const reloadBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-reload"]');
+            if (reloadBtn) reloadBtn.disabled = !tab.iframe;
+            const reopenBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-reopen"]');
+            if (reopenBtn) reopenBtn.disabled = this.closedTabs.length === 0;
+            const closeOthersBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-close-others"]');
+            if (closeOthersBtn) closeOthersBtn.disabled = !this.tabs.some((item) => item.id !== tabId && !item.pinned);
+            const closeRightBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-close-right"]');
+            if (closeRightBtn) closeRightBtn.disabled = !this.tabs.slice(index + 1).some((item) => !item.pinned);
+
+            for (const swatch of Array.from(menu.querySelectorAll<HTMLButtonElement>('[data-action="tab-ctx-group"]'))) {
+                const active = (swatch.dataset.color || "") === (tab.groupColor ?? "");
+                swatch.setAttribute("aria-pressed", String(active));
+            }
+
+            menu.hidden = false;
+            const vw = window.innerWidth || 1024;
+            const vh = window.innerHeight || 768;
+            const mw = menu.offsetWidth || 236;
+            const mh = menu.offsetHeight || 360;
+            const left = Math.max(8, Math.min(vw - mw - 8, clientX));
+            const top = Math.max(8, Math.min(vh - mh - 8, clientY));
+            menu.style.left = `${Math.round(left)}px`;
+            menu.style.top = `${Math.round(top)}px`;
+        }
+
+        private closeTabContextMenu(): void {
+            this.tabMenuTargetId = "";
+            const menu = this.querySelector<HTMLElement>("[data-tab-menu]");
+            if (menu) menu.hidden = true;
         }
 
         private async runtime(): Promise<Controller> {
@@ -951,6 +1433,7 @@ export function defineBrowserWorkspace(): void {
                     target.loading = false;
                     target.failed = false;
                     this.syncFrame(target);
+                    if (target.muted) this.applyTabMute(target);
                     this.applyExtensionContentScripts(target);
                     if (target.extId !== undefined && target.url) {
                         try {
@@ -2139,6 +2622,7 @@ export function defineBrowserWorkspace(): void {
                 active,
                 selected: active,
                 pinned: tab.pinned ?? false,
+                mutedInfo: { muted: tab.muted ?? false },
                 discarded: tab.discarded ?? false,
                 status: tab.discarded ? "unloaded" : tab.loading ? "loading" : tab.failed ? "error" : "complete",
             };
@@ -2269,6 +2753,7 @@ export function defineBrowserWorkspace(): void {
             if (typeof query.selected === "boolean") tabs = tabs.filter((tab) => tab.active === query.selected);
             if (query.lastFocusedWindow === true) tabs = tabs.filter((tab) => tab.active);
             if (typeof query.pinned === "boolean") tabs = tabs.filter((tab) => tab.pinned === query.pinned);
+            if (typeof query.muted === "boolean") tabs = tabs.filter((tab) => (tab.mutedInfo?.muted ?? false) === query.muted);
             if (typeof query.discarded === "boolean") tabs = tabs.filter((tab) => tab.discarded === query.discarded);
             if (typeof query.index === "number") tabs = tabs.filter((tab) => tab.index === query.index);
             if (typeof query.status === "string" && query.status) tabs = tabs.filter((tab) => tab.status === query.status);
@@ -2326,7 +2811,12 @@ export function defineBrowserWorkspace(): void {
             const found = this.extensionTabById(id);
             if (!found) throw new Error(`No tab with id: ${id}.`);
             if (!this.isConnected) return undefined;
-            if (typeof props?.pinned === "boolean") found.tab.pinned = props.pinned;
+            if (typeof props?.pinned === "boolean" && props.pinned !== Boolean(found.tab.pinned)) {
+                this.togglePinTab(found.tab.id);
+            }
+            if (typeof props?.muted === "boolean" && props.muted !== Boolean(found.tab.muted)) {
+                this.toggleMuteTab(found.tab.id);
+            }
             if (typeof props?.discarded === "boolean") found.tab.discarded = props.discarded;
             const rawUrl = props?.url !== undefined ? this.extensionValidateUrl(props.url) : undefined;
             if (props?.active) this.select(found.tab.id);
@@ -3692,6 +4182,10 @@ export function defineBrowserWorkspace(): void {
                 const index = frames.indexOf(tab.frame);
                 if (index !== -1) frames.splice(index, 1);
             }
+            try {
+                tab.muteObserver?.disconnect();
+                tab.muteObserver = undefined;
+            } catch {}
             tab.iframe?.remove();
             if (tab.panel) {
                 if (tab.panel === this.aiPanelElement && this.events && !this.events.signal.aborted) {
@@ -3917,11 +4411,53 @@ export function defineBrowserWorkspace(): void {
             const target = rawTarget.closest<HTMLElement>("[data-action]");
             const openMenu = this.querySelector<HTMLDetailsElement>(".workspace-menu[open]");
             if (openMenu && !rawTarget.closest(".workspace-menu")) openMenu.open = false;
+            if (this.tabMenuTargetId && !rawTarget.closest("[data-tab-menu]")) this.closeTabContextMenu();
             if (!target || !this.contains(target)) return;
             const menu = target.closest<HTMLDetailsElement>(".workspace-menu");
             if (menu) menu.open = false;
             const action = target.dataset.action;
             const tab = this.active();
+            if (action?.startsWith("tab-ctx-")) {
+                const ctxId = this.tabMenuTargetId;
+                this.closeTabContextMenu();
+                if (!ctxId) return;
+                const ctxIndex = this.tabs.findIndex((item) => item.id === ctxId);
+                const ctxTab = ctxIndex >= 0 ? this.tabs[ctxIndex] : undefined;
+                if (action === "tab-ctx-new-right") {
+                    this.newTab(Math.max(this.pinnedCount(), ctxIndex + 1));
+                    this.element<HTMLInputElement>("[data-address]").focus();
+                } else if (action === "tab-ctx-reload" && ctxTab) {
+                    try {
+                        if (ctxTab.frame) ctxTab.frame.reload();
+                        else ctxTab.iframe?.contentWindow?.location.reload();
+                    } catch {}
+                } else if (action === "tab-ctx-duplicate") this.duplicateTab(ctxId);
+                else if (action === "tab-ctx-pin") this.togglePinTab(ctxId);
+                else if (action === "tab-ctx-mute") this.toggleMuteTab(ctxId);
+                else if (action === "tab-ctx-group") this.setTabGroup(ctxId, target.dataset.color ?? "");
+                else if (action === "tab-ctx-reopen") this.reopenClosedTab();
+                else if (action === "tab-ctx-close") this.closeTabById(ctxId);
+                else if (action === "tab-ctx-close-others") this.closeOtherTabs(ctxId);
+                else if (action === "tab-ctx-close-right") this.closeTabsAfter(ctxId);
+                return;
+            }
+            if (action === "toggle-vertical-tabs") {
+                this.closeTabContextMenu();
+                this.applyVerticalTabs(!this.verticalTabs, true);
+                return;
+            }
+            if (action === "toggle-rail-collapse") {
+                this.toggleRailCollapse();
+                return;
+            }
+            if (action === "reopen-tab") {
+                this.reopenClosedTab();
+                return;
+            }
+            if (action === "toggle-mute-tab") {
+                if (target.dataset.id) this.toggleMuteTab(target.dataset.id);
+                return;
+            }
             if (action === "new-tab") {
                 this.newTab();
                 this.element<HTMLInputElement>("[data-address]").focus();
@@ -3932,13 +4468,8 @@ export function defineBrowserWorkspace(): void {
                 this.element<HTMLInputElement>("[data-newtab-address]").focus();
             } else if (action === "select-tab") this.select(target.dataset.id!);
             else if (action === "close-tab") {
-                const index = this.tabs.findIndex((item) => item.id === target.dataset.id);
-                if (index < 0) return;
-                this.dispose(this.tabs[index]);
-                this.tabs.splice(index, 1);
-                if (!this.tabs.length) this.newTab();
-                else this.select(this.active() ? this.activeId : this.tabs[Math.min(index, this.tabs.length - 1)].id);
-                this.persist();
+                if (!target.dataset.id) return;
+                this.closeTabById(target.dataset.id);
                 this.element<HTMLElement>('[role="tab"][aria-selected="true"]').focus();
             } else if (action === "back" || action === "forward" || action === "reload") {
                 try {
