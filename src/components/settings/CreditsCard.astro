@@ -9,12 +9,21 @@ interface Props {
     image?: string;
     name: string;
     link: string;
+    subtitle?: string;
 }
 
-const { image, name, link } = Astro.props;
+const { image, name, link, subtitle } = Astro.props;
+const hasIconSlot = Astro.slots.has("icon");
 ---
 <a class="group flex min-w-0 flex-col items-center rounded-2xl border border-border-color bg-navbar-color p-5 shadow-lg shadow-black/10 transition duration-200 hover:-translate-y-0.5 hover:border-navbar-text-color focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-text-color" href={link} target="_blank" rel="noopener noreferrer">
-    {image && <Image loading="lazy" decoding="async" class="h-20 w-20 rounded-2xl object-cover shadow-md" src={images[image]()} alt="" />}
+    {image ? (
+        <Image loading="lazy" decoding="async" class="h-20 w-20 rounded-2xl object-cover shadow-md" src={images[image]()} alt="" />
+    ) : hasIconSlot ? (
+        <div class="flex h-20 w-20 items-center justify-center rounded-2xl bg-primary p-4 text-navbar-text-color shadow-md">
+            <slot name="icon" />
+        </div>
+    ) : null}
     <p class="mt-4 w-full break-words text-center text-sm font-semibold leading-6 text-text-color">{name}<span class="ml-1 text-navbar-text-color" aria-hidden="true">↗</span></p>
+    {subtitle && <p class="mt-1 w-full break-words text-center text-xs leading-5 text-text-color/70">{subtitle}</p>}
     <span class="sr-only">(opens in a new tab)</span>
 </a>

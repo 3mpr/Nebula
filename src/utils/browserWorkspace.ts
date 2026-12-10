@@ -1,7 +1,7 @@
 import type { Controller, Frame } from "@mercuryworkshop/scramjet-controller";
 import { defaultStore } from "./storage";
 import { SearchEngines, SettingsVals } from "./values";
-import { waitForProxyController } from "./proxyContext-ready";
+import { ensureControllerWorkerRouteReady, waitForProxyController } from "./proxyContext-ready";
 import {
     MAX_BOOKMARKS, MAX_HISTORY, MAX_TABS, readBrowserData, resolveAddress, savedPages, webUrl,
     type BrowserData, type SavedPage,
@@ -28,6 +28,7 @@ interface BrowserTab {
     discarded?: boolean;
     blobUrl?: string;
     sfRoute?: string;
+    swRetries?: number;
     agentRefs?: Map<number, Element>;
     agentFingerprints?: Map<number, string>;
 }
@@ -721,7 +722,48 @@ export function defineBrowserWorkspace(): void {
             } finally {
                 clearTimeout(timer);
             }
+            if (typeof ensureControllerWorkerRouteReady === "function") {
+                try { await ensureControllerWorkerRouteReady(controller, window); } catch {}
+            }
             return controller;
+        }
+
+        private isMissedProxyFrameLoad(tab: BrowserTab, controller: Controller): boolean {
+            try {
+                const win = tab.iframe?.contentWindow;
+                const doc = tab.iframe?.contentDocument;
+                if (!win || !doc || !tab.url) return false;
+                if (win.location.origin !== window.location.origin) return false;
+                const prefix = tab.frame?.prefix || (controller as { prefix?: string }).prefix || "";
+                if (!prefix || !win.location.pathname.startsWith(prefix)) return false;
+                const body = (doc.body?.textContent ?? "").trim();
+                if (!body || body.length > 512) return false;
+                return body.startsWith("Couldn't find the requested file")
+                    || body.startsWith("Proxy service worker is reconnecting");
+            } catch {
+                return false;
+            }
+        }
+
+        private async retryMissedProxyFrame(
+            tab: BrowserTab,
+            controller: Controller,
+            signal: AbortSignal,
+        ): Promise<void> {
+            const attempt = tab.attempt;
+            tab.swRetries = (tab.swRetries ?? 0) + 1;
+            tab.loading = true;
+            this.renderTabs();
+            if (this.active() === tab) this.status("Reconnecting proxy worker…");
+            if (typeof ensureControllerWorkerRouteReady === "function") {
+                try {
+                    await ensureControllerWorkerRouteReady(controller, window, { forceRebind: true });
+                } catch {}
+            }
+            if (!this.current(signal) || !this.tabs.includes(tab) || tab.attempt !== attempt) return;
+            try {
+                tab.frame?.go(tab.url);
+            } catch {}
         }
 
         private async navigate(
@@ -831,9 +873,34 @@ export function defineBrowserWorkspace(): void {
                 }
                 target.loading = true;
                 target.failed = false;
+                target.swRetries = 0;
                 this.status("Connecting…");
                 const controller = await this.runtime();
                 if (!current()) return;
+                const onProxyLoad = () => {
+                    if (!this.current(signal) || !this.tabs.includes(target)) return;
+                    if ((target.swRetries ?? 0) < 1 && this.isMissedProxyFrameLoad(target, controller)) {
+                        void this.retryMissedProxyFrame(target, controller, signal);
+                        return;
+                    }
+                    target.agentRefs?.clear();
+                    this.agentDescribes.clear();
+                    target.loading = false;
+                    target.failed = false;
+                    this.syncFrame(target);
+                    this.applyExtensionContentScripts(target);
+                    if (target.extId !== undefined && target.url) {
+                        try {
+                            (this.extensionHost as any)?.broadcastWebNavigationEvent?.({
+                                event: "onCompleted",
+                                tabId: target.extId,
+                                url: target.url,
+                                frameId: 0,
+                            });
+                        } catch {}
+                    }
+                    if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
+                };
                 if (!target.iframe) {
                     const iframe = document.createElement("iframe");
                     iframe.title = "Proxied web page";
@@ -841,52 +908,14 @@ export function defineBrowserWorkspace(): void {
                     iframe.allowFullscreen = true;
                     target.iframe = iframe;
                     target.frame = controller.createFrame(iframe);
-                    iframe.addEventListener("load", () => {
-                        if (!this.current(signal) || !this.tabs.includes(target)) return;
-                        target.agentRefs?.clear();
-                        this.agentDescribes.clear();
-                        target.loading = false;
-                        target.failed = false;
-                        this.syncFrame(target);
-                        this.applyExtensionContentScripts(target);
-                        if (target.extId !== undefined && target.url) {
-                            try {
-                                (this.extensionHost as any)?.broadcastWebNavigationEvent?.({
-                                    event: "onCompleted",
-                                    tabId: target.extId,
-                                    url: target.url,
-                                    frameId: 0,
-                                });
-                            } catch {}
-                        }
-                        if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
-                    }, { signal });
+                    iframe.addEventListener("load", onProxyLoad, { signal });
                     this.element("[data-stage]").append(iframe);
                 } else if (!target.frame) {
                     // Internal/blob iframe reused for a proxied page (e.g. a
                     // navigate-frame message from an embedded page): attach a
                     // proxy frame instead of navigating the top level.
                     target.frame = controller.createFrame(target.iframe);
-                    target.iframe.addEventListener("load", () => {
-                        if (!this.current(signal) || !this.tabs.includes(target)) return;
-                        target.agentRefs?.clear();
-                        this.agentDescribes.clear();
-                        target.loading = false;
-                        target.failed = false;
-                        this.syncFrame(target);
-                        this.applyExtensionContentScripts(target);
-                        if (target.extId !== undefined && target.url) {
-                            try {
-                                (this.extensionHost as any)?.broadcastWebNavigationEvent?.({
-                                    event: "onCompleted",
-                                    tabId: target.extId,
-                                    url: target.url,
-                                    frameId: 0,
-                                });
-                            } catch {}
-                        }
-                        if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
-                    }, { signal });
+                    target.iframe.addEventListener("load", onProxyLoad, { signal });
                 }
                 target.url = url;
                 target.title = new URL(url).hostname;

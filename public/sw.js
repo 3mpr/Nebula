@@ -271,6 +271,125 @@ async function marketplaceResponse(event) {
 	return response;
 }
 
+const reviveWaiters = new Set();
+
+function notifyReviveWaiters() {
+	for (const wake of reviveWaiters) {
+		try {
+			wake();
+		} catch {
+			// Waiter cleanup errors must not disrupt other pending requests.
+		}
+	}
+}
+
+self.addEventListener('message', event => {
+	const data = event.data;
+	if (!data || typeof data !== 'object') return;
+	if (data.$controller$init) {
+		notifyReviveWaiters();
+		return;
+	}
+	if (
+		data.type === 'superfission:sw-ping' &&
+		event.ports &&
+		event.ports[0]
+	) {
+		let hasPrefix = false;
+		try {
+			if (
+				typeof data.prefix === 'string' &&
+				data.prefix.startsWith('/')
+			) {
+				const probeUrl = new URL(
+					data.prefix + 'probe',
+					self.location.origin
+				).href;
+				hasPrefix = Boolean(
+					$scramjetController.shouldRoute({
+						request: { url: probeUrl }
+					})
+				);
+			}
+		} catch {
+			hasPrefix = false;
+		}
+		try {
+			event.ports[0].postMessage({ ok: true, hasPrefix });
+		} catch {
+			// Caller closed its message port before receiving the reply.
+		}
+	}
+});
+
+function isProxiedFramePath(url) {
+	if (
+		!workerScope ||
+		url.origin !== workerScope.origin ||
+		!url.pathname.startsWith(workerScope.pathname) ||
+		!self.clients ||
+		typeof self.clients.matchAll !== 'function'
+	)
+		return false;
+	const rest = url.pathname.slice(workerScope.pathname.length);
+	return /^study\/science\/[a-z0-9]+\/[a-z0-9]+\/.+/i.test(rest);
+}
+
+async function reviveAndRoute(event) {
+	try {
+		const windowClients = await self.clients.matchAll({
+			includeUncontrolled: true,
+			type: 'window'
+		});
+		for (const client of windowClients) {
+			try {
+				client.postMessage({
+					$controller$swrevive: {},
+					superfissionRevive: true
+				});
+			} catch {
+				// Ignore clients that closed before receiving the revive ping.
+			}
+		}
+	} catch {
+		// Best-effort client wake-up; fall through to waiting briefly.
+	}
+
+	if (!$scramjetController.shouldRoute(event)) {
+		await new Promise(resolve => {
+			let done = false;
+			let timer;
+			const finish = () => {
+				if (done) return;
+				done = true;
+				clearTimeout(timer);
+				reviveWaiters.delete(check);
+				resolve();
+			};
+			const check = () => {
+				if ($scramjetController.shouldRoute(event)) finish();
+			};
+			reviveWaiters.add(check);
+			timer = setTimeout(finish, 4000);
+			check();
+		});
+	}
+
+	if ($scramjetController.shouldRoute(event)) {
+		return $scramjetController.route(event);
+	}
+	return new Response(
+		'Proxy service worker is reconnecting. Please retry loading this page.',
+		{
+			status: 503,
+			headers: {
+				'cache-control': 'no-store',
+				'content-type': 'text/plain; charset=utf-8'
+			}
+		}
+	);
+}
+
 self.addEventListener('fetch', function (event) {
 	const url = new URL(event.request.url);
 	if (
@@ -284,6 +403,10 @@ self.addEventListener('fetch', function (event) {
 	}
 	if ($scramjetController.shouldRoute(event)) {
 		event.respondWith($scramjetController.route(event));
+		return;
+	}
+	if (isProxiedFramePath(url)) {
+		event.respondWith(reviveAndRoute(event));
 		return;
 	}
 	if (isStaticAsset(event.request, url)) {

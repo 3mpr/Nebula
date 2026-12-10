@@ -860,6 +860,47 @@ test("internal links and static-format index.svg URLs stay inside the workspace 
     } finally { app.close(); }
 });
 
+test("proxied iframe auto-recovers once if a CDN 404 lands on the proxy prefix", async () => {
+    const app = await fixture();
+    try {
+        const googleShortcut = app.query('[data-action="open-shortcut"]');
+        assert.equal(googleShortcut.dataset.url, "https://www.google.com/");
+        googleShortcut.click();
+        await settle();
+        assert.equal(app.state.navigations.length, 1);
+        assert.equal(app.state.navigations[0], "https://www.google.com/");
+
+        // Simulate a same-origin CDN 404 landing inside the proxied iframe.
+        const iframe = app.query("iframe");
+        Object.defineProperty(iframe, "contentWindow", {
+            configurable: true,
+            value: {
+                location: {
+                    origin: "https://nebula.example",
+                    pathname: "/study/science/0/NB2HI4DTHIXS653XO4XGO33PM5WGKLTDN5WS6",
+                    href: "https://nebula.example/study/science/0/NB2HI4DTHIXS653XO4XGO33PM5WGKLTDN5WS6",
+                },
+            },
+        });
+        Object.defineProperty(iframe, "contentDocument", {
+            configurable: true,
+            value: {
+                title: "",
+                body: { textContent: "Couldn't find the requested file /dist/study/science/0/NB2HI4DTHIXS653XO4XGO33PM5WGKLTDN5WS6 in 3mpr/Superfission." },
+            },
+        });
+        iframe.dispatchEvent(new app.window.Event("load"));
+        await settle();
+        assert.equal(app.state.navigations.length, 2, "first missed proxy 404 triggers one automatic retry");
+        assert.equal(app.state.navigations[1], "https://www.google.com/");
+
+        // A second 404 on the same navigation must not loop forever.
+        iframe.dispatchEvent(new app.window.Event("load"));
+        await settle();
+        assert.equal(app.state.navigations.length, 2, "auto-recovery is bounded to one retry");
+    } finally { app.close(); }
+});
+
 test("internal destinations preserve CDN package prefix even when hosted at root or locale root", async () => {
     for (const hostUrl of [
         "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/index.svg",
