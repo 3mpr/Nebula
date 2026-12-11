@@ -504,6 +504,10 @@ const tips = locale === "jp"
         <button type="button" class="workspace-group-swatch" data-action="tab-ctx-group" data-color="red" aria-label="Red group" title="Red"></button>
         <button type="button" class="workspace-group-swatch workspace-group-clear" data-action="tab-ctx-group" data-color="" aria-label="Remove from group" title="No group">×</button>
       </div>
+      <div class="workspace-tab-menu-group-rename">
+        <input data-tab-group-name type="text" maxlength="32" placeholder="Group name" autocomplete="off" />
+        <button type="button" data-action="tab-ctx-group-rename"><span data-ctx-group-rename-label>Rename</span></button>
+      </div>
     </div>
     <hr class="workspace-tab-menu-sep" />
     <button type="button" role="menuitem" data-action="tab-ctx-reopen">Reopen closed tab</button>
@@ -730,6 +734,10 @@ const tips = locale === "jp"
     nebula-browser.is-vertical-tabs .workspace-tab[data-group-color="green"] { box-shadow: inset 3px 0 0 #4ade80; }
     nebula-browser.is-vertical-tabs .workspace-tab[data-group-color="yellow"] { box-shadow: inset 3px 0 0 #fbbf24; }
     nebula-browser.is-vertical-tabs .workspace-tab[data-group-color="red"] { box-shadow: inset 3px 0 0 #f87171; }
+    nebula-browser.is-vertical-tabs .workspace-tab-group-chip { flex: 0 0 100%; width: 100%; max-width: none; height: 30px; margin: 2px 0; justify-content: flex-start; }
+    nebula-browser.is-vertical-tabs.is-rail-collapsed .workspace-tab-group-chip { justify-content: center; padding: 0 6px; }
+    nebula-browser.is-vertical-tabs.is-rail-collapsed .workspace-tab-group-chip-name,
+    nebula-browser.is-vertical-tabs.is-rail-collapsed .workspace-tab-group-chip-count { display: none; }
     nebula-browser.is-vertical-tabs .workspace-tab.is-pinned {
       flex: 0 0 42px;
       width: 42px;
@@ -799,6 +807,22 @@ const tips = locale === "jp"
   nebula-browser .workspace-group-swatch[data-color="red"] { background: #f87171; }
   nebula-browser .workspace-group-clear { border-color: var(--workspace-border); background: var(--workspace-surface); color: var(--workspace-muted); font-size: 12px; line-height: 1; }
   nebula-browser .workspace-group-swatch[aria-pressed="true"] { border-color: #fff; box-shadow: 0 0 0 2px var(--workspace-accent); }
+  nebula-browser .workspace-tab-menu-group-rename { display: flex; align-items: center; gap: 6px; }
+  nebula-browser .workspace-tab-menu-group-rename input { flex: 1; min-width: 0; height: 30px; padding: 0 8px; border: 1px solid var(--workspace-border); border-radius: 8px; background: var(--workspace-input); font-size: 12px; }
+  nebula-browser .workspace-tab-menu-group-rename button { flex: 0 0 auto; min-height: 30px; padding: 4px 10px; border: 1px solid var(--workspace-border); border-radius: 8px; background: var(--workspace-surface); font-size: 12px; font-weight: 600; }
+  nebula-browser .workspace-tab-menu-group-rename button:hover { border-color: var(--workspace-accent); color: var(--workspace-accent); }
+  nebula-browser .workspace-tab-menu-group-rename button[disabled] { opacity: .35; }
+  nebula-browser .workspace-tab-group-chip { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 6px; max-width: 190px; height: 28px; margin: 0 2px 4px; padding: 0 10px; border: 1px solid var(--workspace-border); border-radius: 999px; background: var(--workspace-toolbar); color: var(--workspace-text); font-size: 11px; font-weight: 600; white-space: nowrap; }
+  nebula-browser .workspace-tab-group-chip:hover { border-color: var(--workspace-accent); }
+  nebula-browser .workspace-tab-group-chip[data-group-color="blue"] { background: color-mix(in srgb, #8ab4f8 20%, var(--workspace-toolbar)); }
+  nebula-browser .workspace-tab-group-chip[data-group-color="cyan"] { background: color-mix(in srgb, #38bdf8 20%, var(--workspace-toolbar)); }
+  nebula-browser .workspace-tab-group-chip[data-group-color="purple"] { background: color-mix(in srgb, #c084fc 20%, var(--workspace-toolbar)); }
+  nebula-browser .workspace-tab-group-chip[data-group-color="green"] { background: color-mix(in srgb, #4ade80 20%, var(--workspace-toolbar)); }
+  nebula-browser .workspace-tab-group-chip[data-group-color="yellow"] { background: color-mix(in srgb, #fbbf24 20%, var(--workspace-toolbar)); }
+  nebula-browser .workspace-tab-group-chip[data-group-color="red"] { background: color-mix(in srgb, #f87171 20%, var(--workspace-toolbar)); }
+  nebula-browser .workspace-tab-group-caret { color: var(--workspace-muted); font-size: 9px; line-height: 1; }
+  nebula-browser .workspace-tab-group-chip-name { overflow: hidden; text-overflow: ellipsis; }
+  nebula-browser .workspace-tab-group-chip-count { color: var(--workspace-muted); font-size: 10px; font-weight: 500; font-variant-numeric: tabular-nums; }
 
   nebula-browser .workspace-toolbar { position: relative; display: flex; flex: 0 0 48px; align-items: center; gap: 4px; min-width: 0; padding: 6px 8px; background: var(--workspace-toolbar); }
   nebula-browser .workspace-ext-popup { position: absolute; top: calc(100% + 8px); right: 8px; z-index: 30; display: flex; flex-direction: column; width: min(400px,calc(100vw - 16px)); max-height: min(600px,calc(100dvh - 120px)); overflow: hidden; border: 1px solid var(--workspace-border); border-radius: 12px; background: var(--workspace-surface); color: var(--workspace-text); box-shadow: 0 12px 32px #0006; }
@@ -863,6 +887,10 @@ const tips = locale === "jp"
   nebula-browser .workspace-media-row-host { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--workspace-muted); font-size: 11px; }
   nebula-browser .workspace-media-row > button:last-child { min-height: 32px; padding: 6px 10px; border: 1px solid var(--workspace-border); border-radius: 10px; background: var(--workspace-surface); font-size: 12px; }
   nebula-browser .workspace-media-row > button:last-child:hover { border-color: var(--workspace-accent); color: var(--workspace-accent); }
+  nebula-browser .workspace-media-subrow { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 8px 2px 20px; }
+  nebula-browser .workspace-media-subrow-label { color: var(--workspace-muted); font-size: 11px; }
+  nebula-browser .workspace-media-element-toggle { min-height: 28px; padding: 4px 10px; border: 1px solid var(--workspace-border); border-radius: 999px; background: var(--workspace-surface); font-size: 11px; font-weight: 600; }
+  nebula-browser .workspace-media-element-toggle:hover { border-color: var(--workspace-accent); color: var(--workspace-accent); }
   nebula-browser .workspace-tab-preview { position: fixed; z-index: 44; display: flex; flex-direction: column; gap: 2px; width: min(280px, calc(100vw - 16px)); padding: 10px 12px; border: 1px solid var(--workspace-border); border-radius: 12px; background: color-mix(in srgb, var(--workspace-toolbar) 97%, black); backdrop-filter: blur(14px); box-shadow: 0 14px 36px rgb(0 0 0 / 48%); pointer-events: none; }
   nebula-browser .workspace-tab-preview strong { overflow: hidden; font-size: 13px; white-space: nowrap; text-overflow: ellipsis; }
   nebula-browser .workspace-tab-preview-thumb { width: 100%; height: auto; max-height: 180px; margin-bottom: 6px; border: 1px solid var(--workspace-border); border-radius: 8px; background: var(--workspace-toolbar); object-fit: cover; object-position: top; }

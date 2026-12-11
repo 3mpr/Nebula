@@ -51,6 +51,7 @@ interface BrowserTab {
     readerAvailable?: boolean;
     isReader?: boolean;
     groupColor?: TabGroupColor;
+    groupName?: string;
     muteObserver?: MutationObserver;
     loadTimeout?: number;
     discarded?: boolean;
@@ -62,6 +63,7 @@ interface BrowserTab {
 }
 
 const VERTICAL_TABS_KEY = "superfission-vertical-tabs";
+const TAB_GROUPS_COLLAPSED_KEY = "superfission-collapsed-tab-groups";
 const MAX_CLOSED_TABS = 15;
 const PROXY_FRAME_LOAD_TIMEOUT_MS = 30_000;
 const TAB_LONG_PRESS_MS = 450;
@@ -109,6 +111,7 @@ interface ChromeTabLike {
     selected: boolean;
     pinned: boolean;
     mutedInfo?: { muted: boolean };
+    groupId: number;
     discarded: boolean;
     status: string;
 }
@@ -298,6 +301,7 @@ export function defineBrowserWorkspace(): void {
         private restorable: SavedPage[] = [];
         private library: "bookmarks" | "history" | "downloads" = "bookmarks";
         private downloads: DownloadItem[] = [];
+        private lastProxiedDownload?: { key: string; at: number };
         private findOpen = false;
         private findCaseSensitive = false;
         private findMatches: Range[] = [];
@@ -337,7 +341,10 @@ export function defineBrowserWorkspace(): void {
         private lensSelection?: { rect: LensRect; capture: LensCaptureResult };
         private verticalTabs = false;
         private verticalRailCollapsed = false;
-        private closedTabs: Array<{ url: string; title: string; pinned?: boolean; muted?: boolean; groupColor?: TabGroupColor; zoom?: number }> = [];
+        private closedTabs: Array<{ url: string; title: string; pinned?: boolean; muted?: boolean; groupColor?: TabGroupColor; groupName?: string; zoom?: number }> = [];
+        private collapsedTabGroups = new Set<string>();
+        private tabGroupIds = new Map<string, number>();
+        private nextTabGroupId = 1;
         private frameKeyboardDocs = new WeakSet<Document>();
         private frameContextDocs = new WeakSet<Document>();
         private faviconCache = new Map<string, string>();
@@ -472,6 +479,15 @@ export function defineBrowserWorkspace(): void {
             } catch {
                 this.verticalTabs = false;
             }
+            try {
+                const raw = localStorage.getItem(TAB_GROUPS_COLLAPSED_KEY);
+                const parsed: unknown = raw ? JSON.parse(raw) : [];
+                if (Array.isArray(parsed)) {
+                    this.collapsedTabGroups = new Set(parsed.filter((value): value is string => typeof value === "string"));
+                }
+            } catch {
+                this.collapsedTabGroups = new Set();
+            }
             this.applyVerticalTabs(this.verticalTabs, false);
             this.newTab();
             this.renderSavedPages();
@@ -527,6 +543,13 @@ export function defineBrowserWorkspace(): void {
                                 }
                             })
                             .catch(() => {});
+                        return;
+                    }
+                    if (data.type === "superfission-download") {
+                        const proxiedUrl = (data as { proxiedUrl?: unknown }).proxiedUrl;
+                        if (typeof proxiedUrl !== "string" || proxiedUrl.length > 8192) return;
+                        const filenameHint = (data as { filename?: unknown }).filename;
+                        this.handleProxiedDownload(proxiedUrl, typeof filenameHint === "string" ? filenameHint : null);
                         return;
                     }
                     if (data.type === "superfission-navigate-frame") {
@@ -610,6 +633,19 @@ export function defineBrowserWorkspace(): void {
             this.querySelector<HTMLFormElement>("[data-bookmark-form]")?.addEventListener("submit", (event) => {
                 event.preventDefault();
                 this.saveBookmarkPopover();
+            }, { signal });
+            const groupNameInput = this.querySelector<HTMLInputElement>("[data-tab-group-name]");
+            groupNameInput?.addEventListener("keydown", (event) => {
+                if (event.key === "Enter") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const targetId = this.tabMenuTargetId;
+                    const value = groupNameInput.value;
+                    this.closeTabContextMenu();
+                    if (targetId) this.renameTabGroup(targetId, value);
+                }
+                // Escape falls through to the workspace handler, which
+                // closes the tab context menu first.
             }, { signal });
             this.querySelector<HTMLSelectElement>("[data-bookmark-folder]")?.addEventListener("change", (event) => {
                 const select = event.target as HTMLSelectElement;
@@ -900,7 +936,7 @@ export function defineBrowserWorkspace(): void {
 
         private newTab(
             insertIndex?: number,
-            opts?: { pinned?: boolean; muted?: boolean; groupColor?: TabGroupColor; discarded?: boolean; url?: string; zoom?: number },
+            opts?: { pinned?: boolean; muted?: boolean; groupColor?: TabGroupColor; groupName?: string; discarded?: boolean; url?: string; zoom?: number },
         ): BrowserTab | undefined {
             if (this.tabs.length >= MAX_TABS) {
                 this.status(`Up to ${MAX_TABS} tabs can be open. Close a tab to add another.`);
@@ -915,7 +951,8 @@ export function defineBrowserWorkspace(): void {
                 attempt: 0,
                 pinned,
                 muted: opts?.muted === true,
-                groupColor: opts?.groupColor,
+                groupColor: opts?.pinned ? undefined : opts?.groupColor,
+                groupName: opts?.pinned ? undefined : opts?.groupName,
                 zoom: opts?.zoom,
                 zoomSeeded: opts?.zoom !== undefined,
                 discarded: opts?.discarded ?? false,
@@ -980,6 +1017,11 @@ export function defineBrowserWorkspace(): void {
             }
             this.activeId = id;
             const active = this.active();
+            // Activating a member of a collapsed group expands it (Chrome).
+            if (active) {
+                const key = this.tabGroupKey(active);
+                if (key && this.collapsedTabGroups.delete(key)) this.saveCollapsedTabGroups();
+            }
             if (!opts?.suppressDiscardReload && previousId !== id && active?.discarded) {
                 const dest = this.sfDisplay(active) ?? active.url;
                 active.discarded = false;
@@ -1024,10 +1066,27 @@ export function defineBrowserWorkspace(): void {
             const focusedTabId = activeElement?.closest<HTMLElement>('[role="tab"]')?.dataset.id;
             const focusedCloseId = activeElement?.dataset.action === "close-tab" ? activeElement.dataset.id : undefined;
             const focusedMuteId = activeElement?.dataset.action === "toggle-mute-tab" ? activeElement.dataset.id : undefined;
+            const focusedGroupKey = activeElement?.dataset.action === "toggle-tab-group" ? activeElement.dataset.groupKey : undefined;
             const fragment = document.createDocumentFragment();
             const totalPinned = this.pinnedCount();
             const hasUnpinned = totalPinned < this.tabs.length;
             const jp = this.isJapanese();
+            // Group bookkeeping: counts per identity, prune collapse/ext-id
+            // state for groups whose last member was closed.
+            const groupCounts = new Map<string, number>();
+            for (const candidate of this.tabs) {
+                const candidateKey = this.tabGroupKey(candidate);
+                if (candidateKey) groupCounts.set(candidateKey, (groupCounts.get(candidateKey) ?? 0) + 1);
+            }
+            let groupsPruned = false;
+            for (const key of [...this.collapsedTabGroups]) {
+                if (!groupCounts.has(key)) { this.collapsedTabGroups.delete(key); groupsPruned = true; }
+            }
+            for (const key of [...this.tabGroupIds.keys()]) {
+                if (!groupCounts.has(key)) this.tabGroupIds.delete(key);
+            }
+            if (groupsPruned) this.saveCollapsedTabGroups();
+            const emittedGroupChips = new Set<string>();
             for (let index = 0; index < this.tabs.length; index++) {
                 const tab = this.tabs[index];
                 if (this.verticalTabs && totalPinned > 0 && hasUnpinned && index === totalPinned) {
@@ -1036,11 +1095,42 @@ export function defineBrowserWorkspace(): void {
                     divider.setAttribute("aria-hidden", "true");
                     fragment.append(divider);
                 }
+                const groupKey = this.tabGroupKey(tab);
+                const groupCount = groupKey ? (groupCounts.get(groupKey) ?? 0) : 0;
+                const groupCollapsed = !!groupKey && groupCount >= 2 && this.collapsedTabGroups.has(groupKey);
+                if (groupKey && groupCount >= 2 && !emittedGroupChips.has(groupKey)) {
+                    emittedGroupChips.add(groupKey);
+                    const chip = document.createElement("button");
+                    chip.type = "button";
+                    chip.className = "workspace-tab-group-chip";
+                    chip.dataset.action = "toggle-tab-group";
+                    chip.dataset.groupKey = groupKey;
+                    if (tab.groupColor) chip.dataset.groupColor = tab.groupColor;
+                    chip.setAttribute("aria-expanded", String(!groupCollapsed));
+                    const label = this.tabGroupLabel(tab);
+                    chip.setAttribute("aria-label", jp
+                        ? `${label} グループを${groupCollapsed ? "展開" : "折りたたみ"}`
+                        : `${label} group, ${groupCollapsed ? "expand" : "collapse"}`);
+                    const caret = document.createElement("span");
+                    caret.className = "workspace-tab-group-caret";
+                    caret.setAttribute("aria-hidden", "true");
+                    caret.textContent = groupCollapsed ? "▸" : "▾";
+                    const name = document.createElement("span");
+                    name.className = "workspace-tab-group-chip-name";
+                    name.textContent = label;
+                    const count = document.createElement("span");
+                    count.className = "workspace-tab-group-chip-count";
+                    count.textContent = String(groupCount);
+                    chip.append(caret, name, count);
+                    fragment.append(chip);
+                }
+                if (groupCollapsed) continue;
                 const wrapper = document.createElement("div");
                 wrapper.className = `workspace-tab${tab.id === this.activeId ? " is-active" : ""}${tab.pinned ? " is-pinned" : ""}${tab.muted ? " is-muted" : ""}${tab.audible && !tab.muted ? " is-audible" : ""}${tab.discarded ? " is-discarded" : ""}`;
                 wrapper.dataset.id = tab.id;
                 wrapper.draggable = true;
                 if (tab.groupColor) wrapper.dataset.groupColor = tab.groupColor;
+                if (tab.groupName) wrapper.dataset.groupName = tab.groupName;
                 const select = document.createElement("button");
                 select.type = "button";
                 select.setAttribute("role", "tab");
@@ -1051,8 +1141,8 @@ export function defineBrowserWorkspace(): void {
                 select.dataset.id = tab.id;
                 select.id = `workspace-tab-${tab.id}`;
                 select.setAttribute("aria-label", jp
-                    ? `${tab.title}${tab.pinned ? "、固定済み" : ""}${tab.muted ? "、ミュート中" : ""}${tab.audible && !tab.muted ? "、音声再生中" : ""}${tab.discarded ? "、破棄済み" : ""}${tab.loading ? "、読み込み中" : ""}${tab.failed ? "、読み込み失敗" : ""}`
-                    : `${tab.title}${tab.pinned ? ", pinned" : ""}${tab.muted ? ", muted" : ""}${tab.audible && !tab.muted ? ", playing sound" : ""}${tab.discarded ? ", discarded" : ""}${tab.loading ? ", loading" : ""}${tab.failed ? ", failed to load" : ""}`);
+                    ? `${tab.title}${tab.pinned ? "、固定済み" : ""}${tab.muted ? "、ミュート中" : ""}${tab.audible && !tab.muted ? "、音声再生中" : ""}${tab.discarded ? "、破棄済み" : ""}${tab.groupColor ? `、${this.tabGroupLabel(tab)}グループ` : ""}${tab.loading ? "、読み込み中" : ""}${tab.failed ? "、読み込み失敗" : ""}`
+                    : `${tab.title}${tab.pinned ? ", pinned" : ""}${tab.muted ? ", muted" : ""}${tab.audible && !tab.muted ? ", playing sound" : ""}${tab.discarded ? ", discarded" : ""}${tab.groupColor ? `, ${this.tabGroupLabel(tab)} group` : ""}${tab.loading ? ", loading" : ""}${tab.failed ? ", failed to load" : ""}`);
                 const faviconOrigin = this.faviconOriginFor(tab.url);
                 const faviconUrl = tab.faviconUrl ?? (faviconOrigin ? this.faviconCache.get(faviconOrigin) : undefined);
                 let icon: SVGSVGElement | HTMLImageElement;
@@ -1122,6 +1212,7 @@ export function defineBrowserWorkspace(): void {
             };
             const restored = (focusedMuteId && focusTarget(`[data-action="toggle-mute-tab"][data-id="${focusedMuteId}"]`))
                 || (focusedCloseId && focusTarget(`[data-action="close-tab"][data-id="${focusedCloseId}"]`))
+                || (focusedGroupKey && focusTarget(`[data-action="toggle-tab-group"][data-group-key="${focusedGroupKey}"]`))
                 || (focusedTabId && focusTarget(`[data-id="${focusedTabId}"][role="tab"]`));
             if (!restored && focusInTabs) {
                 focusTarget('[role="tab"][aria-selected="true"]');
@@ -1424,6 +1515,11 @@ export function defineBrowserWorkspace(): void {
             this.tabs.splice(index, 1);
             const boundary = this.pinnedCount();
             tab.pinned = nextPinned;
+            // Pinned tabs live outside tab groups (Chrome parity).
+            if (nextPinned) {
+                tab.groupColor = undefined;
+                tab.groupName = undefined;
+            }
             const dest = boundary;
             this.tabs.splice(dest, 0, tab);
             this.renderTabs();
@@ -1453,6 +1549,14 @@ export function defineBrowserWorkspace(): void {
                 if (!doc) return false;
                 return Array.from(doc.querySelectorAll<HTMLMediaElement>("audio, video"))
                     .some((media) => !media.paused && !media.muted && media.volume > 0);
+            } catch {
+                return false;
+            }
+        }
+
+        private tabHasMediaElements(tab: BrowserTab): boolean {
+            try {
+                return (tab.iframe?.contentDocument?.querySelectorAll("audio, video").length ?? 0) > 0;
             } catch {
                 return false;
             }
@@ -1571,12 +1675,145 @@ export function defineBrowserWorkspace(): void {
             this.status(tab.muted ? `Muted ${tab.title}.` : `Unmuted ${tab.title}.`);
         }
 
+        // Group identity is color + normalized name: tabs sharing both are
+        // one group, so recoloring/renaming one member applies to the whole
+        // cohort, while ungrouping affects only that tab.
+        private tabGroupKey(tab: BrowserTab): string | undefined {
+            return tab.groupColor ? `${tab.groupColor}|${(tab.groupName ?? "").trim().toLocaleLowerCase()}` : undefined;
+        }
+
+        private tabGroupMembers(key: string): BrowserTab[] {
+            return this.tabs.filter((tab) => this.tabGroupKey(tab) === key);
+        }
+
+        private tabGroupLabel(tab: BrowserTab): string {
+            if (!tab.groupColor) return "";
+            if (tab.groupName?.trim()) return tab.groupName.trim();
+            if (this.isJapanese()) {
+                const jp: Record<TabGroupColor, string> = {
+                    blue: "ブルー", cyan: "シアン", purple: "紫", green: "緑", yellow: "黄色", red: "赤",
+                };
+                return jp[tab.groupColor];
+            }
+            return tab.groupColor[0].toUpperCase() + tab.groupColor.slice(1);
+        }
+
+        private saveCollapsedTabGroups(): void {
+            try {
+                localStorage.setItem(TAB_GROUPS_COLLAPSED_KEY, JSON.stringify([...this.collapsedTabGroups]));
+            } catch {}
+        }
+
+        private extensionGroupId(tab: BrowserTab): number {
+            const key = this.tabGroupKey(tab);
+            if (!key) return -1;
+            let id = this.tabGroupIds.get(key);
+            if (id === undefined) {
+                id = this.nextTabGroupId++;
+                this.tabGroupIds.set(key, id);
+            }
+            return id;
+        }
+
+        private broadcastTabGroupUpdate(members: BrowserTab[]): void {
+            for (const member of members) {
+                if (member.extId === undefined) continue;
+                this.broadcastTabsEvent({
+                    name: "updated",
+                    tabId: member.extId,
+                    changeInfo: { groupId: this.extensionGroupId(member) },
+                    tab: this.extensionTabInfo(member, this.tabs.indexOf(member)),
+                });
+            }
+        }
+
         private setTabGroup(id: string, color: string): void {
             const tab = this.tabs.find((item) => item.id === id);
             if (!tab) return;
-            tab.groupColor = TAB_GROUP_COLORS.has(color as TabGroupColor) ? (color as TabGroupColor) : undefined;
+            const parsed = TAB_GROUP_COLORS.has(color as TabGroupColor) ? (color as TabGroupColor) : undefined;
+            if (tab.pinned && parsed) {
+                this.status(this.isJapanese() ? "固定されたタブはグループに入れられません。" : "Pinned tabs cannot be placed in a tab group.");
+                return;
+            }
+            if (!parsed) {
+                tab.groupColor = undefined;
+                tab.groupName = undefined;
+                this.renderTabs();
+                this.broadcastTabGroupUpdate([tab]);
+                this.status(`Removed ${tab.title} from tab group.`);
+                return;
+            }
+            const oldKey = this.tabGroupKey(tab);
+            const members = oldKey ? this.tabGroupMembers(oldKey) : [tab];
+            for (const member of members) member.groupColor = parsed;
+            if (oldKey) {
+                const newKey = this.tabGroupKey(tab);
+                if (newKey && newKey !== oldKey && this.collapsedTabGroups.delete(oldKey)) {
+                    this.collapsedTabGroups.add(newKey);
+                    this.saveCollapsedTabGroups();
+                }
+            }
             this.renderTabs();
-            this.status(tab.groupColor ? `Grouped ${tab.title} (${tab.groupColor}).` : `Removed ${tab.title} from tab group.`);
+            this.broadcastTabGroupUpdate(members);
+            const label = this.tabGroupLabel(tab);
+            this.status(members.length > 1
+                ? `Grouped ${members.length} tabs (${label}).`
+                : `Grouped ${tab.title} (${label}).`);
+        }
+
+        private renameTabGroup(id: string, rawName: string): void {
+            const tab = this.tabs.find((item) => item.id === id);
+            if (!tab) return;
+            if (tab.pinned) {
+                this.status(this.isJapanese() ? "固定されたタブはグループに入れられません。" : "Pinned tabs cannot be placed in a tab group.");
+                return;
+            }
+            const name = rawName
+                .replace(/[\u0000-\u001f\u007f-\u009f"\\]/g, " ")
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 32)
+                .trimEnd();
+            const oldKey = this.tabGroupKey(tab);
+            if (!oldKey && !name) {
+                this.status(this.isJapanese() ? "グループ名を入力してください。" : "Enter a group name to create a tab group.");
+                return;
+            }
+            const members = oldKey ? this.tabGroupMembers(oldKey) : [tab];
+            const color: TabGroupColor = tab.groupColor ?? "blue";
+            for (const member of members) {
+                member.groupColor = color;
+                member.groupName = name || undefined;
+            }
+            if (oldKey) {
+                const newKey = this.tabGroupKey(tab);
+                if (newKey && newKey !== oldKey && this.collapsedTabGroups.delete(oldKey)) {
+                    this.collapsedTabGroups.add(newKey);
+                    this.saveCollapsedTabGroups();
+                }
+            }
+            this.renderTabs();
+            this.broadcastTabGroupUpdate(members);
+            const label = this.tabGroupLabel(tab);
+            this.status(name ? `Renamed tab group to "${label}".` : `Cleared tab group name (${label}).`);
+        }
+
+        private toggleTabGroup(key: string): void {
+            if (!key) return;
+            const collapsing = !this.collapsedTabGroups.has(key);
+            if (collapsing) {
+                const activeTab = this.active();
+                if (activeTab && this.tabGroupKey(activeTab) === key) {
+                    const fallback = this.tabs.find((tab) => this.tabGroupKey(tab) !== key && !tab.pinned)
+                        ?? this.tabs.find((tab) => this.tabGroupKey(tab) !== key);
+                    if (fallback && fallback.id !== activeTab.id) this.select(fallback.id);
+                }
+                this.collapsedTabGroups.add(key);
+            } else {
+                this.collapsedTabGroups.delete(key);
+            }
+            this.saveCollapsedTabGroups();
+            this.renderTabs();
         }
 
         private duplicateTab(id: string): void {
@@ -1588,6 +1825,7 @@ export function defineBrowserWorkspace(): void {
                 pinned: source.pinned,
                 muted: source.muted,
                 groupColor: source.groupColor,
+                groupName: source.groupName,
                 zoom: source.zoom,
             });
             if (!created) return;
@@ -1603,6 +1841,7 @@ export function defineBrowserWorkspace(): void {
                 pinned: tab.pinned,
                 muted: tab.muted,
                 groupColor: tab.groupColor,
+                groupName: tab.groupName,
                 zoom: tab.zoom,
             });
             if (this.closedTabs.length > MAX_CLOSED_TABS) {
@@ -1667,6 +1906,7 @@ export function defineBrowserWorkspace(): void {
                 pinned: entry.pinned,
                 muted: entry.muted,
                 groupColor: entry.groupColor,
+                groupName: entry.groupName,
                 zoom: entry.zoom,
             });
             if (!created) {
@@ -1763,7 +2003,19 @@ export function defineBrowserWorkspace(): void {
             for (const swatch of Array.from(menu.querySelectorAll<HTMLButtonElement>('[data-action="tab-ctx-group"]'))) {
                 const active = (swatch.dataset.color || "") === (tab.groupColor ?? "");
                 swatch.setAttribute("aria-pressed", String(active));
+                swatch.disabled = !!tab.pinned && (swatch.dataset.color || "") !== "";
             }
+            const groupNameInput = menu.querySelector<HTMLInputElement>("[data-tab-group-name]");
+            if (groupNameInput) {
+                groupNameInput.value = tab.groupName ?? "";
+                groupNameInput.disabled = !!tab.pinned;
+                groupNameInput.placeholder = jp ? "グループ名" : "Group name";
+                groupNameInput.setAttribute("aria-label", jp ? "タブグループ名" : "Tab group name");
+            }
+            const groupRenameLabel = menu.querySelector<HTMLElement>("[data-ctx-group-rename-label]");
+            if (groupRenameLabel) groupRenameLabel.textContent = jp ? "名前を変更" : "Rename";
+            const groupRenameBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-group-rename"]');
+            if (groupRenameBtn) groupRenameBtn.disabled = !!tab.pinned;
 
             menu.hidden = false;
             const vw = window.innerWidth || 1024;
@@ -1816,7 +2068,7 @@ export function defineBrowserWorkspace(): void {
             if (tab.pinned) parts.push(jp ? "固定済み" : "Pinned");
             if (tab.muted) parts.push(jp ? "ミュート中" : "Muted");
             else if (tab.audible) parts.push(jp ? "音声再生中" : "Playing sound");
-            if (tab.groupColor) parts.push(tab.groupColor[0].toUpperCase() + tab.groupColor.slice(1));
+            if (tab.groupColor) parts.push(this.tabGroupLabel(tab));
             if (metaEl) metaEl.textContent = parts.join(" · ");
             const thumbEl = box.querySelector<HTMLImageElement>("[data-tab-preview-thumb]");
             if (thumbEl) {
@@ -4009,6 +4261,7 @@ export function defineBrowserWorkspace(): void {
                 selected: active,
                 pinned: tab.pinned ?? false,
                 mutedInfo: { muted: tab.muted ?? false },
+                groupId: this.extensionGroupId(tab),
                 discarded: tab.discarded ?? false,
                 status: tab.discarded ? "unloaded" : tab.loading ? "loading" : tab.failed ? "error" : "complete",
             };
@@ -6269,7 +6522,7 @@ export function defineBrowserWorkspace(): void {
             this.tabSearchIndex = -1;
             let rowIndex = 0;
             const frag = document.createDocumentFragment();
-            const openMatches = this.tabs.filter((t) => !q || `${t.title} ${this.sfDisplay(t) ?? t.url} ${t.groupColor ?? ""}`.toLocaleLowerCase().includes(q));
+            const openMatches = this.tabs.filter((t) => !q || `${t.title} ${this.sfDisplay(t) ?? t.url} ${t.groupColor ?? ""} ${t.groupName ?? ""}`.toLocaleLowerCase().includes(q));
             const openHead = document.createElement("p");
             openHead.className = "workspace-tab-search-section";
             openHead.textContent = `Open tabs (${openMatches.length})`;
@@ -6287,7 +6540,9 @@ export function defineBrowserWorkspace(): void {
                 const title = document.createElement("span");
                 title.textContent = `${t.pinned ? "📌 " : ""}${t.muted ? "🔇 " : ""}${t.title}`;
                 const sub = document.createElement("small");
-                sub.textContent = this.sfDisplay(t) ?? (t.url || "New tab");
+                sub.textContent = t.groupColor
+                    ? `${this.tabGroupLabel(t)} · ${this.sfDisplay(t) ?? (t.url || "New tab")}`
+                    : (this.sfDisplay(t) ?? (t.url || "New tab"));
                 labelWrap.append(title, sub);
                 btn.append(labelWrap);
                 row.append(btn);
@@ -6303,7 +6558,7 @@ export function defineBrowserWorkspace(): void {
                 }
                 frag.append(row);
             }
-            const closedMatches = [...this.closedTabs].reverse().filter((c) => !q || `${c.title} ${c.url}`.toLocaleLowerCase().includes(q));
+            const closedMatches = [...this.closedTabs].reverse().filter((c) => !q || `${c.title} ${c.url} ${c.groupName ?? ""}`.toLocaleLowerCase().includes(q));
             if (closedMatches.length) {
                 const closedHead = document.createElement("p");
                 closedHead.className = "workspace-tab-search-section";
@@ -6435,7 +6690,7 @@ export function defineBrowserWorkspace(): void {
             const titleEl = box.querySelector<HTMLElement>("[data-media-title]");
             if (titleEl) titleEl.textContent = jp ? "再生中のメディア" : "Playing media";
             box.setAttribute("aria-label", jp ? "再生中のメディア" : "Playing media");
-            const rows = this.tabs.filter((tab) => tab.audible || tab.muted);
+            const rows = this.tabs.filter((tab) => tab.audible || tab.muted || this.tabHasMediaElements(tab));
             if (!rows.length) {
                 this.closeMediaSessions();
                 return;
@@ -6474,6 +6729,38 @@ export function defineBrowserWorkspace(): void {
                 mute.textContent = tab.muted ? (jp ? "ミュート解除" : "Unmute") : (jp ? "ミュート" : "Mute");
                 row.append(select, mute);
                 frag.append(row);
+                let mediaElements: HTMLMediaElement[] = [];
+                try {
+                    mediaElements = Array.from(tab.iframe?.contentDocument?.querySelectorAll<HTMLMediaElement>("audio, video") ?? []).slice(0, 5);
+                } catch {}
+                mediaElements.forEach((media, mediaIndex) => {
+                  try {
+                    const subRow = document.createElement("div");
+                    subRow.className = "workspace-media-subrow";
+                    const tag = typeof media.tagName === "string" ? media.tagName.toLowerCase() : "";
+                    const kind = tag === "video" ? (jp ? "動画" : "Video") : (jp ? "音声" : "Audio");
+                    let duration = "";
+                    try {
+                        if (Number.isFinite(media.duration) && media.duration > 0) {
+                            const total = Math.round(media.duration);
+                            duration = ` · ${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+                        }
+                    } catch {}
+                    const label = document.createElement("span");
+                    label.className = "workspace-media-subrow-label";
+                    label.textContent = `${kind}${duration}${media.paused ? (jp ? " · 一時停止中" : " · paused") : ""}`;
+                    const toggle = document.createElement("button");
+                    toggle.type = "button";
+                    toggle.className = "workspace-media-element-toggle";
+                    toggle.dataset.action = "media-element-toggle";
+                    toggle.dataset.id = tab.id;
+                    toggle.dataset.mediaIndex = String(mediaIndex);
+                    toggle.textContent = media.paused ? (jp ? "再生" : "Play") : (jp ? "一時停止" : "Pause");
+                    toggle.setAttribute("aria-label", media.paused ? `Play ${tab.title}` : `Pause ${tab.title}`);
+                    subRow.append(label, toggle);
+                    frag.append(subRow);
+                  } catch {}
+                });
             }
             list.replaceChildren(frag);
             if (focusedAction && focusedId) {
@@ -6686,6 +6973,59 @@ export function defineBrowserWorkspace(): void {
             } catch {
                 this.status("Fullscreen mode is not available in this browser.");
             }
+        }
+
+        private decodeProxiedDownloadUrl(raw: string): string | null {
+            try {
+                const parsed = new URL(raw, window.location.href);
+                if (parsed.origin !== window.location.origin) return null;
+                let bestFrame: Frame | undefined;
+                let bestPrefix = "";
+                for (const tab of this.tabs) {
+                    const prefix = tab.frame?.prefix;
+                    const codec = tab.frame?.controller?.config?.codec;
+                    if (prefix && typeof codec?.decode === "function"
+                        && parsed.pathname.startsWith(prefix) && prefix.length > bestPrefix.length) {
+                        bestPrefix = prefix;
+                        bestFrame = tab.frame;
+                    }
+                }
+                if (bestFrame) {
+                    return webUrl(bestFrame.controller.config.codec.decode(parsed.pathname.slice(bestPrefix.length)) + parsed.search + parsed.hash);
+                }
+                const ctrl = (window as unknown as { controller?: { prefix?: string; config?: { codec?: { decode?: (value: string) => string } } } }).controller;
+                if (ctrl?.prefix && typeof ctrl.config?.codec?.decode === "function" && parsed.pathname.startsWith(ctrl.prefix)) {
+                    const rest = parsed.pathname.slice(ctrl.prefix.length);
+                    const slash = rest.indexOf("/");
+                    if (slash > 0) {
+                        return webUrl(ctrl.config.codec.decode(rest.slice(slash + 1)) + parsed.search + parsed.hash);
+                    }
+                }
+                return null;
+            } catch {
+                return null;
+            }
+        }
+
+        private handleProxiedDownload(proxiedUrl: string, filenameHint: string | null): void {
+            const decodedUrl = this.decodeProxiedDownloadUrl(proxiedUrl);
+            if (!decodedUrl) return;
+            let filename = filenameHint ? this.sanitizeDownloadName(filenameHint) : "";
+            if (!filename) {
+                try {
+                    const segment = decodeURIComponent(new URL(decodedUrl).pathname.split("/").filter(Boolean).pop() ?? "");
+                    filename = segment ? this.sanitizeDownloadName(segment) : "";
+                } catch {}
+            }
+            if (!filename) {
+                try { filename = `${new URL(decodedUrl).hostname}.download`; } catch { filename = "download"; }
+            }
+            const key = `${decodedUrl}\n${filename}`;
+            const now = Date.now();
+            if (this.lastProxiedDownload?.key === key && now - this.lastProxiedDownload.at < 3000) return;
+            this.lastProxiedDownload = { key, at: now };
+            this.recordDownload(filename, decodedUrl);
+            this.status(`Saving ${filename}.`);
         }
 
         private recordDownload(filename: string, url: string): void {
@@ -6976,6 +7316,10 @@ export function defineBrowserWorkspace(): void {
                 else if (action === "tab-ctx-pin") this.togglePinTab(ctxId);
                 else if (action === "tab-ctx-mute") this.toggleMuteTab(ctxId);
                 else if (action === "tab-ctx-group") this.setTabGroup(ctxId, target.dataset.color ?? "");
+                else if (action === "tab-ctx-group-rename") {
+                    const input = this.querySelector<HTMLInputElement>("[data-tab-group-name]");
+                    this.renameTabGroup(ctxId, input?.value ?? "");
+                }
                 else if (action === "tab-ctx-reopen") this.reopenClosedTab();
                 else if (action === "tab-ctx-close") this.closeTabById(ctxId);
                 else if (action === "tab-ctx-close-others") this.closeOtherTabs(ctxId);
@@ -7020,6 +7364,8 @@ export function defineBrowserWorkspace(): void {
             if (action === "new-tab") {
                 this.newTab();
                 this.element<HTMLInputElement>("[data-address]").focus();
+            } else if (action === "toggle-tab-group") {
+                if (target.dataset.groupKey) this.toggleTabGroup(target.dataset.groupKey);
             } else if (action === "home") {
                 const empty = this.tabs.find((item) => !item.url && !item.iframe && !item.panel && !item.frame);
                 if (empty) this.select(empty.id);
@@ -7104,6 +7450,7 @@ export function defineBrowserWorkspace(): void {
                         pinned: entry.pinned,
                         muted: entry.muted,
                         groupColor: entry.groupColor,
+                groupName: entry.groupName,
                         zoom: entry.zoom,
                     });
                     if (created) void this.navigate(entry.url, created);
@@ -7116,6 +7463,18 @@ export function defineBrowserWorkspace(): void {
                 this.select(target.dataset.id);
             } else if (action === "media-toggle-mute" && target.dataset.id) {
                 this.toggleMuteTab(target.dataset.id);
+            } else if (action === "media-element-toggle" && target.dataset.id) {
+                const mediaTab = this.tabs.find((item) => item.id === target.dataset.id);
+                try {
+                    const elements = Array.from(mediaTab?.iframe?.contentDocument?.querySelectorAll<HTMLMediaElement>("audio, video") ?? []);
+                    const media = elements[Number(target.dataset.mediaIndex)];
+                    if (media) {
+                        if (media.paused) void media.play?.()?.catch?.(() => {});
+                        else media.pause?.();
+                    }
+                } catch {}
+                if (mediaTab) this.syncTabAudible(mediaTab);
+                this.renderTabs();
             } else if (action === "toggle-site-info") this.toggleSiteInfo();
             else if (action === "close-site-info") this.closeSiteInfo();
             else if (action === "site-copy-url") {

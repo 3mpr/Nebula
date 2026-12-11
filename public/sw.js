@@ -482,7 +482,72 @@ function routeWithTimeout(event) {
 			);
 		}, ROUTE_TIMEOUT_MS);
 	});
-	return Promise.race([routed, timeout]).finally(() => clearTimeout(timer));
+	return Promise.race([routed, timeout])
+		.finally(() => clearTimeout(timer))
+		.then(response => {
+			tapProxiedDownload(event, response);
+			return response;
+		});
+}
+
+function filenameFromDisposition(header) {
+	try {
+		const extended = /(?:^|;)\s*filename\*\s*=\s*([^;]+)/i.exec(header);
+		if (extended) {
+			const value = extended[1].trim();
+			const firstQuote = value.indexOf("'");
+			const secondQuote = value.indexOf("'", firstQuote + 1);
+			if (firstQuote >= 0 && secondQuote > firstQuote) {
+				const charset = value.slice(0, firstQuote) || "UTF-8";
+				const encoded = value.slice(secondQuote + 1);
+				try {
+					if (/^utf-?8$/i.test(charset)) return decodeURIComponent(encoded).slice(0, 1024);
+					const bytes = Uint8Array.from(
+						(encoded.match(/%[0-9a-f]{2}/gi) || []).map(part => parseInt(part.slice(1), 16))
+					);
+					const decoded = new TextDecoder(charset).decode(bytes);
+					if (decoded) return decoded.slice(0, 1024);
+				} catch {}
+			}
+		}
+		const plain = /(?:^|;)\s*filename\s*=\s*(?:"((?:\\.|[^"])*)"|([^;\s]+))/i.exec(header);
+		if (plain) {
+			const name = (plain[1] ?? plain[2] ?? "").replace(/\\(.)/g, "$1");
+			return name ? name.slice(0, 1024) : null;
+		}
+	} catch {}
+	return null;
+}
+
+// Record proxied-page downloads (attachment responses to navigations) into
+// the workspace Downloads library. Headers only: the body stream is never
+// touched, cloned, or awaited, and the broadcast never delays the response.
+function tapProxiedDownload(event, response) {
+	try {
+		if (!response || response.status < 200 || response.status >= 300) return;
+		const req = event.request;
+		if (!req || req.mode !== "navigate") return;
+		if (req.method !== "GET" && req.method !== "POST") return;
+		if (req.headers?.has?.("range")) return;
+		const disp = response.headers?.get?.("content-disposition");
+		if (!disp || disp.split(";", 1)[0].trim().toLowerCase() !== "attachment") return;
+		const message = {
+			type: "superfission-download",
+			proxiedUrl: req.url,
+			filename: filenameFromDisposition(disp),
+			mode: req.mode,
+			destination: req.destination || ""
+		};
+		const broadcast = (async () => {
+			try {
+				const clients = await self.clients.matchAll({ includeUncontrolled: true, type: "window" });
+				for (const client of clients) {
+					try { client.postMessage(message); } catch {}
+				}
+			} catch {}
+		})();
+		try { event.waitUntil?.(broadcast); } catch {}
+	} catch {}
 }
 
 // Coalesce revive broadcasts: a document and its subresources can each hit an

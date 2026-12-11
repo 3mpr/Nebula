@@ -9,7 +9,7 @@ import {
 
 const swSource = await readFile(new URL('../../public/sw.js', import.meta.url), 'utf8');
 
-function createSwHarness({ scope = 'https://cdn.jsdelivr.net/gh/3mpr/Superfission/dist/' } = {}) {
+function createSwHarness({ scope = 'https://cdn.jsdelivr.net/gh/3mpr/Superfission/dist/', routeHeaders = {} } = {}) {
 	const listeners = new Map();
 	const activePrefixes = new Set();
 	const clientMessages = [];
@@ -40,7 +40,7 @@ function createSwHarness({ scope = 'https://cdn.jsdelivr.net/gh/3mpr/Superfissio
 			return false;
 		},
 		route(event) {
-			return new Response(`proxied:${new URL(event.request.url).pathname}`, { status: 200 });
+			return new Response(`proxied:${new URL(event.request.url).pathname}`, { status: 200, headers: routeHeaders });
 		},
 	};
 	// Simulate controller.sw.js's earlier message listener registering prefixes.
@@ -60,15 +60,23 @@ function createSwHarness({ scope = 'https://cdn.jsdelivr.net/gh/3mpr/Superfissio
 		setTimeout,
 		clearTimeout,
 	});
+	const waits = [];
 	return {
 		activePrefixes,
 		clientMessages,
-		dispatchFetch(url) {
+		waits,
+		dispatchFetch(url, init = {}) {
 			let response;
+			const request = new Request(url, init.method ? { method: init.method } : undefined);
+			try { if (init.mode) Object.defineProperty(request, 'mode', { value: init.mode }); } catch {}
+			try { if (init.destination) Object.defineProperty(request, 'destination', { value: init.destination }); } catch {}
 			const event = {
-				request: new Request(url),
+				request,
 				respondWith(promise) {
 					response = Promise.resolve(promise);
+				},
+				waitUntil(promise) {
+					waits.push(Promise.resolve(promise).catch(() => {}));
 				},
 			};
 			for (const fn of listeners.get('fetch') ?? []) fn(event);
@@ -128,6 +136,41 @@ test('sw.js coalesces concurrent revive broadcasts into one wake-up', async () =
 	});
 	const responses = await Promise.all(pending);
 	assert.deepEqual(responses.map((r) => r.status), [200, 200, 200]);
+});
+
+test('sw.js broadcasts attachment downloads from proxied navigations only', async () => {
+	const url =
+		'https://cdn.jsdelivr.net/gh/3mpr/Superfission/dist/study/science/5b0qewku/7opnxx28/NB2HI4DTHIXS653XO4XGO33PM5WGKLTDN5WS6';
+	const init = {
+		$controller$init: {
+			id: '5b0qewku',
+			prefix: '/gh/3mpr/Superfission/dist/study/science/5b0qewku/',
+		},
+	};
+	const sw = createSwHarness({
+		routeHeaders: { 'content-disposition': `attachment; filename*=UTF-8''%E2%82%AC%20rates.pdf; filename="fallback.pdf"` },
+	});
+	sw.dispatchMessage(init);
+	const response = await sw.dispatchFetch(url, { mode: 'navigate' });
+	assert.equal(response.status, 200);
+	assert.match(await response.text(), /proxied:/, 'response body is untouched by the tap');
+	await Promise.all(sw.waits);
+	const downloads = sw.clientMessages.filter((m) => m.type === 'superfission-download');
+	assert.equal(downloads.length, 1);
+	assert.equal(downloads[0].filename, '€ rates.pdf', 'RFC 5987 filename wins over plain fallback');
+	assert.equal(downloads[0].proxiedUrl, url);
+
+	const corsSw = createSwHarness({
+		routeHeaders: { 'content-disposition': 'attachment; filename="x.pdf"' },
+	});
+	corsSw.dispatchMessage(init);
+	await corsSw.dispatchFetch(url, { mode: 'cors' });
+	await Promise.all(corsSw.waits);
+	assert.equal(
+		corsSw.clientMessages.filter((m) => m.type === 'superfission-download').length,
+		0,
+		'fetch/subresource responses are not recorded as downloads',
+	);
 });
 
 test('sw.js responds to superfission:sw-ping with whether the controller prefix is registered', () => {

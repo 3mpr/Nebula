@@ -1193,7 +1193,11 @@ test("media button lists audible tabs; muting retains the row and unmuting resto
         assert.equal(app.query("[data-media-btn]").hidden, true);
         await app.go("https://alpha.example/watch");
         const iframe = app.query("iframe");
-        const fakeMedia = { paused: false, muted: false, volume: 1 };
+        const fakeMedia = {
+            tagName: "VIDEO", duration: 125, paused: false, muted: false, volume: 1,
+            pause() { this.paused = true; },
+            play() { this.paused = false; return Promise.resolve(); },
+        };
         Object.defineProperty(iframe, "contentDocument", {
             configurable: true,
             value: {
@@ -1210,6 +1214,13 @@ test("media button lists audible tabs; muting retains the row and unmuting resto
         assert.equal(app.query("[data-media-sessions]").hidden, false);
         assert.equal(app.root.querySelectorAll(".workspace-media-row").length, 1);
         assert.match(app.query("[data-media-list]").textContent, /alpha\.example/);
+        // Per-element sub-row: Video · 2:05 with a working Pause toggle.
+        assert.match(app.query("[data-media-list]").textContent, /Video · 2:05/);
+        await app.click("media-element-toggle");
+        assert.equal(fakeMedia.paused, true, "element toggle pauses the media element");
+        assert.match(app.query("[data-media-list]").textContent, /paused/);
+        await app.click("media-element-toggle");
+        assert.equal(fakeMedia.paused, false, "element toggle plays it again");
         await app.click("media-toggle-mute");
         assert.equal(fakeMedia.muted, true);
         assert.equal(app.query("[data-media-sessions]").hidden, false, "muted row is retained in place");
@@ -1219,6 +1230,37 @@ test("media button lists audible tabs; muting retains the row and unmuting resto
         assert.match(app.query("[data-media-list]").textContent, /Mute/);
         app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
         assert.equal(app.query("[data-media-sessions]").hidden, true, "Escape closes the media popover");
+    } finally { app.close(); }
+});
+
+test("proxied attachment downloads are recorded in the Downloads library", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://example.com/start");
+        const prefix = app.state.frames[app.state.frames.length - 1].prefix;
+        await app.go("sf://downloads");
+        const send = (proxiedUrl, filename) => app.window.dispatchEvent(new app.window.MessageEvent("message", {
+            data: { type: "superfission-download", proxiedUrl, filename },
+            origin: "https://nebula.example",
+        }));
+        const target = "https://files.example.com/dir/report.pdf";
+        const proxiedUrl = `https://nebula.example${prefix}${encodeURIComponent(target)}?token=abc`;
+        send(proxiedUrl, "report.pdf");
+        await settle();
+        let rows = app.root.querySelectorAll('[data-library-items] [data-action="open-page"]');
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].dataset.url, `${target}?token=abc`, "stored URL is decoded with search preserved");
+        assert.match(rows[0].textContent, /report\.pdf/);
+        send(proxiedUrl, "report.pdf");
+        await settle();
+        rows = app.root.querySelectorAll('[data-library-items] [data-action="open-page"]');
+        assert.equal(rows.length, 1, "rapid duplicate broadcast is deduped");
+        const zipProxied = `https://nebula.example${prefix}${encodeURIComponent("https://files.example.com/a/b.zip")}`;
+        send(zipProxied, null);
+        await settle();
+        rows = app.root.querySelectorAll('[data-library-items] [data-action="open-page"]');
+        assert.equal(rows.length, 2);
+        assert.match(rows[0].textContent, /b\.zip/, "filename falls back to the decoded URL segment");
     } finally { app.close(); }
 });
 
@@ -1813,6 +1855,84 @@ test("vertical tabs toggle, rail collapse, and settings postMessage work live an
         assert.equal(app.root.classList.contains("is-vertical-tabs"), false);
         assert.equal(app.root.classList.contains("is-rail-collapsed"), false);
         assert.equal(app.window.localStorage.getItem("superfission-vertical-tabs"), "0");
+    } finally { app.close(); }
+});
+
+test("named tab groups: rename propagates, chip collapses, activation expands, ungroup is per-tab", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://first.example/");
+        await app.click("new-tab");
+        await app.go("https://second.example/");
+        await app.click("new-tab");
+        await app.go("https://third.example/");
+
+        const openCtxFor = (index) => {
+            const tabEl = app.root.querySelectorAll(".workspace-tab")[index];
+            tabEl.dispatchEvent(new app.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 20 }));
+        };
+        const chip = () => app.root.querySelector(".workspace-tab-group-chip");
+        const wrappers = () => Array.from(app.root.querySelectorAll(".workspace-tab"));
+
+        // Same color on two tabs makes one (unnamed) group with a chip.
+        openCtxFor(0);
+        app.query('[data-action="tab-ctx-group"][data-color="cyan"]').click();
+        await settle();
+        openCtxFor(1);
+        app.query('[data-action="tab-ctx-group"][data-color="cyan"]').click();
+        await settle();
+        assert.ok(chip(), "two same-color tabs render a group chip");
+        assert.match(chip().textContent, /Cyan/);
+        assert.match(chip().textContent, /2/);
+
+        // Renaming via Enter in the menu input renames the whole cohort.
+        openCtxFor(0);
+        const nameInput = app.query("[data-tab-group-name]");
+        assert.equal(nameInput.value, "");
+        nameInput.value = " Work ";
+        nameInput.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        await settle();
+        assert.equal(app.query("[data-tab-menu]").hidden, true, "Enter applies and closes the menu");
+        assert.deepEqual(wrappers().slice(0, 2).map((w) => w.dataset.groupName), ["Work", "Work"]);
+        assert.match(chip().textContent, /Work/);
+
+        // Duplicating a member joins the group (count grows to 3).
+        openCtxFor(0);
+        await app.click("tab-ctx-duplicate");
+        assert.equal(wrappers().length, 4);
+        assert.match(chip().textContent, /3/);
+
+        // Collapsing hides members, persists state, and moves activation out.
+        chip().click();
+        await settle();
+        assert.equal(wrappers().length, 1, "only the ungrouped tab remains visible");
+        assert.equal(chip().getAttribute("aria-expanded"), "false");
+        assert.match(app.window.localStorage.getItem("superfission-collapsed-tab-groups") ?? "", /cyan\|work/);
+
+        // Ctrl+Tab cycles onto a member, which auto-expands the group.
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Tab", ctrlKey: true, bubbles: true }));
+        await settle();
+        assert.equal(wrappers().length, 4, "activating a member expands its group");
+        assert.equal(chip().getAttribute("aria-expanded"), "true");
+        assert.equal(app.query('[role="tab"][aria-selected="true"]').dataset.id, wrappers()[0].dataset.id);
+
+        // Ungrouping one member leaves the rest of the group intact.
+        openCtxFor(0);
+        app.query('[data-action="tab-ctx-group"][data-color=""]').click();
+        await settle();
+        assert.equal(wrappers()[0].dataset.groupColor, undefined);
+        assert.equal(wrappers().filter((w) => w.dataset.groupName === "Work").length, 2);
+        assert.match(chip().textContent, /2/);
+
+        // Collapsing again, then closing every member prunes persisted state.
+        chip().click();
+        await settle();
+        const thirdIndex = wrappers().findIndex((w) => !w.dataset.groupColor);
+        openCtxFor(thirdIndex);
+        await app.click("tab-ctx-close-others");
+        await settle();
+        assert.equal(wrappers().length, 1);
+        assert.doesNotMatch(app.window.localStorage.getItem("superfission-collapsed-tab-groups") ?? "", /cyan\|work/, "stale collapse state is pruned");
     } finally { app.close(); }
 });
 
