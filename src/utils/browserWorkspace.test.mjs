@@ -215,6 +215,9 @@ test("the bookmarks bar and new-tab shortcuts reflect bounded local bookmarks", 
         assert.equal(app.query('[data-action="bookmark"]').getAttribute("aria-pressed"), "true");
         await app.click("bookmark");
         assert.equal(app.query('[data-action="bookmark"] svg'), star, "bookmark state does not replace its icon");
+        assert.equal(app.query("[data-bookmark-pop]").hidden, false, "star on a saved page opens the editor instead of deleting");
+        assert.equal(app.query('[data-action="bookmark"]').getAttribute("aria-pressed"), "true");
+        await app.click("bookmark-remove");
         assert.equal(app.query('[data-action="bookmark"]').getAttribute("aria-pressed"), "false");
         assert.equal(app.query('[data-action="open-bookmark"]').dataset.url, bookmarks[1].url);
         assert.equal(app.query('[data-action="open-shortcut"]').dataset.url, bookmarks[1].url);
@@ -941,6 +944,154 @@ test("hovering a tab shows its preview card and leaving hides it", async () => {
     } finally { app.close(); }
 });
 
+test("discard tab frees the frame and reloads on select", async () => {
+    const app = await fixture();
+    try {
+        await app.go("one.example");
+        await app.click("new-tab");
+        await app.go("two.example");
+        assert.equal(app.root.querySelectorAll("iframe").length, 2);
+        const firstWrapper = app.root.querySelector(".workspace-tab");
+        firstWrapper.dispatchEvent(new app.window.MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 10 }));
+        assert.equal(app.query("[data-tab-menu]").hidden, false);
+        assert.equal(app.query('[data-action="tab-ctx-discard"]').disabled, false);
+        await app.click("tab-ctx-discard");
+        assert.equal(app.root.querySelectorAll('[role="tab"]').length, 2, "tab remains in the strip");
+        assert.equal(app.root.querySelectorAll("iframe").length, 1, "discarded tab iframe is freed");
+        assert.ok(app.root.querySelector(".workspace-tab.is-discarded"), "discarded styling applied");
+        assert.match(app.root.querySelectorAll('[role="tab"]')[0].getAttribute("aria-label"), /discarded/);
+        const navigationsBefore = app.state.navigations.length;
+        app.root.querySelectorAll('[data-action="select-tab"]')[0].click();
+        await settle();
+        assert.equal(app.root.querySelectorAll("iframe").length, 2, "selecting a discarded tab reloads it");
+        assert.equal(app.root.querySelector(".workspace-tab.is-discarded"), null);
+        assert.equal(app.state.navigations[app.state.navigations.length - 1], "https://one.example/");
+        assert.ok(app.state.navigations.length > navigationsBefore);
+    } finally { app.close(); }
+});
+
+test("the active AI panel tab cannot be discarded", async () => {
+    const app = await fixture();
+    try {
+        await app.go("sf://ai");
+        const wrapper = app.root.querySelector(".workspace-tab");
+        wrapper.dispatchEvent(new app.window.MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 10 }));
+        assert.equal(app.query('[data-action="tab-ctx-discard"]').disabled, true);
+        assert.ok(app.query(".workspace-ai-panel"), "AI panel intact");
+    } finally { app.close(); }
+});
+
+test("touch long-press opens the tab menu and suppresses the trailing tap", async () => {
+    const app = await fixture();
+    try {
+        await app.go("one.example");
+        await app.click("new-tab");
+        await app.go("two.example");
+        const touch = (type, target, x = 10, y = 10) => {
+            const evt = new app.window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 });
+            Object.defineProperty(evt, "pointerType", { value: "touch" });
+            Object.defineProperty(evt, "pointerId", { value: 7 });
+            Object.defineProperty(evt, "isPrimary", { value: true });
+            target.dispatchEvent(evt);
+            return evt;
+        };
+        const firstTab = app.root.querySelectorAll('[data-action="select-tab"]')[0];
+        touch("pointerdown", firstTab);
+        await new Promise((resolve) => setTimeout(resolve, 550));
+        assert.equal(app.query("[data-tab-menu]").hidden, false, "long-press opens the tab menu");
+        touch("pointerup", app.window);
+        firstTab.click();
+        await settle();
+        assert.equal(app.query("[data-tab-menu]").hidden, false, "trailing tap does not close the menu");
+        assert.equal(app.query("[data-address]").value, "https://two.example/", "trailing tap does not select the tab");
+    } finally { app.close(); }
+});
+
+test("short taps and moved presses do not open the long-press menu", async () => {
+    const app = await fixture();
+    try {
+        await app.go("one.example");
+        await app.click("new-tab");
+        await app.go("two.example");
+        const touch = (type, target, x = 10, y = 10) => {
+            const evt = new app.window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 });
+            Object.defineProperty(evt, "pointerType", { value: "touch" });
+            Object.defineProperty(evt, "pointerId", { value: 9 });
+            Object.defineProperty(evt, "isPrimary", { value: true });
+            target.dispatchEvent(evt);
+            return evt;
+        };
+        const firstTab = app.root.querySelectorAll('[data-action="select-tab"]')[0];
+        // Short tap: down + up immediately, click selects normally.
+        touch("pointerdown", firstTab);
+        touch("pointerup", app.window);
+        firstTab.click();
+        await settle();
+        assert.equal(app.query("[data-tab-menu]").hidden, true);
+        assert.equal(app.query("[data-address]").value, "https://one.example/", "short tap still selects");
+        // Moved press cancels (scroll gesture).
+        const secondTab = app.root.querySelectorAll('[data-action="select-tab"]')[1];
+        touch("pointerdown", secondTab, 20, 10);
+        touch("pointermove", app.window, 60, 10);
+        await new Promise((resolve) => setTimeout(resolve, 550));
+        assert.equal(app.query("[data-tab-menu]").hidden, true, "moved press cancels");
+        touch("pointerup", app.window);
+    } finally { app.close(); }
+});
+
+test("bookmark popover renames and removes without instant delete", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://alpha.example/article");
+        await app.click("bookmark");
+        assert.equal(app.query("[data-bookmark-pop]").hidden, false, "adding opens the editor");
+        assert.equal(app.query("[data-bookmark-pop-title]").textContent, "Bookmark added");
+        const nameInput = app.query("[data-bookmark-name]");
+        nameInput.value = "My Alpha Page";
+        app.query("[data-bookmark-form]").dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+        await settle();
+        assert.equal(app.query("[data-bookmark-pop]").hidden, true);
+        assert.equal(JSON.parse(app.state.raw).bookmarks[0].title, "My Alpha Page");
+        await app.click("bookmark");
+        assert.equal(app.query("[data-bookmark-pop-title]").textContent, "Edit bookmark");
+        assert.match(app.query("[data-status]").textContent, /Bookmark/, "status remains bookmark-related");
+        await app.click("bookmark-remove");
+        assert.equal(JSON.parse(app.state.raw).bookmarks.length, 0);
+    } finally { app.close(); }
+});
+
+test("reader mode button appears on article pages and opens a clean reader tab", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://alpha.example/story");
+        const iframe = app.query("iframe");
+        const doc = app.window.document.implementation.createHTMLDocument("Alpha Story");
+        const paragraph = "This is a long article paragraph with plenty of substantive text for readers to enjoy in peace. ";
+        doc.body.innerHTML = `<article><h1>Alpha Story</h1><p>${paragraph.repeat(3)}</p><p>${paragraph.repeat(3)}</p><p>${paragraph.repeat(3)}</p></article>`;
+        const prefix = app.state.frames[app.state.frames.length - 1].prefix;
+        Object.defineProperty(iframe, "contentWindow", {
+            configurable: true,
+            value: {
+                location: {
+                    origin: "https://nebula.example",
+                    pathname: `${prefix}${encodeURIComponent("https://alpha.example/story")}`,
+                    href: `https://nebula.example${prefix}${encodeURIComponent("https://alpha.example/story")}`,
+                },
+            },
+        });
+        Object.defineProperty(iframe, "contentDocument", { configurable: true, value: doc });
+        iframe.dispatchEvent(new app.window.Event("load"));
+        await settle();
+        assert.equal(app.query('[data-action="reader"]').hidden, false, "reader button appears for article pages");
+        app.window.URL.createObjectURL = () => "blob:reader-test";
+        await app.click("reader");
+        assert.equal(app.root.querySelectorAll('[role="tab"]').length, 2);
+        assert.match(app.query("[data-address]").value, /^reader:https:\/\/alpha\.example\/story/);
+        assert.ok([...app.root.querySelectorAll("iframe")].some((f) => f.getAttribute("src") === "blob:reader-test"));
+        assert.equal(app.query('[data-action="reader"]').hidden, true, "reader button hides inside the reader tab");
+    } finally { app.close(); }
+});
+
 test("tabs isolate frames, switch visibility, support arrows, and release closed frames", async () => {
     const app = await fixture();
     try {
@@ -1136,6 +1287,8 @@ test("a failed write does not block the newest pending snapshot or clearing save
         assert.deepEqual(data.session, []);
         assert.equal(data.bookmarks[0].url, "https://one.example/");
         await app.click("bookmark");
+        assert.equal(app.query("[data-bookmark-pop]").hidden, false);
+        await app.click("bookmark-remove");
         assert.equal(JSON.parse(app.state.raw).bookmarks.length, 0);
     } finally { reject(new Error("Storage unavailable")); await settle(); app.close(); }
 });
@@ -1457,7 +1610,7 @@ test("dynamic hover tooltips use English on en_US routes and Japanese on jp rout
         assert.equal(en.query('[data-action="bookmark"]').title, "Bookmark this page");
         assert.equal(en.query('[data-action="close-tab"]').title, "Close example.com");
         await en.click("bookmark");
-        assert.equal(en.query('[data-action="bookmark"]').title, "Remove bookmark for this page");
+        assert.equal(en.query('[data-action="bookmark"]').title, "Edit bookmark");
     } finally { en.close(); }
 
     const jp = await fixture(null, { url: "https://nebula.example/jp/browser/" });
@@ -1466,7 +1619,7 @@ test("dynamic hover tooltips use English on en_US routes and Japanese on jp rout
         assert.equal(jp.query('[data-action="bookmark"]').title, "このページをブックマーク");
         assert.equal(jp.query('[data-action="close-tab"]').title, "example.com を閉じる");
         await jp.click("bookmark");
-        assert.equal(jp.query('[data-action="bookmark"]').title, "このページのブックマークを削除");
+        assert.equal(jp.query('[data-action="bookmark"]').title, "ブックマークを編集");
     } finally { jp.close(); }
 });
 

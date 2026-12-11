@@ -44,6 +44,8 @@ interface BrowserTab {
     zoomSeeded?: boolean;
     navStack?: string[];
     navIndex?: number;
+    readerAvailable?: boolean;
+    isReader?: boolean;
     groupColor?: TabGroupColor;
     muteObserver?: MutationObserver;
     loadTimeout?: number;
@@ -58,6 +60,8 @@ interface BrowserTab {
 const VERTICAL_TABS_KEY = "superfission-vertical-tabs";
 const MAX_CLOSED_TABS = 15;
 const PROXY_FRAME_LOAD_TIMEOUT_MS = 30_000;
+const TAB_LONG_PRESS_MS = 450;
+const TAB_LONG_PRESS_TOLERANCE_PX = 10;
 const ZOOM_LEVELS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200] as const;
 const TAB_GROUP_COLORS = new Set<TabGroupColor>(["blue", "cyan", "purple", "green", "yellow", "red"]);
 const MEDIA_PREV_MUTED = new WeakMap<HTMLMediaElement, boolean>();
@@ -299,8 +303,14 @@ export function defineBrowserWorkspace(): void {
         private omniboxIndex = -1;
         private tabSearchOpen = false;
         private tabSearchIndex = -1;
+        private bookmarkPopUrl = "";
         private tabPreviewTimer?: ReturnType<typeof setTimeout>;
         private tabPreviewTabId = "";
+        private tabLongPressTimer?: ReturnType<typeof setTimeout>;
+        private tabLongPressPointerId?: number;
+        private tabLongPressTabId = "";
+        private tabLongPressStart = { x: 0, y: 0 };
+        private tabLongPressSuppressedTabId = "";
         private siteInfoOpen = false;
         private events?: AbortController;
         private interval?: ReturnType<typeof setInterval>;
@@ -390,7 +400,9 @@ export function defineBrowserWorkspace(): void {
             this.cancelLens();
             this.closeTabContextMenu();
             this.closePageContextMenu();
+            this.cancelTabLongPress(true);
             this.hideTabPreview();
+            this.closeBookmarkPopover(false);
             this.closeFindBar();
             this.closeTabSearch();
             this.closeSiteInfo();
@@ -587,6 +599,10 @@ export function defineBrowserWorkspace(): void {
                     this.closeFindBar();
                 }
             }, { signal });
+            this.querySelector<HTMLFormElement>("[data-bookmark-form]")?.addEventListener("submit", (event) => {
+                event.preventDefault();
+                this.saveBookmarkPopover();
+            }, { signal });
             const tabSearchInput = this.querySelector<HTMLInputElement>("[data-tab-search-input]");
             tabSearchInput?.addEventListener("input", () => this.renderTabSearch(), { signal });
             tabSearchInput?.addEventListener("keydown", (event) => {
@@ -648,6 +664,55 @@ export function defineBrowserWorkspace(): void {
             }, { signal });
             const tabsContainer = this.element("[data-tabs]");
             tabsContainer.addEventListener("keydown", (event) => this.tabKeys(event as KeyboardEvent), { signal });
+            tabsContainer.addEventListener("pointerdown", (event) => {
+                const pointer = event as PointerEvent;
+                if (pointer.pointerType === "mouse" || pointer.isPrimary === false || pointer.button !== 0) return;
+                const target = event.target as HTMLElement | null;
+                if (!target?.closest || target.closest('[data-action="close-tab"],[data-action="toggle-mute-tab"]')) return;
+                const tabEl = target.closest<HTMLElement>(".workspace-tab");
+                const tabId = tabEl?.dataset.id;
+                if (!tabId) return;
+                this.cancelTabLongPress(true);
+                this.tabLongPressPointerId = pointer.pointerId;
+                this.tabLongPressTabId = tabId;
+                this.tabLongPressStart = { x: pointer.clientX, y: pointer.clientY };
+                this.tabLongPressTimer = setTimeout(() => {
+                    this.tabLongPressTimer = undefined;
+                    const pendingId = this.tabLongPressTabId;
+                    const startX = this.tabLongPressStart.x;
+                    const startY = this.tabLongPressStart.y;
+                    this.tabLongPressPointerId = undefined;
+                    this.tabLongPressTabId = "";
+                    if (!this.isConnected || !pendingId || !this.tabs.some((tab) => tab.id === pendingId)) return;
+                    this.draggingTabId = "";
+                    for (const el of Array.from(tabsContainer.querySelectorAll(".is-drop-target"))) el.classList.remove("is-drop-target");
+                    this.tabLongPressSuppressedTabId = pendingId;
+                    try { (navigator as Navigator & { vibrate?: (pattern: number) => boolean }).vibrate?.(10); } catch {}
+                    this.openTabContextMenu(pendingId, startX, startY);
+                }, TAB_LONG_PRESS_MS);
+            }, { signal });
+            window.addEventListener("pointermove", (event) => {
+                const pointer = event as PointerEvent;
+                if (this.tabLongPressPointerId === undefined || pointer.pointerId !== this.tabLongPressPointerId) return;
+                const dx = pointer.clientX - this.tabLongPressStart.x;
+                const dy = pointer.clientY - this.tabLongPressStart.y;
+                if (Math.hypot(dx, dy) > TAB_LONG_PRESS_TOLERANCE_PX) this.cancelTabLongPress();
+            }, { signal });
+            window.addEventListener("pointerup", (event) => {
+                const pointer = event as PointerEvent;
+                if (this.tabLongPressPointerId !== undefined && pointer.pointerId === this.tabLongPressPointerId) {
+                    this.cancelTabLongPress();
+                }
+            }, { signal });
+            window.addEventListener("pointercancel", () => this.cancelTabLongPress(true), { signal });
+            tabsContainer.addEventListener("click", (event) => {
+                if (!this.tabLongPressSuppressedTabId) return;
+                const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
+                if (tabEl?.dataset.id !== this.tabLongPressSuppressedTabId) return;
+                this.tabLongPressSuppressedTabId = "";
+                event.preventDefault();
+                event.stopPropagation();
+            }, { signal, capture: true });
             tabsContainer.addEventListener("pointerover", (event) => {
                 const pointer = event as PointerEvent;
                 if (pointer.pointerType && pointer.pointerType !== "mouse") return;
@@ -678,6 +743,10 @@ export function defineBrowserWorkspace(): void {
                 const tabId = tabEl?.dataset.id;
                 if (!tabId) return;
                 event.preventDefault();
+                // Native long-press contextmenu (Android) converges with our
+                // timer path: whichever fires first opens the one menu.
+                if (this.tabLongPressSuppressedTabId === tabId) return;
+                if (this.tabLongPressTabId === tabId) this.cancelTabLongPress();
                 this.hideTabPreview();
                 this.openTabContextMenu(tabId, (event as MouseEvent).clientX, (event as MouseEvent).clientY);
             }, { signal });
@@ -692,6 +761,7 @@ export function defineBrowserWorkspace(): void {
                 this.closeTabById(tabId);
             }, { signal });
             tabsContainer.addEventListener("dragstart", (event) => {
+                this.cancelTabLongPress();
                 this.hideTabPreview();
                 const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
                 const tabId = tabEl?.dataset.id;
@@ -736,7 +806,7 @@ export function defineBrowserWorkspace(): void {
                 this.newTab();
                 this.element<HTMLInputElement>("[data-address]").focus();
             }, { signal });
-            window.addEventListener("blur", () => { this.closeTabContextMenu(); this.closePageContextMenu(); this.hideTabPreview(); }, { signal });
+            window.addEventListener("blur", () => { this.closeTabContextMenu(); this.closePageContextMenu(); this.hideTabPreview(); this.cancelTabLongPress(true); }, { signal });
             window.addEventListener("online", () => this.network(), { signal });
             window.addEventListener("offline", () => this.network(), { signal });
             this.network();
@@ -833,7 +903,7 @@ export function defineBrowserWorkspace(): void {
                 tabId: tab.extId,
                 tab: this.extensionTabInfo(tab, index),
             });
-            this.select(tab.id);
+            this.select(tab.id, opts?.discarded ? { suppressDiscardReload: true } : undefined);
             try {
                 this.element<HTMLInputElement>("[data-newtab-address]").value = "";
             } catch {
@@ -859,7 +929,7 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
-        private select(id: string): void {
+        private select(id: string, opts?: { suppressDiscardReload?: boolean }): void {
             this.hideTabPreview();
             const previousId = this.activeId;
             if (previousId && previousId !== id) {
@@ -867,10 +937,16 @@ export function defineBrowserWorkspace(): void {
                 if (this.findOpen) this.closeFindBar();
                 this.closePageContextMenu();
                 if (this.siteInfoOpen) this.closeSiteInfo();
+                this.closeBookmarkPopover(false);
                 this.hideOmniboxSuggestions();
             }
             this.activeId = id;
             const active = this.active();
+            if (!opts?.suppressDiscardReload && previousId !== id && active?.discarded) {
+                const dest = this.sfDisplay(active) ?? active.url;
+                active.discarded = false;
+                if (dest) void this.navigate(dest, active, { skipOmnibox: true });
+            }
             for (const tab of this.tabs) {
                 if (tab.iframe) tab.iframe.hidden = tab !== active;
                 if (tab.panel) tab.panel.hidden = tab !== active;
@@ -922,7 +998,7 @@ export function defineBrowserWorkspace(): void {
                     fragment.append(divider);
                 }
                 const wrapper = document.createElement("div");
-                wrapper.className = `workspace-tab${tab.id === this.activeId ? " is-active" : ""}${tab.pinned ? " is-pinned" : ""}${tab.muted ? " is-muted" : ""}${tab.audible && !tab.muted ? " is-audible" : ""}`;
+                wrapper.className = `workspace-tab${tab.id === this.activeId ? " is-active" : ""}${tab.pinned ? " is-pinned" : ""}${tab.muted ? " is-muted" : ""}${tab.audible && !tab.muted ? " is-audible" : ""}${tab.discarded ? " is-discarded" : ""}`;
                 wrapper.dataset.id = tab.id;
                 wrapper.draggable = true;
                 if (tab.groupColor) wrapper.dataset.groupColor = tab.groupColor;
@@ -936,9 +1012,9 @@ export function defineBrowserWorkspace(): void {
                 select.dataset.id = tab.id;
                 select.id = `workspace-tab-${tab.id}`;
                 select.setAttribute("aria-label", jp
-                    ? `${tab.title}${tab.pinned ? "、固定済み" : ""}${tab.muted ? "、ミュート中" : ""}${tab.audible && !tab.muted ? "、音声再生中" : ""}${tab.loading ? "、読み込み中" : ""}${tab.failed ? "、読み込み失敗" : ""}`
-                    : `${tab.title}${tab.pinned ? ", pinned" : ""}${tab.muted ? ", muted" : ""}${tab.audible && !tab.muted ? ", playing sound" : ""}${tab.loading ? ", loading" : ""}${tab.failed ? ", failed to load" : ""}`);
-                const faviconOrigin = tab.frame ? this.faviconOriginFor(tab.url) : null;
+                    ? `${tab.title}${tab.pinned ? "、固定済み" : ""}${tab.muted ? "、ミュート中" : ""}${tab.audible && !tab.muted ? "、音声再生中" : ""}${tab.discarded ? "、破棄済み" : ""}${tab.loading ? "、読み込み中" : ""}${tab.failed ? "、読み込み失敗" : ""}`
+                    : `${tab.title}${tab.pinned ? ", pinned" : ""}${tab.muted ? ", muted" : ""}${tab.audible && !tab.muted ? ", playing sound" : ""}${tab.discarded ? ", discarded" : ""}${tab.loading ? ", loading" : ""}${tab.failed ? ", failed to load" : ""}`);
+                const faviconOrigin = this.faviconOriginFor(tab.url);
                 const faviconUrl = tab.faviconUrl ?? (faviconOrigin ? this.faviconCache.get(faviconOrigin) : undefined);
                 let icon: SVGSVGElement | HTMLImageElement;
                 if (faviconUrl && !tab.loading && !tab.failed) {
@@ -1395,6 +1471,46 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
+        private discardTab(id: string): boolean {
+            const tab = this.tabs.find((item) => item.id === id);
+            if (!tab || tab.discarded || tab.id === this.activeId || tab.panelKind || tab.blobUrl
+                || !tab.iframe || tab.url === "about:blank" || tab.url.startsWith("view-source:")) return false;
+            tab.attempt++;
+            this.clearProxyLoadTimeout(tab);
+            this.detachFrameLoadHandler(tab);
+            this.pendingExtensionTabs.delete(tab);
+            try {
+                const win = tab.iframe?.contentWindow;
+                if (win) {
+                    this.popupFrames.delete(win);
+                    try { this.extensionHost?.unregisterExtFrame?.(win); } catch {}
+                }
+            } catch {}
+            if (tab.frame) this.detachProxiedFrame(tab);
+            try {
+                tab.muteObserver?.disconnect();
+                tab.muteObserver = undefined;
+            } catch {}
+            tab.iframe?.remove();
+            tab.iframe = undefined;
+            tab.loading = false;
+            tab.failed = false;
+            tab.discarded = true;
+            const index = this.tabs.indexOf(tab);
+            this.renderTabs();
+            this.persist();
+            if (tab.extId !== undefined) {
+                this.broadcastTabsEvent({
+                    name: "updated",
+                    tabId: tab.extId,
+                    changeInfo: { discarded: true, status: "unloaded" },
+                    tab: this.extensionTabInfo(tab, index),
+                });
+            }
+            this.status(`Discarded ${tab.title}. It will reload when selected.`);
+            return true;
+        }
+
         private toggleMuteTab(id: string): void {
             const index = this.tabs.findIndex((item) => item.id === id);
             if (index < 0) return;
@@ -1588,6 +1704,14 @@ export function defineBrowserWorkspace(): void {
 
             const reloadBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-reload"]');
             if (reloadBtn) reloadBtn.disabled = !tab.iframe;
+            const discardLabel = menu.querySelector<HTMLElement>("[data-ctx-discard-label]");
+            if (discardLabel) discardLabel.textContent = jp ? "タブを破棄" : "Discard tab";
+            const discardBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-discard"]');
+            if (discardBtn) {
+                discardBtn.disabled = tab.id === this.activeId || !!tab.discarded || !!tab.panelKind
+                    || !!tab.blobUrl || !tab.iframe || tab.url === "about:blank"
+                    || tab.url.startsWith("view-source:");
+            }
             const reopenBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-reopen"]');
             if (reopenBtn) reopenBtn.disabled = this.closedTabs.length === 0;
             const closeOthersBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-close-others"]');
@@ -1615,6 +1739,16 @@ export function defineBrowserWorkspace(): void {
             this.tabMenuTargetId = "";
             const menu = this.querySelector<HTMLElement>("[data-tab-menu]");
             if (menu) menu.hidden = true;
+        }
+
+        private cancelTabLongPress(clearSuppression = false): void {
+            if (this.tabLongPressTimer) {
+                clearTimeout(this.tabLongPressTimer);
+                this.tabLongPressTimer = undefined;
+            }
+            this.tabLongPressPointerId = undefined;
+            this.tabLongPressTabId = "";
+            if (clearSuppression) this.tabLongPressSuppressedTabId = "";
         }
 
         private hideTabPreview(): void {
@@ -1902,6 +2036,9 @@ export function defineBrowserWorkspace(): void {
                 } else if (this.siteInfoOpen) {
                     event.preventDefault();
                     this.closeSiteInfo();
+                } else if (this.bookmarkPopUrl) {
+                    event.preventDefault();
+                    this.closeBookmarkPopover(true);
                 } else if (this.lensActive) {
                     event.preventDefault();
                     this.cancelLens();
@@ -2056,6 +2193,10 @@ export function defineBrowserWorkspace(): void {
                 btn.setAttribute("aria-label", label);
                 btn.title = label;
                 btn.classList.toggle("is-stopping", stopping);
+            }
+            const showReader = !!active?.readerAvailable && !active?.isReader;
+            for (const btn of Array.from(this.querySelectorAll<HTMLButtonElement>('[data-action="reader"]'))) {
+                btn.hidden = !showReader;
             }
         }
 
@@ -2236,6 +2377,7 @@ export function defineBrowserWorkspace(): void {
             const signal = this.events?.signal;
             if (!target || !signal || !this.current(signal) || !this.tabs.includes(target)) return;
             const attempt = ++target.attempt;
+            target.discarded = false;
             this.clearProxyLoadTimeout(target);
             this.detachFrameLoadHandler(target);
             const current = () => this.current(signal) && target.attempt === attempt && this.tabs.includes(target);
@@ -3138,6 +3280,7 @@ export function defineBrowserWorkspace(): void {
                     if (hostKey && this.hostZoom) tab.zoom = this.hostZoom.get(hostKey);
                     this.reconcileNav(tab, url);
                 }
+                tab.readerAvailable = this.readerHeuristic(tab.iframe.contentDocument);
                 tab.title = title;
                 tab.iframe.title = `${title} — proxied web page`;
                 if (this.active() === tab && document.activeElement !== this.element("[data-address]")) {
@@ -3992,8 +4135,16 @@ export function defineBrowserWorkspace(): void {
             if (typeof props?.muted === "boolean" && props.muted !== Boolean(found.tab.muted)) {
                 this.toggleMuteTab(found.tab.id);
             }
-            if (typeof props?.discarded === "boolean") found.tab.discarded = props.discarded;
             const rawUrl = props?.url !== undefined ? this.extensionValidateUrl(props.url) : undefined;
+            if (props?.discarded === true) {
+                this.discardTab(found.tab.id);
+            } else if (props?.discarded === false && found.tab.discarded) {
+                found.tab.discarded = false;
+                if (!rawUrl && (props?.active || this.activeId === found.tab.id)
+                    && !found.tab.iframe && !found.tab.panel && found.tab.url) {
+                    void this.navigate(this.sfDisplay(found.tab) ?? found.tab.url, found.tab, { skipOmnibox: true });
+                }
+            }
             if (props?.active) this.select(found.tab.id);
             if (rawUrl === "about:blank") {
                 found.tab.url = "about:blank";
@@ -5381,8 +5532,8 @@ export function defineBrowserWorkspace(): void {
             const tab = this.active();
             const saved = !!tab?.url && this.data.bookmarks.some((page) => page.url === tab.url);
             const bookmarkLabel = this.isJapanese()
-                ? (saved ? "このページのブックマークを削除" : "このページをブックマーク")
-                : (saved ? "Remove bookmark for this page" : "Bookmark this page");
+                ? (saved ? "ブックマークを編集" : "このページをブックマーク")
+                : (saved ? "Edit bookmark" : "Bookmark this page");
             for (const button of Array.from(this.querySelectorAll<HTMLButtonElement>('[data-action="bookmark"]'))) {
                 button.disabled = !tab?.url;
                 button.setAttribute("aria-pressed", String(saved));
@@ -5395,19 +5546,85 @@ export function defineBrowserWorkspace(): void {
             const tab = this.active();
             if (!tab?.url) return;
             const exists = this.data.bookmarks.some((page) => page.url === tab.url);
-            if (exists) this.data.bookmarks = this.data.bookmarks.filter((page) => page.url !== tab.url);
-            else {
-                if (this.data.bookmarks.length >= MAX_BOOKMARKS) {
-                    this.status(`You can save up to ${MAX_BOOKMARKS} bookmarks. Remove one first.`);
-                    return;
-                }
-                this.data.bookmarks.unshift({ url: tab.url, title: tab.title, visitedAt: Date.now() });
+            if (exists) {
+                // Chrome opens the editor instead of deleting on star click.
+                this.openBookmarkPopover(tab.url, false);
+                return;
             }
+            if (this.data.bookmarks.length >= MAX_BOOKMARKS) {
+                this.status(`You can save up to ${MAX_BOOKMARKS} bookmarks. Remove one first.`);
+                return;
+            }
+            this.data.bookmarks.unshift({ url: tab.url, title: tab.title, visitedAt: Date.now() });
             this.persist();
             this.updateBookmark();
             this.renderSavedPages();
             this.renderLibrary();
-            this.status(exists ? "Bookmark removed." : "Bookmark saved on this device.");
+            this.status("Bookmark saved on this device.");
+            this.openBookmarkPopover(tab.url, true);
+        }
+
+        private openBookmarkPopover(url: string, added: boolean): void {
+            const box = this.querySelector<HTMLElement>("[data-bookmark-pop]");
+            const entry = this.data.bookmarks.find((page) => page.url === url);
+            if (!box || !entry) return;
+            this.closeSiteInfo();
+            this.closeTabSearch();
+            this.bookmarkPopUrl = url;
+            const jp = this.isJapanese();
+            const titleEl = box.querySelector<HTMLElement>("[data-bookmark-pop-title]");
+            if (titleEl) titleEl.textContent = jp ? (added ? "ブックマークを追加しました" : "ブックマークを編集") : (added ? "Bookmark added" : "Edit bookmark");
+            const input = box.querySelector<HTMLInputElement>("[data-bookmark-name]");
+            if (input) input.value = entry.title;
+            box.hidden = false;
+            const anchor = this.querySelector<HTMLElement>('[data-action="bookmark"]')?.getBoundingClientRect();
+            if (anchor && anchor.width > 0) {
+                const width = box.offsetWidth || 300;
+                box.style.left = `${Math.max(8, Math.min((window.innerWidth || 1024) - width - 8, Math.round(anchor.right - width)))}px`;
+                box.style.top = `${Math.round(anchor.bottom + 8)}px`;
+            }
+            input?.focus();
+            try { input?.select(); } catch {}
+        }
+
+        private closeBookmarkPopover(returnFocus = true): void {
+            const wasOpen = !!this.bookmarkPopUrl;
+            this.bookmarkPopUrl = "";
+            const box = this.querySelector<HTMLElement>("[data-bookmark-pop]");
+            if (box) box.hidden = true;
+            if (returnFocus && wasOpen) {
+                const star = this.querySelector<HTMLElement>('[data-action="bookmark"]');
+                try { star?.focus({ preventScroll: true }); } catch { try { star?.focus(); } catch {} }
+            }
+        }
+
+        private saveBookmarkPopover(): void {
+            const entry = this.data.bookmarks.find((page) => page.url === this.bookmarkPopUrl);
+            if (!entry) {
+                this.closeBookmarkPopover(false);
+                return;
+            }
+            const input = this.querySelector<HTMLInputElement>("[data-bookmark-name]");
+            const name = input?.value.trim() ?? "";
+            if (name) entry.title = name;
+            this.persist();
+            this.updateBookmark();
+            this.renderSavedPages();
+            this.renderLibrary();
+            this.closeBookmarkPopover(true);
+            this.status("Bookmark updated.");
+        }
+
+        private removeBookmarkPopover(): void {
+            const url = this.bookmarkPopUrl;
+            if (!url) return;
+            this.data.bookmarks = this.data.bookmarks.filter((page) => page.url !== url);
+            this.persist();
+            this.updateBookmark();
+            this.renderSavedPages();
+            this.renderLibrary();
+            this.closeBookmarkPopover(true);
+            this.status("Bookmark removed.");
         }
 
         private applyTabZoom(tab: BrowserTab): void {
@@ -6032,6 +6249,94 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
+        private readerHeuristic(doc: Document | null | undefined): boolean {
+            try {
+                const root = doc?.querySelector("article") ?? doc?.querySelector("main") ?? doc?.body;
+                if (!root) return false;
+                let paragraphs = 0;
+                let chars = 0;
+                for (const el of Array.from(root.querySelectorAll("p"))) {
+                    const text = (el.textContent ?? "").trim();
+                    if (text.length >= 40) {
+                        paragraphs++;
+                        chars += text.length;
+                    }
+                    if (paragraphs >= 3 && chars >= 800) return true;
+                }
+                return false;
+            } catch {
+                return false;
+            }
+        }
+
+        private openReader(): void {
+            const tab = this.active();
+            if (!tab?.iframe || tab.isReader) return;
+            let doc: Document | null = null;
+            try { doc = tab.iframe.contentDocument; } catch {}
+            const root = doc?.querySelector?.("article") ?? doc?.querySelector?.("main") ?? doc?.body;
+            if (!doc || !root) {
+                this.status("Reader mode isn't available for this page.");
+                return;
+            }
+            const escapeText = (value: string) => value
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;");
+            const blocks: string[] = [];
+            let chars = 0;
+            try {
+                for (const el of Array.from(root.querySelectorAll("h1, h2, h3, h4, p, li, blockquote, pre"))) {
+                    const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+                    if (text.length < 2) continue;
+                    const tag = el.tagName.toLowerCase();
+                    const isHeading = /^h[1-4]$/.test(tag);
+                    if (!isHeading && text.length < 40) continue;
+                    if (blocks.length && blocks[blocks.length - 1] === text) continue;
+                    blocks.push(isHeading ? `<h2>${escapeText(text)}</h2>` : `<p>${escapeText(text)}</p>`);
+                    chars += text.length;
+                    if (blocks.length >= 200 || chars >= 100_000) break;
+                }
+            } catch {}
+            if (chars < 200) {
+                this.status("Reader mode isn't available for this page.");
+                return;
+            }
+            const title = (doc.title || tab.title || "Reader").trim().slice(0, 200);
+            const sourceUrl = this.sfDisplay(tab) ?? tab.url;
+            const closeStyle = "</" + "style>";
+            const docHtml = [
+                "<!doctype html><html><head><meta charset=\"utf-8\">",
+                `<title>${escapeText(title)}</title>`,
+                `<style>body{margin:0 auto;max-width:680px;padding:40px 20px 64px;background:#14171f;color:#edf2ff;font:18px/1.7 Georgia,serif}h1{font-size:28px;line-height:1.3}h2{margin-top:1.4em;font-size:22px}p{margin:1em 0}${closeStyle}</head>`,
+                `<body><h1>${escapeText(title)}</h1>`,
+                ...blocks,
+                "</" + "body></" + "html>",
+            ].join("");
+            let blobUrl: string | undefined;
+            try {
+                if (typeof URL.createObjectURL === "function") {
+                    blobUrl = URL.createObjectURL(new Blob([docHtml], { type: "text/html;charset=utf-8" }));
+                }
+            } catch {}
+            const created = this.newTab(Math.max(this.pinnedCount(), this.tabs.indexOf(tab) + 1));
+            if (!created) {
+                if (blobUrl) try { URL.revokeObjectURL(blobUrl); } catch {}
+                return;
+            }
+            const iframe = document.createElement("iframe");
+            iframe.title = `Reader: ${title}`;
+            if (blobUrl) iframe.src = blobUrl;
+            else iframe.srcdoc = docHtml;
+            created.iframe = iframe;
+            created.blobUrl = blobUrl;
+            created.isReader = true;
+            created.url = `reader:${sourceUrl}`;
+            created.title = title;
+            this.element("[data-stage]").append(iframe);
+            this.select(created.id);
+        }
+
         private viewPageSource(): void {
             const tab = this.active();
             if (!tab?.iframe?.contentDocument?.documentElement) {
@@ -6339,6 +6644,7 @@ export function defineBrowserWorkspace(): void {
             if (this.pageMenuTarget && !rawTarget.closest("[data-page-menu]")) this.closePageContextMenu();
             if (this.tabSearchOpen && !rawTarget.closest('[data-tab-search], [data-action="toggle-tab-search"]')) this.closeTabSearch();
             if (this.siteInfoOpen && !rawTarget.closest('[data-site-info], [data-action="toggle-site-info"]')) this.closeSiteInfo();
+            if (this.bookmarkPopUrl && !rawTarget.closest('[data-bookmark-pop], [data-action="bookmark"]')) this.closeBookmarkPopover(false);
             if (!target || !this.contains(target)) return;
             const menu = target.closest<HTMLDetailsElement>(".workspace-menu");
             const keepMenuOpen = target.dataset.action === "zoom-in" || target.dataset.action === "zoom-out" || target.dataset.action === "zoom-reset";
@@ -6357,6 +6663,7 @@ export function defineBrowserWorkspace(): void {
                 } else if (action === "tab-ctx-reload" && ctxTab) {
                     this.reloadTab(ctxTab);
                 } else if (action === "tab-ctx-duplicate") this.duplicateTab(ctxId);
+                else if (action === "tab-ctx-discard") this.discardTab(ctxId);
                 else if (action === "tab-ctx-pin") this.togglePinTab(ctxId);
                 else if (action === "tab-ctx-mute") this.toggleMuteTab(ctxId);
                 else if (action === "tab-ctx-group") this.setTabGroup(ctxId, target.dataset.color ?? "");
@@ -6423,6 +6730,8 @@ export function defineBrowserWorkspace(): void {
                 if (tab?.url) void this.navigate(this.sfDisplay(tab) ?? tab.url, tab, { skipOmnibox: true });
             } else if (action === "focus-address") this.element<HTMLInputElement>("[data-address]").focus();
             else if (action === "bookmark") this.toggleBookmark();
+            else if (action === "bookmark-remove") this.removeBookmarkPopover();
+            else if (action === "bookmark-pop-close") this.closeBookmarkPopover(true);
             else if (action === "open-extensions") void this.navigate("sf://extensions");
             else if (action === "extension-action") this.handleExtensionToolbarAction(target.dataset.extId ?? "");
             else if (action === "lens-start") this.startLens();
@@ -6468,6 +6777,7 @@ export function defineBrowserWorkspace(): void {
             } else if (action === "toggle-fullscreen") void this.toggleFullscreen();
             else if (action === "save-page") this.saveActivePage();
             else if (action === "print-page") this.printActiveTab();
+            else if (action === "reader") this.openReader();
             else if (action === "view-source") this.viewPageSource();
             else if (action === "toggle-tab-search") this.toggleTabSearch();
             else if (action === "close-tab-search") this.closeTabSearch();
