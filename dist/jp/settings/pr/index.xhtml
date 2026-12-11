@@ -183,7 +183,7 @@ function t(){const t=document.querySelector("[data-settings-navigation]"),e=t?.q
   var b = d.querySelector("body");
 
   function loadModules() {
-    var mods = [{"src":"../../../_astro/Loader.astro_astro_type_script_index_0_lang.D_mEnkgb.js","co":false},{"src":"../../../_astro/ClientRouter.astro_astro_type_script_index_0_lang.DI6gs2vU.js","co":false},{"src":"../../../_astro/Layout.astro_astro_type_script_index_0_lang.j3fA3Zs7.js","co":false},{"src":"../../../_astro/MobileNavigation.astro_astro_type_script_index_0_lang.DuhUX1YO.js","co":false},{"src":"../../../_astro/pr.astro_astro_type_script_index_0_lang.BB2dUvs3.js","co":false}];
+    var mods = [{"src":"../../../_astro/Loader.astro_astro_type_script_index_0_lang.CjjDIQYT.js","co":false},{"src":"../../../_astro/ClientRouter.astro_astro_type_script_index_0_lang.DI6gs2vU.js","co":false},{"src":"../../../_astro/Layout.astro_astro_type_script_index_0_lang.DFAHj17c.js","co":false},{"src":"../../../_astro/MobileNavigation.astro_astro_type_script_index_0_lang.DuhUX1YO.js","co":false},{"src":"../../../_astro/pr.astro_astro_type_script_index_0_lang.BB2dUvs3.js","co":false}];
     var remaining = mods.length;
     mods.forEach(function(m) {
       var s = d.createElementNS(ns, "script");
