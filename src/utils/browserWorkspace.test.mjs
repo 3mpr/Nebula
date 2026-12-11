@@ -22,6 +22,10 @@ const settle = async () => { for (let index = 0; index < 30; index++) await Prom
 async function fixture(initial = null, options = {}) {
     const dom = new JSDOM(markup, { url: options.url ?? "https://nebula.example/en_US/browser/", runScripts: "outside-only" });
     const { window } = dom;
+    if (options.clientFetch) {
+        window.client = { fetch: options.clientFetch };
+        window.URL.createObjectURL = () => "blob:favicon-test";
+    }
     const state = { raw: initial, navigations: [], reads: [], writes: [], frames: [], proxyLoadTimers: [], pageNormalizationCandidates: 0 };
     const nativeSetTimeout = window.setTimeout.bind(window);
     window.setTimeout = (callback, delay, ...args) => {
@@ -695,6 +699,62 @@ test("Ctrl+Tab and Ctrl+Shift+Tab cycle tabs", async () => {
         assert.equal(app.query("[data-address]").value, "https://one.example/", "Ctrl+Tab wraps to the first tab");
         app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Tab", ctrlKey: true, shiftKey: true, bubbles: true }));
         assert.equal(app.query("[data-address]").value, "https://two.example/", "Ctrl+Shift+Tab wraps back");
+    } finally { app.close(); }
+});
+
+test("tab and shortcut icons use favicons fetched through the proxy client", async () => {
+    const fetches = [];
+    const app = await fixture(null, {
+        clientFetch: async (url) => {
+            fetches.push(String(url));
+            return new Response(new Blob(["x"], { type: "image/png" }), { headers: { "content-type": "image/png" } });
+        },
+    });
+    try {
+        const tick = async () => { await settle(); await new Promise((resolve) => setTimeout(resolve, 20)); await settle(); };
+        for (let i = 0; i < 6; i++) await tick();
+        const shortcutImg = app.query(".workspace-shortcut-favicon");
+        assert.ok(shortcutImg, "shortcut tile shows the fetched favicon");
+        assert.equal(shortcutImg.getAttribute("src"), "blob:favicon-test");
+        assert.ok(fetches.some((url) => url === "https://www.google.com/favicon.ico"), "favicon fetched through the proxy client");
+
+        await app.go("https://alpha.example/article");
+        // Simulate the proxied frame load (fake frame.go never fires one).
+        const tabIframe = app.query("iframe");
+        const prefix = "/study/science/0/";
+        Object.defineProperty(tabIframe, "contentWindow", {
+            configurable: true,
+            value: {
+                location: {
+                    origin: "https://nebula.example",
+                    pathname: `${prefix}${encodeURIComponent("https://alpha.example/article")}`,
+                    href: `https://nebula.example${prefix}${encodeURIComponent("https://alpha.example/article")}`,
+                },
+            },
+        });
+        Object.defineProperty(tabIframe, "contentDocument", {
+            configurable: true,
+            value: { title: "Alpha", body: { textContent: "alpha" }, querySelectorAll: () => [] },
+        });
+        tabIframe.dispatchEvent(new app.window.Event("load"));
+        for (let i = 0; i < 6; i++) await tick();
+        const tabImg = app.query(".workspace-tab-favicon");
+        assert.ok(tabImg, "tab shows the fetched favicon");
+        assert.equal(tabImg.getAttribute("src"), "blob:favicon-test");
+        assert.ok(fetches.includes("https://alpha.example/favicon.ico"));
+    } finally { app.close(); }
+});
+
+test("tabs keep glyph icons when no favicon can be fetched", async () => {
+    const app = await fixture(null, {
+        clientFetch: async () => new Response("nope", { status: 404, headers: { "content-type": "text/plain" } }),
+    });
+    try {
+        await app.go("https://missing.example/");
+        await settle();
+        await settle();
+        assert.equal(app.query(".workspace-tab-favicon"), null);
+        assert.ok(app.query(".workspace-tab-icon"), "glyph fallback remains");
     } finally { app.close(); }
 });
 

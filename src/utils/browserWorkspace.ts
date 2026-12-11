@@ -34,6 +34,7 @@ interface BrowserTab {
     panel?: HTMLElement;
     panelKind?: "ai" | "connection";
     attempt: number;
+    faviconUrl?: string;
     loading?: boolean;
     failed?: boolean;
     pinned?: boolean;
@@ -309,6 +310,9 @@ export function defineBrowserWorkspace(): void {
         private closedTabs: Array<{ url: string; title: string; pinned?: boolean; muted?: boolean; groupColor?: TabGroupColor; zoom?: number }> = [];
         private frameKeyboardDocs = new WeakSet<Document>();
         private frameContextDocs = new WeakSet<Document>();
+        private faviconCache = new Map<string, string>();
+        private faviconPending = new Map<string, Promise<string | null>>();
+        private faviconFailed = new Set<string>();
         private pageMenuTarget?: { tabId: string; linkUrl: string | null; imageUrl: string | null; linkProxyUrl: string | null; imageProxyUrl: string | null; downloadName?: string; selectionText?: string };
         private tabMenuTargetId = "";
         private draggingTabId = "";
@@ -363,6 +367,12 @@ export function defineBrowserWorkspace(): void {
             this.extensionHost = undefined;
             this.extensionHostReady = false;
             this.pendingExtensionTabs.clear();
+            for (const blobUrl of this.faviconCache.values()) {
+                try { URL.revokeObjectURL(blobUrl); } catch {}
+            }
+            this.faviconCache.clear();
+            this.faviconPending.clear();
+            this.faviconFailed.clear();
             this.cancelLens();
             this.closeTabContextMenu();
             this.closePageContextMenu();
@@ -872,10 +882,24 @@ export function defineBrowserWorkspace(): void {
                 select.setAttribute("aria-label", jp
                     ? `${tab.title}${tab.pinned ? "、固定済み" : ""}${tab.muted ? "、ミュート中" : ""}${tab.loading ? "、読み込み中" : ""}${tab.failed ? "、読み込み失敗" : ""}`
                     : `${tab.title}${tab.pinned ? ", pinned" : ""}${tab.muted ? ", muted" : ""}${tab.loading ? ", loading" : ""}${tab.failed ? ", failed to load" : ""}`);
-                const icon = this.icon(this.tabIconPath(tab));
-                icon.classList.add("workspace-tab-icon");
-                if (tab.loading) icon.classList.add("workspace-tab-loading");
-                if (tab.failed) icon.classList.add("workspace-tab-error");
+                const faviconOrigin = tab.frame ? this.faviconOriginFor(tab.url) : null;
+                const faviconUrl = tab.faviconUrl ?? (faviconOrigin ? this.faviconCache.get(faviconOrigin) : undefined);
+                let icon: HTMLElement;
+                if (faviconUrl && !tab.loading && !tab.failed) {
+                    const img = document.createElement("img");
+                    img.className = "workspace-tab-icon workspace-tab-favicon";
+                    img.src = faviconUrl;
+                    img.alt = "";
+                    img.loading = "lazy";
+                    img.decoding = "async";
+                    icon = img;
+                } else {
+                    icon = this.icon(this.tabIconPath(tab));
+                    icon.classList.add("workspace-tab-icon");
+                    if (tab.loading) icon.classList.add("workspace-tab-loading");
+                    if (tab.failed) icon.classList.add("workspace-tab-error");
+                    if (faviconOrigin) this.ensureTabFavicon(tab);
+                }
                 const title = document.createElement("span");
                 title.className = "workspace-tab-title";
                 title.textContent = tab.title;
@@ -956,6 +980,139 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
+        private faviconOriginFor(url: string): string | null {
+            const valid = webUrl(url);
+            if (!valid) return null;
+            try {
+                const parsed = new URL(valid);
+                return parsed.origin === window.location.origin ? null : parsed.origin;
+            } catch {
+                return null;
+            }
+        }
+
+        private declaredFaviconUrls(tab: BrowserTab): string[] {
+            try {
+                const doc = tab.iframe?.contentDocument;
+                if (!doc) return [];
+                const urls: string[] = [];
+                for (const link of Array.from(doc.querySelectorAll<HTMLLinkElement>('link[rel~="icon"]')).slice(0, 3)) {
+                    const decoded = this.unproxyFrameUrl(tab, link.getAttribute("href"), doc.defaultView)
+                        ?? this.unproxyFrameUrl(tab, link.href, doc.defaultView);
+                    if (decoded) urls.push(decoded);
+                }
+                return urls;
+            } catch {
+                return [];
+            }
+        }
+
+        private async fetchFaviconBlob(url: string): Promise<string | null> {
+            const client = (window as unknown as { client?: { fetch?: (u: string) => Promise<Response> } }).client;
+            if (!client || typeof client.fetch !== "function" || typeof URL.createObjectURL !== "function") return null;
+            try {
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                const response = await Promise.race([
+                    client.fetch(url),
+                    new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 4000); }),
+                ]).finally(() => clearTimeout(timer));
+                if (!response?.ok) return null;
+                const type = response.headers?.get?.("content-type") ?? "";
+                if (type && !type.toLowerCase().startsWith("image/")) return null;
+                const blob = await response.blob();
+                if (!blob.type.startsWith("image/") || blob.size === 0 || blob.size > 200_000) return null;
+                return URL.createObjectURL(blob);
+            } catch {
+                return null;
+            }
+        }
+
+        private resolveFavicon(origin: string, declared: string[] = [], force = false): Promise<string | null> {
+            const cached = this.faviconCache.get(origin);
+            if (cached) return Promise.resolve(cached);
+            if (force) this.faviconFailed.delete(origin);
+            if (this.faviconFailed.has(origin)) return Promise.resolve(null);
+            const pending = this.faviconPending.get(origin);
+            if (pending) return pending;
+            const load = (async () => {
+                try {
+                    try { await waitForProxyController(window, 5000); } catch {}
+                    const candidates = [...new Set([
+                        ...declared.filter((candidate) => candidate.startsWith(`${origin}/`)),
+                        `${origin}/favicon.ico`,
+                        `${origin}/favicon.svg`,
+                        `${origin}/apple-touch-icon.png`,
+                    ])];
+                    for (const candidate of candidates) {
+                        const blobUrl = await this.fetchFaviconBlob(candidate);
+                        if (blobUrl) {
+                            // Bound the cache; evict the oldest origin.
+                            while (this.faviconCache.size >= 200) {
+                                const oldest = this.faviconCache.keys().next().value;
+                                if (!oldest) break;
+                                const evicted = this.faviconCache.get(oldest);
+                                this.faviconCache.delete(oldest);
+                                this.faviconFailed.delete(oldest);
+                                if (evicted) try { URL.revokeObjectURL(evicted); } catch {}
+                                for (const tab of this.tabs) {
+                                    if (tab.faviconUrl === evicted) tab.faviconUrl = undefined;
+                                }
+                            }
+                            this.faviconCache.set(origin, blobUrl);
+                            this.faviconFailed.delete(origin);
+                            return blobUrl;
+                        }
+                    }
+                    this.faviconFailed.add(origin);
+                    return null;
+                } finally {
+                    this.faviconPending.delete(origin);
+                }
+            })();
+            this.faviconPending.set(origin, load);
+            return load;
+        }
+
+        private refreshShortcutFavicons(origin: string, blobUrl: string): void {
+            for (const slot of Array.from(this.querySelectorAll<HTMLElement>(`[data-favicon-origin="${origin}"]`))) {
+                const img = document.createElement("img");
+                img.className = "workspace-shortcut-favicon";
+                img.src = blobUrl;
+                img.alt = "";
+                img.loading = "lazy";
+                img.decoding = "async";
+                slot.replaceChildren(img);
+            }
+        }
+
+        private ensureTabFavicon(tab: BrowserTab, force = false): void {
+            if (!tab.frame) return;
+            const origin = this.faviconOriginFor(tab.url);
+            if (!origin) return;
+            const cached = this.faviconCache.get(origin);
+            if (cached) {
+                tab.faviconUrl = cached;
+                return;
+            }
+            void this.resolveFavicon(origin, this.declaredFaviconUrls(tab), force).then((blobUrl) => {
+                if (!blobUrl || !this.isConnected || !this.tabs.includes(tab)) return;
+                for (const item of this.tabs) {
+                    if (this.faviconOriginFor(item.url) === origin) item.faviconUrl = blobUrl;
+                }
+                this.renderTabs();
+                this.refreshShortcutFavicons(origin, blobUrl);
+            });
+        }
+
+        private ensureShortcutFavicon(url: string): void {
+            const origin = this.faviconOriginFor(url);
+            if (!origin) return;
+            if (this.faviconCache.has(origin)) return;
+            void this.resolveFavicon(origin).then((blobUrl) => {
+                if (blobUrl && this.isConnected) this.refreshShortcutFavicons(origin, blobUrl);
+            });
+        }
+
         private updateSiteIcon(tab?: BrowserTab): void {
             const slot = this.querySelector("[data-site-icon]");
             if (!slot) return;
@@ -1003,6 +1160,22 @@ export function defineBrowserWorkspace(): void {
                 for (const ch of host) hue = (hue * 31 + ch.charCodeAt(0)) % 360;
                 icon.style.backgroundColor = `hsl(${hue} 60% 45%)`;
                 icon.style.color = "#fff";
+                const faviconOrigin = this.faviconOriginFor(page.url);
+                if (faviconOrigin) {
+                    icon.dataset.faviconOrigin = faviconOrigin;
+                    const cachedFavicon = this.faviconCache.get(faviconOrigin);
+                    if (cachedFavicon) {
+                        const img = document.createElement("img");
+                        img.className = "workspace-shortcut-favicon";
+                        img.src = cachedFavicon;
+                        img.alt = "";
+                        img.loading = "lazy";
+                        img.decoding = "async";
+                        icon.replaceChildren(img);
+                    } else {
+                        this.ensureShortcutFavicon(page.url);
+                    }
+                }
                 const label = document.createElement("span");
                 label.className = "workspace-shortcut-label";
                 label.textContent = title;
@@ -1990,6 +2163,7 @@ export function defineBrowserWorkspace(): void {
                     if (target.muted) this.applyTabMute(target);
                     if (target.zoom && target.zoom !== 100) this.applyTabZoom(target);
                     this.applyExtensionContentScripts(target);
+                    this.ensureTabFavicon(target, true);
                     if (target.extId !== undefined && target.url) {
                         try {
                             (this.extensionHost as any)?.broadcastWebNavigationEvent?.({
