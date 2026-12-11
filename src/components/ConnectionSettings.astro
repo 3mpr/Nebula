@@ -139,21 +139,21 @@ const { lang = "en_US" } = Astro.props;
         background-size: 100% 100%, 100% 100%, 100% 100%, 100% 100%, 48px 48px, 48px 48px;
     }
     .conn-heading, .conn-summary, .conn-banner, .conn-grid { max-width: 1440px; margin-inline: auto; }
-    .conn-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 20px; margin-bottom: 24px; }
+    .conn-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 20px; margin-bottom: 34px; }
     h1, h2, p { margin: 0; }
-    h1 { font-size: clamp(26px, 3vw, 36px); font-weight: 650; letter-spacing: -0.025em; line-height: 1.2; margin: 4px 0 8px; }
+    h1 { font-size: clamp(26px, 3vw, 36px); font-weight: 650; letter-spacing: -0.025em; line-height: 1.2; margin: 6px 0 12px; }
     h2 { font-size: 19px; font-weight: 600; line-height: 1.35; }
     p { font-size: 14px; line-height: 1.6; }
     small { display: block; font-size: 12px; line-height: 1.5; opacity: 0.72; }
     .conn-eyebrow { color: var(--sf-cherenkov, var(--navbar-text-color)); font-size: 12px; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; }
     .conn-pills { display: flex; flex-wrap: wrap; gap: 8px; }
-    .conn-chip { min-height: 36px; padding: 6px 12px; border: 1px solid color-mix(in srgb, var(--sf-cherenkov, var(--navbar-text-color)) 24%, var(--border-color)); border-radius: 999px; background: color-mix(in srgb, var(--input-background-color) 80%, transparent); backdrop-filter: blur(10px); color: var(--input-text-color); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .conn-chip { min-height: 42px; padding: 9px 16px; border: 1px solid color-mix(in srgb, var(--sf-cherenkov, var(--navbar-text-color)) 24%, var(--border-color)); border-radius: 999px; background: color-mix(in srgb, var(--input-background-color) 80%, transparent); backdrop-filter: blur(10px); color: var(--input-text-color); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
     .conn-chip:hover { border-color: var(--sf-cherenkov, var(--navbar-text-color)); color: var(--sf-cherenkov, var(--navbar-text-color)); }
-    .conn-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; margin-bottom: 16px; }
-    .conn-stat { padding: 14px 18px; border: 1px solid color-mix(in srgb, var(--sf-cherenkov, var(--navbar-text-color)) 24%, var(--border-color)); border-radius: 16px; background: color-mix(in srgb, var(--background-lighter) 82%, transparent); backdrop-filter: blur(12px); box-shadow: inset 0 1px 0 rgb(255 255 255 / 7%); display: grid; gap: 4px; }
-    .conn-stat-label { font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; opacity: 0.72; }
-    .conn-stat strong { font-size: 14px; overflow-wrap: anywhere; }
-    .conn-banner { margin-bottom: 20px; padding: 12px 16px; border: 1px solid color-mix(in srgb, var(--sf-cherenkov, var(--navbar-text-color)) 24%, var(--border-color)); border-radius: 14px; background: color-mix(in srgb, var(--input-background-color) 82%, transparent); backdrop-filter: blur(10px); font-size: 13px; }
+    .conn-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 16px; margin-bottom: 26px; }
+    .conn-stat { padding: 22px 24px; border: 1px solid color-mix(in srgb, var(--sf-cherenkov, var(--navbar-text-color)) 24%, var(--border-color)); border-radius: 16px; background: color-mix(in srgb, var(--background-lighter) 82%, transparent); backdrop-filter: blur(12px); box-shadow: inset 0 1px 0 rgb(255 255 255 / 7%); display: grid; gap: 7px; align-content: center; }
+    .conn-stat-label { font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; opacity: 0.72; }
+    .conn-stat strong { font-size: 16px; line-height: 1.35; overflow-wrap: anywhere; }
+    .conn-banner { margin-bottom: 28px; padding: 17px 22px; border: 1px solid color-mix(in srgb, var(--sf-cherenkov, var(--navbar-text-color)) 24%, var(--border-color)); border-radius: 14px; background: color-mix(in srgb, var(--input-background-color) 82%, transparent); backdrop-filter: blur(10px); font-size: 14px; line-height: 1.5; }
     .conn-banner[data-state="success"] { border-color: color-mix(in srgb, #22c55e 55%, var(--border-color)); }
     .conn-banner[data-state="error"] { border-color: color-mix(in srgb, #ef4444 65%, var(--border-color)); }
     .conn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 20px; align-items: start; }
@@ -181,7 +181,7 @@ const { lang = "en_US" } = Astro.props;
     @media (max-width: 600px) {
         .conn-panel { padding: 16px 14px max(28px, env(safe-area-inset-bottom)); -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; }
         .conn-heading { gap: 14px; margin-bottom: 18px; }
-        .conn-chip { min-height: 38px; padding: 6px 14px; }
+        .conn-chip { min-height: 44px; padding: 10px 16px; }
         .conn-summary { grid-template-columns: 1fr; gap: 10px; }
         .conn-grid { grid-template-columns: 1fr; gap: 14px; }
         .conn-card { padding: 16px; border-radius: 16px; }
