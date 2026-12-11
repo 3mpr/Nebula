@@ -69,6 +69,7 @@ export interface ExtensionHostCallbacks {
     queryTabGroups?(info: any): Promise<any[]>;
     getTabGroup?(id: number): Promise<any>;
     updateTabGroup?(id: number, props: any): Promise<any>;
+    moveTabGroup?(id: number, props: any): Promise<any>;
     showNotification?(
         extId: string,
         details: { id: string; title: string; message: string; iconUrl?: string }
@@ -125,7 +126,7 @@ interface ExtActionState {
 interface RegisteredExtFrame {
     extId: string;
     win: any;
-    kind: "tab" | "popup" | "options";
+    kind: "tab" | "popup" | "options" | "sidePanel";
     tabId?: number;
     post?: (msg: any) => void;
 }
@@ -445,7 +446,9 @@ export class ExtensionHost {
         this.sessionStarted.delete(extId);
         this.contextMenus.delete(extId);
         this.notifications.delete(extId);
-        this.sidePanelOptions.delete(extId);
+        for (const key of Array.from(this.sidePanelOptions.keys())) {
+            if (key === extId || key.startsWith(`${extId}:`)) this.sidePanelOptions.delete(key);
+        }
         this.sidePanelBehavior.delete(extId);
         for (const [win, frame] of Array.from(this.extFrames.entries())) {
             if (frame.extId === extId) this.extFrames.delete(win);
@@ -658,17 +661,17 @@ export class ExtensionHost {
     registerExtFrame(
         extId: string,
         win: any,
-        kind?: "tab" | "popup" | "options" | { kind?: string; tabId?: number },
+        kind?: "tab" | "popup" | "options" | "sidePanel" | { kind?: string; tabId?: number },
         tabId?: number
     ): void {
         if (!extId || !win) return;
-        let frameKind: "tab" | "popup" | "options" = "tab";
+        let frameKind: "tab" | "popup" | "options" | "sidePanel" = "tab";
         let resolvedTabId = tabId;
         if (kind && typeof kind === "object") {
             frameKind =
-                kind.kind === "popup" || kind.kind === "options" ? kind.kind : "tab";
+                kind.kind === "popup" || kind.kind === "options" || kind.kind === "sidePanel" ? kind.kind : "tab";
             if (resolvedTabId === undefined) resolvedTabId = kind.tabId;
-        } else if (kind === "popup" || kind === "options" || kind === "tab") {
+        } else if (kind === "popup" || kind === "options" || kind === "tab" || kind === "sidePanel") {
             frameKind = kind;
         }
         const post =
@@ -688,7 +691,7 @@ export class ExtensionHost {
     registerFrame(
         extId: string,
         frame: any,
-        opts?: { kind?: "tab" | "popup" | "options"; tabId?: number }
+        opts?: { kind?: "tab" | "popup" | "options" | "sidePanel"; tabId?: number }
     ): void {
         this.registerExtFrame(extId, frame, opts?.kind ?? "tab", opts?.tabId);
     }
@@ -2884,6 +2887,27 @@ export class ExtensionHost {
         }
     }
 
+    /** Fan a tabGroups lifecycle event out to background contexts and frames. */
+    broadcastTabGroupsEvent(payload: { name: string; group: any }): void {
+        if (!payload || typeof payload.name !== "string" || !payload.group || typeof payload.group !== "object") return;
+        for (const extId of Array.from(this.workers.keys())) {
+            const ext = this.extensions.get(extId);
+            if (ext && !ext.enabled) continue;
+            const handle = this.workers.get(extId);
+            if (!handle) continue;
+            const envelope = {
+                ns: EXT_MESSAGE_NS,
+                extId,
+                kind: "tab-groups-event",
+                payload: { name: payload.name, group: { ...payload.group }, groupId: payload.group.id }
+            };
+            this.postToBackgroundHandle(handle, envelope);
+            for (const frame of this.extFrames.values()) {
+                if (frame.extId === extId) this.postToExtFrame(frame, envelope);
+            }
+        }
+    }
+
     private ensureActionState(extId: string): ExtActionState {
         let state = this.actionStates.get(extId);
         if (!state) {
@@ -2988,6 +3012,18 @@ export class ExtensionHost {
         if (!extId || this.disposed) return false;
         const ext = this.extensions.get(extId);
         if (ext && !ext.enabled) return false;
+        const clickTabId = tabInfo && typeof tabInfo === "object" && Number.isFinite(Number(tabInfo.id))
+            ? Number(tabInfo.id)
+            : undefined;
+        const panelFx = this.extensionSidePanelFor(extId, clickTabId);
+        if (panelFx?.path && panelFx.enabled && this.extensionSidePanelOpenOnActionClick(extId)) {
+            try {
+                this.callbacks.openSidePanel?.(extId, clickTabId);
+                return true;
+            } catch {
+                return false;
+            }
+        }
         let handle = this.workers.get(extId);
         if (!handle) handle = await this.ensureWorker(extId);
         if (!handle) return false;
@@ -3264,9 +3300,31 @@ export class ExtensionHost {
                     reply(result);
                     return;
                 }
-                case "move":
-                    reply({ error: "chrome.tabGroups.move is not supported in Superfission" });
+                case "move": {
+                    const id = numId(m.groupId ?? payload.groupId ?? payload.id ?? m.id);
+                    if (!Number.isFinite(id)) {
+                        reply({ error: "Missing tab group id for tabGroups.move" });
+                        return;
+                    }
+                    const props: any =
+                        payload.moveProperties ??
+                        payload.props ??
+                        payload.properties ??
+                        payload.move ??
+                        payloadRaw ??
+                        {};
+                    if (typeof this.callbacks.moveTabGroup !== "function") {
+                        reply({ error: `No tab group with id: ${id}.` });
+                        return;
+                    }
+                    const result = await this.callbacks.moveTabGroup(id, props ?? {});
+                    if (!result) {
+                        reply({ error: `No tab group with id: ${id}.` });
+                        return;
+                    }
+                    reply(result);
                     return;
+                }
                 default:
                     reply({ error: `Unknown tabGroups operation: ${subAction}` });
                     return;
@@ -4104,6 +4162,28 @@ export class ExtensionHost {
         }
     }
 
+    private sidePanelOptionsKey(extId: string, tabId?: number): string {
+        return tabId === undefined ? extId : `${extId}:${tabId}`;
+    }
+
+    /** Effective side-panel options for an extension/tab; null when missing/disabled. */
+    extensionSidePanelFor(extId: string, tabId?: number): { path: string | null; enabled: boolean } | null {
+        const ext = extId ? this.extensions.get(extId) : undefined;
+        if (!ext?.enabled) return null;
+        const perTab = tabId !== undefined
+            ? this.sidePanelOptions.get(this.sidePanelOptionsKey(extId, tabId))
+            : undefined;
+        const global = this.sidePanelOptions.get(extId) ?? {};
+        const enabled = perTab?.enabled ?? global.enabled ?? true;
+        const manifestPanel = asRecord((ext.manifest as AnyRecord).side_panel);
+        const path = firstString(perTab?.path, global.path, manifestPanel.default_path) || null;
+        return { path, enabled: Boolean(enabled) };
+    }
+
+    extensionSidePanelOpenOnActionClick(extId: string): boolean {
+        return this.sidePanelBehavior.get(extId)?.openPanelOnActionClick === true;
+    }
+
     private async routeSidePanel(
         extId: string,
         subAction: string,
@@ -4119,17 +4199,21 @@ export class ExtensionHost {
         const options = asRecord(payload.options ?? payload.behavior ?? payload.details ?? payload);
         switch (op) {
             case "setoptions": {
-                const prev = this.sidePanelOptions.get(extId) ?? {};
-                this.sidePanelOptions.set(extId, { ...prev, ...options });
+                const tabIdRaw = options.tabId;
+                const tabId = tabIdRaw === undefined || tabIdRaw === null ? undefined : Number(tabIdRaw);
+                const key = this.sidePanelOptionsKey(extId, tabId !== undefined && Number.isFinite(tabId) ? tabId : undefined);
+                const prev = this.sidePanelOptions.get(key) ?? {};
+                this.sidePanelOptions.set(key, { ...prev, ...options });
                 reply({ ok: true });
                 return;
             }
             case "getoptions": {
-                const manifestPanel = asRecord((ext.manifest as AnyRecord).side_panel);
-                const saved = this.sidePanelOptions.get(extId) ?? {};
+                const tabIdRaw = options.tabId ?? payload.tabId;
+                const tabId = tabIdRaw === undefined || tabIdRaw === null ? undefined : Number(tabIdRaw);
+                const fx = this.extensionSidePanelFor(extId, tabId !== undefined && Number.isFinite(tabId) ? tabId : undefined);
                 reply({
-                    path: saved.path ?? firstString(manifestPanel.default_path),
-                    enabled: saved.enabled ?? true
+                    path: fx?.path ?? "",
+                    enabled: fx?.enabled ?? true
                 });
                 return;
             }
@@ -4145,11 +4229,27 @@ export class ExtensionHost {
                 return;
             }
             case "open": {
-                const tabId = Number(options.tabId ?? payload.tabId);
+                const tabIdRaw = options.tabId ?? payload.tabId;
+                const tabId = tabIdRaw === undefined || tabIdRaw === null ? undefined : Number(tabIdRaw);
+                if (tabIdRaw !== undefined && tabIdRaw !== null && !Number.isFinite(tabId)) {
+                    reply({ error: "sidePanel.open: tabId must be a number" });
+                    return;
+                }
+                const fx = this.extensionSidePanelFor(extId, tabId);
+                if (!fx?.path || !fx.enabled) {
+                    reply({ error: "sidePanel.open: no side panel is available for this tab" });
+                    return;
+                }
+                if (typeof this.callbacks.openSidePanel !== "function") {
+                    reply({ error: "sidePanel is not available in this window" });
+                    return;
+                }
                 try {
-                    this.callbacks.openSidePanel?.(extId, Number.isFinite(tabId) ? tabId : undefined);
-                } catch {}
-                reply({ ok: true });
+                    this.callbacks.openSidePanel(extId, tabId);
+                    reply({ ok: true });
+                } catch (error) {
+                    reply({ error: errorText(error) });
+                }
                 return;
             }
             default:

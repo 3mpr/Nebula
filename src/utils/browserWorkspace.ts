@@ -3,10 +3,10 @@ import { defaultStore } from "./storage";
 import { SearchEngines, SettingsVals } from "./values";
 import { ensureControllerWorkerRouteReady, waitForProxyController } from "./proxyContext-ready";
 import {
-    BOOKMARKS_BAR_FOLDER, MAX_BOOKMARKS, MAX_HISTORY, MAX_TABS, OTHER_BOOKMARKS_FOLDER,
-    bookmarkFolder, bookmarkFolderNames, readBrowserData, resolveAddress, sanitizeBookmarkFolder,
+    BOOKMARKS_BAR_FOLDER, MAX_BOOKMARKS, MAX_HISTORY, MAX_READING_LIST, MAX_TABS, OTHER_BOOKMARKS_FOLDER,
+    bookmarkFolder, bookmarkFolderNames, readBrowserData, readingPages, resolveAddress, sanitizeBookmarkFolder,
     savedPages, webUrl,
-    type BrowserData, type SavedPage,
+    type BrowserData, type ReadingPage, type SavedPage,
 } from "./browserData";
 import { spaceGamesUrl } from "./space-origin";
 import {
@@ -49,6 +49,7 @@ interface BrowserTab {
     navStack?: string[];
     navIndex?: number;
     readerAvailable?: boolean;
+    readingMinutes?: number;
     isReader?: boolean;
     groupColor?: TabGroupColor;
     groupName?: string;
@@ -167,6 +168,11 @@ interface ExtensionTabGroupUpdateProps {
     collapsed?: boolean;
 }
 
+interface ExtensionTabGroupMoveProps {
+    index?: number;
+    windowId?: number;
+}
+
 interface ExtensionTabUpdateProps {
     url?: string;
     active?: boolean;
@@ -198,9 +204,12 @@ interface ExtensionHostLike {
     executeInTab?(tabId: number, code: string, frameId?: number): Promise<unknown>;
     insertCssInTab?(tabId: number, css: string[], frameId?: number, origin?: string): Promise<void>;
     removeCssInTab?(tabId: number, css: string[], frameId?: number): Promise<void>;
-    registerExtFrame?(extId: string, win: Window, kind: "tab" | "popup" | "options", tabId?: number): void;
+    registerExtFrame?(extId: string, win: Window, kind: "tab" | "popup" | "options" | "sidePanel", tabId?: number): void;
     unregisterExtFrame?(win: Window): void;
+    extensionSidePanelFor?(extId: string, tabId?: number): { path?: string | null; enabled?: boolean } | null;
+    extensionSidePanelOpenOnActionClick?(extId: string): boolean;
     broadcastTabsEvent?(payload: Record<string, unknown>): void;
+    broadcastTabGroupsEvent?(payload: Record<string, unknown>): void;
     dispatchActionClicked?(extId: string, tabInfo?: ChromeTabLike): Promise<boolean> | void;
     extensionActionPopupFor?(extId: string, tabId?: number): string | undefined | null;
     reload?(extId?: string): Promise<void>;
@@ -275,6 +284,10 @@ const SITE_GLYPHS: Array<[string, string]> = [
 const STORAGE_KEY = "browserWorkspace";
 const HOST_ZOOM_KEY = "browserWorkspaceZoom";
 const CUSTOM_SHORTCUTS_KEY = "superfission-custom-shortcuts";
+const READING_LIST_KEY = "superfission-reading-list";
+const SPLIT_RATIO_KEY = "superfission-split-ratio";
+const SPLIT_MIN_RATIO = 0.2;
+const SPLIT_MAX_RATIO = 0.8;
 const MAX_HOST_ZOOM = 100;
 const DEFAULT_SHORTCUTS = [
     { title: "Google", url: "https://www.google.com/" },
@@ -323,7 +336,8 @@ export function defineBrowserWorkspace(): void {
         private activeId = "";
         private data: BrowserData = readBrowserData(null);
         private restorable: SavedPage[] = [];
-        private library: "bookmarks" | "history" | "downloads" = "bookmarks";
+        private library: "bookmarks" | "history" | "downloads" | "reading" = "bookmarks";
+        private readingList: ReadingPage[] = [];
         private downloads: DownloadItem[] = [];
         private lastProxiedDownload?: { key: string; at: number };
         private findOpen = false;
@@ -339,6 +353,7 @@ export function defineBrowserWorkspace(): void {
         private libraryFolder = "";
         private tabPreviewTimer?: ReturnType<typeof setTimeout>;
         private tabPreviewTabId = "";
+        private tabPreviewGroupKey = "";
         private tabLongPressTimer?: ReturnType<typeof setTimeout>;
         private tabLongPressPointerId?: number;
         private tabLongPressTabId = "";
@@ -366,6 +381,14 @@ export function defineBrowserWorkspace(): void {
         private verticalTabs = false;
         private verticalRailCollapsed = false;
         private closedTabs: Array<{ url: string; title: string; pinned?: boolean; muted?: boolean; groupColor?: TabGroupColor; groupName?: string; zoom?: number }> = [];
+        private cloakActive = false;
+        private cloakSavedTitle = "";
+        private cloakSavedIconHref: string | null = null;
+        private cloakCreatedIcon = false;
+        private splitSecondaryId = "";
+        private splitRatio = 0.5;
+        private splitDragging = false;
+        private splitPointerId: number | null = null;
         private collapsedTabGroups = new Set<string>();
         private tabGroupIds = new Map<string, number>();
         private nextTabGroupId = 1;
@@ -392,6 +415,12 @@ export function defineBrowserWorkspace(): void {
         // Popup/embedded-options windows (srcdoc, origin "null") routed by
         // workspace-local registration before the tab-frame check.
         private popupFrames = new Map<Window, string>();
+        private extensionSidePanel?: HTMLElement;
+        private extensionSidePanelExtId = "";
+        private extensionSidePanelTabId?: number;
+        private extensionSidePanelPath = "";
+        private extensionSidePanelGeneration = 0;
+        private sidePanelFrames = new Map<Window, string>();
         // chrome.tabs.sendMessage: envelopes posted into tab frames whose
         // content-script replies are correlated here before host routing.
         private pendingTabMessages = new Map<string, { resolve: (value: unknown) => void; reject: (err: Error) => void; sourceWin: Window; timer: ReturnType<typeof setTimeout> }>();
@@ -457,6 +486,9 @@ export function defineBrowserWorkspace(): void {
             } catch {
                 // Popup teardown is best-effort; tabs are disposed below regardless.
             }
+            try {
+                this.closeExtensionSidePanel();
+            } catch {}
             for (const tab of this.tabs) this.dispose(tab);
             try { this.aiPanelElement?.remove(); } catch {}
             this.aiPanelElement = undefined;
@@ -538,6 +570,17 @@ export function defineBrowserWorkspace(): void {
             } catch {
                 this.customShortcuts = [];
             }
+            try {
+                const rawReading = localStorage.getItem(READING_LIST_KEY);
+                this.readingList = readingPages(rawReading ? JSON.parse(rawReading) : []);
+            } catch {
+                this.readingList = [];
+            }
+            this.updateReadingListBadge();
+            try {
+                const rawRatio = Number(localStorage.getItem(SPLIT_RATIO_KEY));
+                if (Number.isFinite(rawRatio) && rawRatio > 0) this.splitRatio = this.clampSplitRatio(rawRatio);
+            } catch {}
             this.applyVerticalTabs(this.verticalTabs, false);
             this.newTab();
             this.renderSavedPages();
@@ -777,6 +820,44 @@ export function defineBrowserWorkspace(): void {
                     this.lensPointerId = null;
                 }, { signal });
             }
+            const splitDivider = this.querySelector<HTMLElement>("[data-split-divider]");
+            if (splitDivider) {
+                splitDivider.addEventListener("pointerdown", (event) => {
+                    const pointer = event as PointerEvent;
+                    if (pointer.button !== 0 || pointer.isPrimary === false) return;
+                    if ((pointer.target as HTMLElement | null)?.closest?.('[data-action="close-split"]')) return;
+                    pointer.preventDefault();
+                    this.splitDragging = true;
+                    this.splitPointerId = pointer.pointerId;
+                    try { splitDivider.setPointerCapture?.(pointer.pointerId); } catch {}
+                    splitDivider.classList.add("is-dragging");
+                }, { signal });
+                splitDivider.addEventListener("pointermove", (event) => {
+                    const pointer = event as PointerEvent;
+                    if (!this.splitDragging || this.splitPointerId !== pointer.pointerId) return;
+                    const sBox = this.element("[data-stage]").getBoundingClientRect();
+                    if (sBox.width <= 0) return;
+                    this.splitRatio = this.clampSplitRatio((pointer.clientX - sBox.left) / sBox.width);
+                    this.applySplitLayout();
+                }, { signal });
+                const endSplitDrag = (event: Event) => {
+                    if (this.splitPointerId !== (event as PointerEvent).pointerId) return;
+                    this.splitDragging = false;
+                    this.splitPointerId = null;
+                    splitDivider.classList.remove("is-dragging");
+                    this.saveSplitRatio();
+                };
+                splitDivider.addEventListener("pointerup", endSplitDrag, { signal });
+                splitDivider.addEventListener("pointercancel", endSplitDrag, { signal });
+                splitDivider.addEventListener("keydown", (event) => {
+                    const keyEvent = event as KeyboardEvent;
+                    if (keyEvent.key !== "ArrowLeft" && keyEvent.key !== "ArrowRight") return;
+                    keyEvent.preventDefault();
+                    this.splitRatio = this.clampSplitRatio(this.splitRatio + (keyEvent.key === "ArrowRight" ? 0.02 : -0.02));
+                    this.applySplitLayout();
+                    this.saveSplitRatio();
+                }, { signal });
+            }
             this.querySelector<HTMLFormElement>("[data-lens-form]")?.addEventListener("submit", (event) => {
                 event.preventDefault();
                 const input = this.querySelector<HTMLInputElement>("[data-lens-prompt]");
@@ -853,12 +934,24 @@ export function defineBrowserWorkspace(): void {
             tabsContainer.addEventListener("pointerover", (event) => {
                 const pointer = event as PointerEvent;
                 if (pointer.pointerType && pointer.pointerType !== "mouse") return;
+                const chipEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab-group-chip");
+                if (chipEl?.dataset.groupKey) {
+                    if (chipEl.dataset.groupKey !== this.tabPreviewGroupKey) this.scheduleGroupPreview(chipEl.dataset.groupKey);
+                    return;
+                }
                 const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
                 const tabId = tabEl?.dataset.id;
                 if (!tabId || tabId === this.tabPreviewTabId) return;
                 this.scheduleTabPreview(tabId);
             }, { signal });
             tabsContainer.addEventListener("pointerout", (event) => {
+                const chipEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab-group-chip");
+                if (chipEl?.dataset.groupKey && chipEl.dataset.groupKey === this.tabPreviewGroupKey) {
+                    const related = (event as PointerEvent).relatedTarget as HTMLElement | null;
+                    if (related && chipEl.contains(related)) return;
+                    this.hideTabPreview();
+                    return;
+                }
                 const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
                 if (!tabEl || tabEl.dataset.id !== this.tabPreviewTabId) return;
                 const related = (event as PointerEvent).relatedTarget as HTMLElement | null;
@@ -1016,11 +1109,125 @@ export function defineBrowserWorkspace(): void {
             return this.tabs.find((tab) => tab.id === this.activeId);
         }
 
+        private splitSecondaryTab(): BrowserTab | undefined {
+            const tab = this.tabs.find((item) => item.id === this.splitSecondaryId);
+            return tab && tab.id !== this.activeId && !!tab.iframe && !tab.panelKind && !tab.discarded ? tab : undefined;
+        }
+
+        private clampSplitRatio(value: number): number {
+            return Math.min(SPLIT_MAX_RATIO, Math.max(SPLIT_MIN_RATIO, value));
+        }
+
+        private saveSplitRatio(): void {
+            try { localStorage.setItem(SPLIT_RATIO_KEY, String(this.splitRatio)); } catch {}
+        }
+
+        private applySplitLayout(): void {
+            const stage = this.element("[data-stage]");
+            const divider = this.querySelector<HTMLElement>("[data-split-divider]");
+            const active = this.active();
+            const secondary = this.splitSecondaryTab();
+            const valid = !!active && !!secondary && !!active.iframe && !active.panelKind;
+            if (!valid && this.splitSecondaryId) this.splitSecondaryId = "";
+            stage.classList.toggle("is-split", valid);
+            if (divider) {
+                divider.hidden = !valid;
+                divider.setAttribute("aria-valuenow", String(Math.round(this.splitRatio * 100)));
+                divider.setAttribute("aria-valuetext", `${Math.round(this.splitRatio * 100)}% / ${Math.round((1 - this.splitRatio) * 100)}%`);
+                divider.classList.toggle("is-dragging", this.splitDragging);
+            }
+            for (const tab of this.tabs) {
+                const el = tab.iframe ?? tab.panel;
+                if (el) {
+                    el.style.order = "";
+                    el.style.flexBasis = "";
+                }
+            }
+            if (!valid || !active?.iframe || !secondary?.iframe) return;
+            active.iframe.style.order = "1";
+            active.iframe.style.flexBasis = `calc(${this.splitRatio * 100}% - 4px)`;
+            secondary.iframe.style.order = "3";
+            secondary.iframe.style.flexBasis = `calc(${(1 - this.splitRatio) * 100}% - 4px)`;
+        }
+
+        private openSplit(id: string): void {
+            const target = this.tabs.find((tab) => tab.id === id);
+            const active = this.active();
+            if (!target || !active || target.id === active.id) return;
+            const jp = this.isJapanese();
+            if (!target.iframe || target.panelKind || target.discarded || !active.iframe || active.panelKind || active.discarded) {
+                this.status(jp ? "分割ビューにはウェブページのタブが2つ必要です。" : "Split view needs two web page tabs.");
+                return;
+            }
+            if (window.innerWidth > 0 && window.innerWidth <= 720) {
+                this.status(jp ? "分割ビューは小さい画面では利用できません。" : "Split view isn't available on small screens.");
+                return;
+            }
+            if (this.lensActive) this.cancelLens();
+            this.setLensDocked(false);
+            this.closeExtensionSidePanel();
+            if (this.findOpen) this.closeFindBar();
+            this.splitSecondaryId = id;
+            active.thumbnailKey = undefined;
+            target.thumbnailKey = undefined;
+            this.select(this.activeId);
+            this.status(jp ? `分割ビュー: ${active.title} / ${target.title}` : `Split view: ${active.title} / ${target.title}`);
+        }
+
+        private closeSplit(): void {
+            if (!this.splitSecondaryId) return;
+            this.splitSecondaryId = "";
+            this.select(this.activeId);
+            this.status(this.isJapanese() ? "分割ビューを閉じました。" : "Closed split view.");
+        }
+
+        private toggleSplitTab(id: string): void {
+            const secondary = this.splitSecondaryTab();
+            const active = this.active();
+            if (secondary && (id === secondary.id || (active && id === active.id))) this.closeSplit();
+            else this.openSplit(id);
+        }
+
         private broadcastTabsEvent(payload: Record<string, unknown>): void {
             try {
                 this.extensionHost?.broadcastTabsEvent?.(payload);
             } catch {
                 // Tabs-event fan-out is best-effort; browsing continues.
+            }
+        }
+
+        private broadcastTabGroupsEvent(payload: Record<string, unknown>): void {
+            try {
+                this.extensionHost?.broadcastTabGroupsEvent?.(payload);
+            } catch {
+                // TabGroups-event fan-out is best-effort; browsing continues.
+            }
+        }
+
+        // Snapshot/diff emitter for chrome.tabGroups lifecycle events. Group
+        // objects are compared by ext id; membership-only changes (joining an
+        // existing group) produce no event, matching Chrome.
+        private tabGroupEventSuppression = 0;
+
+        private captureTabGroupStates(): Map<number, ChromeTabGroupLike> {
+            const states = new Map<number, ChromeTabGroupLike>();
+            for (const group of this.extensionTabGroups()) states.set(group.id, { ...group });
+            return states;
+        }
+
+        private emitTabGroupDiff(before: Map<number, ChromeTabGroupLike>): void {
+            if (this.tabGroupEventSuppression > 0) return;
+            const after = this.captureTabGroupStates();
+            for (const [id, group] of after) {
+                const prior = before.get(id);
+                if (!prior) {
+                    this.broadcastTabGroupsEvent({ name: "created", group: { ...group } });
+                } else if (prior.title !== group.title || prior.color !== group.color || prior.collapsed !== group.collapsed) {
+                    this.broadcastTabGroupsEvent({ name: "updated", group: { ...group } });
+                }
+            }
+            for (const [id, group] of before) {
+                if (!after.has(id)) this.broadcastTabGroupsEvent({ name: "removed", group: { ...group } });
             }
         }
 
@@ -1059,6 +1266,7 @@ export function defineBrowserWorkspace(): void {
                 zoomSeeded: opts?.zoom !== undefined,
                 discarded: opts?.discarded ?? false,
             };
+            const groupBefore = opts?.groupColor ? this.captureTabGroupStates() : undefined;
             const pinnedBoundary = this.pinnedCount();
             let index: number;
             if (typeof insertIndex === "number" && Number.isFinite(insertIndex)) {
@@ -1077,6 +1285,7 @@ export function defineBrowserWorkspace(): void {
                 tabId: tab.extId,
                 tab: this.extensionTabInfo(tab, index),
             });
+            if (groupBefore) this.emitTabGroupDiff(groupBefore);
             this.select(tab.id, opts?.discarded ? { suppressDiscardReload: true } : undefined);
             try {
                 this.element<HTMLInputElement>("[data-newtab-address]").value = "";
@@ -1106,9 +1315,21 @@ export function defineBrowserWorkspace(): void {
         private select(id: string, opts?: { suppressDiscardReload?: boolean }): void {
             this.hideTabPreview();
             const previousId = this.activeId;
+            const previousTab = previousId ? this.tabs.find((tab) => tab.id === previousId) : undefined;
+            const splitSecondary = this.splitSecondaryTab();
+            let swapped = false;
+            if (splitSecondary && id === splitSecondary.id && previousTab && previousTab.id !== id) {
+                // Clicking the secondary pane's tab swaps the panes.
+                this.splitSecondaryId = previousId;
+                previousTab.thumbnailKey = undefined;
+                splitSecondary.thumbnailKey = undefined;
+                swapped = true;
+            } else if (splitSecondary && id !== this.activeId) {
+                this.splitSecondaryId = "";
+            }
             if (previousId && previousId !== id) {
                 const leaving = this.tabs.find((tab) => tab.id === previousId);
-                if (leaving) void this.captureTabThumbnail(leaving, { force: true });
+                if (leaving && !swapped) void this.captureTabThumbnail(leaving, { force: true });
                 if (this.lensActive) this.cancelLens();
                 if (this.findOpen) this.closeFindBar();
                 this.closePageContextMenu();
@@ -1124,15 +1345,22 @@ export function defineBrowserWorkspace(): void {
             // Activating a member of a collapsed group expands it (Chrome).
             if (active) {
                 const key = this.tabGroupKey(active);
-                if (key && this.collapsedTabGroups.delete(key)) this.saveCollapsedTabGroups();
+                if (key && this.collapsedTabGroups.has(key)) {
+                    const groupBefore = this.captureTabGroupStates();
+                    this.collapsedTabGroups.delete(key);
+                    this.saveCollapsedTabGroups();
+                    this.emitTabGroupDiff(groupBefore);
+                }
             }
             if (!opts?.suppressDiscardReload && previousId !== id && active?.discarded) {
                 const dest = this.sfDisplay(active) ?? active.url;
                 active.discarded = false;
                 if (dest) void this.navigate(dest, active, { skipOmnibox: true });
             }
+            this.applySplitLayout();
+            const visibleSecondary = this.splitSecondaryTab();
             for (const tab of this.tabs) {
-                if (tab.iframe) tab.iframe.hidden = tab !== active;
+                if (tab.iframe) tab.iframe.hidden = !(tab === active || tab === visibleSecondary);
                 if (tab.panel) tab.panel.hidden = tab !== active;
             }
             if (active) void this.captureTabThumbnail(active);
@@ -1142,6 +1370,7 @@ export function defineBrowserWorkspace(): void {
             } else {
                 this.syncLensDockVisibility(active);
             }
+            this.syncExtensionSidePanelVisibility(active);
             this.element("[data-empty]").hidden = !!active?.iframe || !!active?.panel;
             this.element<HTMLInputElement>("[data-address]").value = active ? (this.sfDisplay(active) ?? active.url) : "";
             this.syncLoadError();
@@ -1230,7 +1459,7 @@ export function defineBrowserWorkspace(): void {
                 }
                 if (groupCollapsed) continue;
                 const wrapper = document.createElement("div");
-                wrapper.className = `workspace-tab${tab.id === this.activeId ? " is-active" : ""}${tab.pinned ? " is-pinned" : ""}${tab.muted ? " is-muted" : ""}${tab.audible && !tab.muted ? " is-audible" : ""}${tab.discarded ? " is-discarded" : ""}`;
+                wrapper.className = `workspace-tab${tab.id === this.activeId ? " is-active" : ""}${tab.id === this.splitSecondaryId ? " is-split-secondary" : ""}${tab.pinned ? " is-pinned" : ""}${tab.muted ? " is-muted" : ""}${tab.audible && !tab.muted ? " is-audible" : ""}${tab.discarded ? " is-discarded" : ""}`;
                 wrapper.dataset.id = tab.id;
                 wrapper.draggable = true;
                 if (tab.groupColor) wrapper.dataset.groupColor = tab.groupColor;
@@ -1245,8 +1474,8 @@ export function defineBrowserWorkspace(): void {
                 select.dataset.id = tab.id;
                 select.id = `workspace-tab-${tab.id}`;
                 select.setAttribute("aria-label", jp
-                    ? `${tab.title}${tab.pinned ? "、固定済み" : ""}${tab.muted ? "、ミュート中" : ""}${tab.audible && !tab.muted ? "、音声再生中" : ""}${tab.discarded ? "、破棄済み" : ""}${tab.groupColor ? `、${this.tabGroupLabel(tab)}グループ` : ""}${tab.loading ? "、読み込み中" : ""}${tab.failed ? "、読み込み失敗" : ""}`
-                    : `${tab.title}${tab.pinned ? ", pinned" : ""}${tab.muted ? ", muted" : ""}${tab.audible && !tab.muted ? ", playing sound" : ""}${tab.discarded ? ", discarded" : ""}${tab.groupColor ? `, ${this.tabGroupLabel(tab)} group` : ""}${tab.loading ? ", loading" : ""}${tab.failed ? ", failed to load" : ""}`);
+                    ? `${tab.title}${tab.pinned ? "、固定済み" : ""}${tab.muted ? "、ミュート中" : ""}${tab.audible && !tab.muted ? "、音声再生中" : ""}${tab.discarded ? "、破棄済み" : ""}${tab.groupColor ? `、${this.tabGroupLabel(tab)}グループ` : ""}${tab.id === this.splitSecondaryId ? "、分割ビュー（右側）" : ""}${tab.loading ? "、読み込み中" : ""}${tab.failed ? "、読み込み失敗" : ""}`
+                    : `${tab.title}${tab.pinned ? ", pinned" : ""}${tab.muted ? ", muted" : ""}${tab.audible && !tab.muted ? ", playing sound" : ""}${tab.discarded ? ", discarded" : ""}${tab.groupColor ? `, ${this.tabGroupLabel(tab)} group` : ""}${tab.id === this.splitSecondaryId ? ", split view (right pane)" : ""}${tab.loading ? ", loading" : ""}${tab.failed ? ", failed to load" : ""}`);
                 const faviconOrigin = this.faviconOriginFor(tab.url);
                 const faviconUrl = tab.faviconUrl ?? (faviconOrigin ? this.faviconCache.get(faviconOrigin) : undefined);
                 let icon: SVGSVGElement | HTMLImageElement;
@@ -1326,6 +1555,8 @@ export function defineBrowserWorkspace(): void {
             const previewBox = this.querySelector<HTMLElement>("[data-tab-preview]");
             if (this.tabPreviewTabId && previewBox && !previewBox.hidden) {
                 this.showTabPreview(this.tabPreviewTabId);
+            } else if (this.tabPreviewGroupKey && previewBox && !previewBox.hidden) {
+                this.showGroupPreview(this.tabPreviewGroupKey);
             }
         }
 
@@ -1490,6 +1721,85 @@ export function defineBrowserWorkspace(): void {
             const url = tab?.url ?? "";
             const path = !url ? COMPASS_PATH : url.startsWith("https:") ? LOCK_PATH : GLOBE_PATH;
             slot.replaceChildren(this.icon(path));
+        }
+
+        private saveReadingList(): void {
+            this.readingList = readingPages(this.readingList, MAX_READING_LIST);
+            try {
+                localStorage.setItem(READING_LIST_KEY, JSON.stringify(this.readingList));
+            } catch {}
+            this.updateReadingListBadge();
+        }
+
+        private updateReadingListBadge(): void {
+            const unread = this.readingList.filter((page) => !page.read).length;
+            const jp = this.isJapanese();
+            const tabBtn = this.querySelector<HTMLElement>('[data-library-tab="reading"]');
+            const badge = tabBtn?.querySelector<HTMLElement>("[data-reading-unread-badge]");
+            if (badge) {
+                badge.hidden = unread === 0;
+                badge.textContent = unread > 99 ? "99+" : String(unread);
+            }
+            const tabLabel = tabBtn?.querySelector<HTMLElement>("[data-reading-tab-label]");
+            if (tabLabel) tabLabel.textContent = jp ? "あとで読む" : "Reading";
+            tabBtn?.setAttribute("aria-label", jp
+                ? `あとで読むリスト${unread ? `、未読 ${unread} 件` : ""}`
+                : `Reading list${unread ? `, ${unread} unread` : ""}`);
+            const menuLabel = this.querySelector<HTMLElement>("[data-reading-menu-label]");
+            if (menuLabel) {
+                menuLabel.textContent = jp
+                    ? `あとで読むリスト${unread ? `（未読 ${unread}）` : ""}`
+                    : `Reading list${unread ? ` (${unread} unread)` : ""}`;
+            }
+        }
+
+        private setReadingListEntry(rawUrl: string, title: string, include: boolean): boolean {
+            const url = webUrl(rawUrl);
+            if (!url) return false;
+            const exists = this.readingList.some((page) => page.url === url);
+            const jp = this.isJapanese();
+            if (include) {
+                if (exists) return false;
+                if (this.readingList.length >= MAX_READING_LIST) {
+                    this.status(jp
+                        ? `あとで読むリストがいっぱいです（${MAX_READING_LIST}件）。先に1件削除してください。`
+                        : `Reading list is full (${MAX_READING_LIST}). Remove one first.`);
+                    return false;
+                }
+                this.readingList.unshift({
+                    url,
+                    title: (title || new URL(url).hostname).slice(0, 200),
+                    visitedAt: Date.now(),
+                    read: false,
+                });
+                this.saveReadingList();
+                this.status(jp ? "あとで読むリストに追加しました。" : "Added to reading list.");
+                return true;
+            }
+            if (!exists) return false;
+            this.readingList = this.readingList.filter((page) => page.url !== url);
+            this.saveReadingList();
+            this.status(jp ? "あとで読むリストから削除しました。" : "Removed from reading list.");
+            return true;
+        }
+
+        private markReadingPageRead(rawUrl: string): void {
+            const url = webUrl(rawUrl);
+            if (!url) return;
+            const entry = this.readingList.find((page) => page.url === url);
+            if (!entry || entry.read) return;
+            entry.read = true;
+            this.saveReadingList();
+        }
+
+        private toggleReadingForTab(id: string): void {
+            const tab = this.tabs.find((item) => item.id === id);
+            if (!tab) return;
+            const url = webUrl(tab.url);
+            if (!url) return;
+            const exists = this.readingList.some((page) => page.url === url);
+            this.setReadingListEntry(url, tab.title, !exists);
+            if (this.library === "reading" && !this.element("[data-library]").hidden) this.renderLibrary();
         }
 
         private saveCustomShortcuts(): void {
@@ -1665,6 +1975,10 @@ export function defineBrowserWorkspace(): void {
             if (screenshotLabel) screenshotLabel.textContent = jp ? "スクリーンショット" : "Screenshot";
             const shortcutsLabel = this.querySelector<HTMLElement>("[data-shortcuts-label]");
             if (shortcutsLabel) shortcutsLabel.textContent = jp ? "キーボードショートカット" : "Keyboard shortcuts";
+            const translateLabel = this.querySelector<HTMLElement>("[data-translate-label]");
+            if (translateLabel) translateLabel.textContent = jp ? "ページを翻訳" : "Translate page";
+            const cloakLabel = this.querySelector<HTMLElement>("[data-cloak-label]");
+            if (cloakLabel) cloakLabel.textContent = jp ? "タブをクローク" : "Cloak tab";
             const collapseBtn = this.querySelector<HTMLButtonElement>('[data-action="toggle-rail-collapse"]');
             if (collapseBtn) collapseBtn.setAttribute("aria-pressed", String(this.verticalRailCollapsed));
             if (save) {
@@ -1687,6 +2001,7 @@ export function defineBrowserWorkspace(): void {
             if (index < 0) return;
             const tab = this.tabs[index];
             const nextPinned = !tab.pinned;
+            const groupBefore = nextPinned && tab.groupColor ? this.captureTabGroupStates() : undefined;
             this.tabs.splice(index, 1);
             const boundary = this.pinnedCount();
             tab.pinned = nextPinned;
@@ -1714,6 +2029,7 @@ export function defineBrowserWorkspace(): void {
                     tab: this.extensionTabInfo(tab, dest),
                 });
             }
+            if (groupBefore) this.emitTabGroupDiff(groupBefore);
             this.status(nextPinned ? `Pinned ${tab.title}.` : `Unpinned ${tab.title}.`);
         }
 
@@ -1792,7 +2108,7 @@ export function defineBrowserWorkspace(): void {
 
         private discardTab(id: string): boolean {
             const tab = this.tabs.find((item) => item.id === id);
-            if (!tab || tab.discarded || tab.id === this.activeId || tab.panelKind || tab.blobUrl
+            if (!tab || tab.discarded || tab.id === this.activeId || tab.id === this.splitSecondaryId || tab.panelKind || tab.blobUrl
                 || !tab.iframe || tab.url === "about:blank" || tab.url.startsWith("view-source:")) return false;
             tab.attempt++;
             this.clearProxyLoadTimeout(tab);
@@ -1926,11 +2242,13 @@ export function defineBrowserWorkspace(): void {
                 this.status(this.isJapanese() ? "固定されたタブはグループに入れられません。" : "Pinned tabs cannot be placed in a tab group.");
                 return;
             }
+            const groupBefore = this.captureTabGroupStates();
             if (!parsed) {
                 tab.groupColor = undefined;
                 tab.groupName = undefined;
                 this.renderTabs();
                 this.broadcastTabGroupUpdate([tab]);
+                this.emitTabGroupDiff(groupBefore);
                 this.status(`Removed ${tab.title} from tab group.`);
                 return;
             }
@@ -1943,6 +2261,7 @@ export function defineBrowserWorkspace(): void {
             }
             this.renderTabs();
             this.broadcastTabGroupUpdate(members);
+            this.emitTabGroupDiff(groupBefore);
             const label = this.tabGroupLabel(tab);
             this.status(members.length > 1
                 ? `Grouped ${members.length} tabs (${label}).`
@@ -1956,6 +2275,7 @@ export function defineBrowserWorkspace(): void {
                 this.status(this.isJapanese() ? "固定されたタブはグループに入れられません。" : "Pinned tabs cannot be placed in a tab group.");
                 return;
             }
+            const groupBefore = this.captureTabGroupStates();
             const name = rawName
                 .replace(/[\u0000-\u001f\u007f-\u009f"\\]/g, " ")
                 .replace(/\s+/g, " ")
@@ -1979,6 +2299,7 @@ export function defineBrowserWorkspace(): void {
             }
             this.renderTabs();
             this.broadcastTabGroupUpdate(members);
+            this.emitTabGroupDiff(groupBefore);
             const label = this.tabGroupLabel(tab);
             this.status(name ? `Renamed tab group to "${label}".` : `Cleared tab group name (${label}).`);
         }
@@ -1986,6 +2307,7 @@ export function defineBrowserWorkspace(): void {
         private toggleTabGroup(key: string): void {
             if (!key) return;
             const collapsing = !this.collapsedTabGroups.has(key);
+            let groupBefore = this.captureTabGroupStates();
             if (collapsing) {
                 const activeTab = this.active();
                 if (activeTab && this.tabGroupKey(activeTab) === key) {
@@ -1993,12 +2315,14 @@ export function defineBrowserWorkspace(): void {
                         ?? this.tabs.find((tab) => this.tabGroupKey(tab) !== key);
                     if (fallback && fallback.id !== activeTab.id) this.select(fallback.id);
                 }
+                groupBefore = this.captureTabGroupStates();
                 this.collapsedTabGroups.add(key);
             } else {
                 this.collapsedTabGroups.delete(key);
             }
             this.saveCollapsedTabGroups();
             this.renderTabs();
+            this.emitTabGroupDiff(groupBefore);
         }
 
         private joinTabGroupByKey(tabId: string, key: string): void {
@@ -2046,6 +2370,7 @@ export function defineBrowserWorkspace(): void {
         }
 
         private ungroupTabGroup(key: string): void {
+            const groupBefore = this.captureTabGroupStates();
             const members = this.tabGroupMembers(key);
             for (const member of members) {
                 member.groupColor = undefined;
@@ -2054,6 +2379,7 @@ export function defineBrowserWorkspace(): void {
             if (this.collapsedTabGroups.delete(key)) this.saveCollapsedTabGroups();
             this.renderTabs();
             this.broadcastTabGroupUpdate(members);
+            this.emitTabGroupDiff(groupBefore);
             this.status(`Ungrouped ${members.length} ${members.length === 1 ? "tab" : "tabs"}.`);
         }
 
@@ -2125,6 +2451,7 @@ export function defineBrowserWorkspace(): void {
             const index = this.tabs.findIndex((item) => item.id === id);
             if (index < 0) return;
             const target = this.tabs[index];
+            if (id === this.splitSecondaryId || id === this.activeId) this.splitSecondaryId = "";
             this.recordClosedTab(target);
             this.dispose(target);
             this.tabs.splice(index, 1);
@@ -2203,6 +2530,10 @@ export function defineBrowserWorkspace(): void {
                 targetIndex = Math.max(boundary, Math.min(this.tabs.length - 1, targetIndex));
             }
             if (targetIndex === fromIndex) return;
+            const movedGroupKey = this.tabGroupKey(tab);
+            const movedGroupFirstBefore = movedGroupKey
+                ? this.tabs.findIndex((item) => this.tabGroupKey(item) === movedGroupKey)
+                : -1;
             this.tabs.splice(fromIndex, 1);
             this.tabs.splice(targetIndex, 0, tab);
             this.renderTabs();
@@ -2213,6 +2544,13 @@ export function defineBrowserWorkspace(): void {
                     tabId: tab.extId,
                     moveInfo: { windowId: 1, fromIndex, toIndex: targetIndex },
                 });
+            }
+            if (movedGroupKey) {
+                const firstAfter = this.tabs.findIndex((item) => this.tabGroupKey(item) === movedGroupKey);
+                if (firstAfter >= 0 && firstAfter !== movedGroupFirstBefore) {
+                    const group = this.extensionTabGroups().find((item) => item.id === this.extensionGroupId(tab));
+                    if (group) this.broadcastTabGroupsEvent({ name: "moved", group: { ...group } });
+                }
             }
         }
 
@@ -2243,6 +2581,24 @@ export function defineBrowserWorkspace(): void {
                     ? (jp ? "サイトのミュートを解除" : "Unmute site")
                     : (jp ? "サイトをミュート" : "Mute site");
             }
+            const tabUrl = webUrl(tab.url);
+            const inReadingList = !!tabUrl && this.readingList.some((page) => page.url === tabUrl);
+            const readingLabel = menu.querySelector<HTMLElement>("[data-ctx-reading-label]");
+            if (readingLabel) {
+                readingLabel.textContent = inReadingList
+                    ? (jp ? "あとで読むリストから削除" : "Remove from reading list")
+                    : (jp ? "あとで読むリストに追加" : "Add to reading list");
+            }
+            const readingBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-reading"]');
+            if (readingBtn) {
+                readingBtn.disabled = !tabUrl || !!tab.panelKind || !!tab.sfRoute || !!tab.blobUrl;
+            }
+            const translateLabel = menu.querySelector<HTMLElement>("[data-ctx-translate-label]");
+            if (translateLabel) translateLabel.textContent = jp ? "ページを翻訳" : "Translate page";
+            const translateBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-translate"]');
+            if (translateBtn) {
+                translateBtn.disabled = !tabUrl || !!tab.panelKind || !!tab.sfRoute || !!tab.blobUrl;
+            }
             const closeRightLabel = menu.querySelector<HTMLElement>("[data-ctx-close-right-label]");
             if (closeRightLabel) {
                 closeRightLabel.textContent = this.verticalTabs
@@ -2262,9 +2618,25 @@ export function defineBrowserWorkspace(): void {
             if (discardLabel) discardLabel.textContent = jp ? "タブを破棄" : "Discard tab";
             const discardBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-discard"]');
             if (discardBtn) {
-                discardBtn.disabled = tab.id === this.activeId || !!tab.discarded || !!tab.panelKind
+                discardBtn.disabled = tab.id === this.activeId || tab.id === this.splitSecondaryId || !!tab.discarded || !!tab.panelKind
                     || !!tab.blobUrl || !tab.iframe || tab.url === "about:blank"
                     || tab.url.startsWith("view-source:");
+            }
+            const activeTabForSplit = this.active();
+            const splitSecondary = this.splitSecondaryTab();
+            const isSplitPane = !!splitSecondary && (tab.id === activeTabForSplit?.id || tab.id === splitSecondary.id);
+            const splitLabel = menu.querySelector<HTMLElement>("[data-ctx-split-label]");
+            if (splitLabel) {
+                splitLabel.textContent = isSplitPane
+                    ? (jp ? "分割ビューを閉じる" : "Close split view")
+                    : (jp ? "分割ビューで開く" : "Open in split view");
+            }
+            const splitBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-split"]');
+            if (splitBtn) {
+                splitBtn.disabled = !tab.iframe || !!tab.panelKind || !!tab.discarded
+                    || (tab.id === this.activeId && !splitSecondary)
+                    || (!isSplitPane && (!activeTabForSplit?.iframe || !!activeTabForSplit?.panelKind || !!activeTabForSplit?.discarded))
+                    || (!isSplitPane && window.innerWidth > 0 && window.innerWidth <= 720);
             }
             const reopenBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-reopen"]');
             if (reopenBtn) reopenBtn.disabled = this.closedTabs.length === 0;
@@ -2323,6 +2695,7 @@ export function defineBrowserWorkspace(): void {
                 this.tabPreviewTimer = undefined;
             }
             this.tabPreviewTabId = "";
+            this.tabPreviewGroupKey = "";
             const box = this.querySelector<HTMLElement>("[data-tab-preview]");
             if (box) box.hidden = true;
         }
@@ -2342,6 +2715,9 @@ export function defineBrowserWorkspace(): void {
             if (tab.muted) parts.push(jp ? "ミュート中" : "Muted");
             else if (tab.audible) parts.push(jp ? "音声再生中" : "Playing sound");
             if (tab.groupColor) parts.push(this.tabGroupLabel(tab));
+            if (tab.readerAvailable && tab.readingMinutes) {
+                parts.push(jp ? `約${tab.readingMinutes}分` : `${tab.readingMinutes} min read`);
+            }
             if (metaEl) metaEl.textContent = parts.join(" · ");
             const thumbEl = box.querySelector<HTMLImageElement>("[data-tab-preview-thumb]");
             if (thumbEl) {
@@ -2355,6 +2731,7 @@ export function defineBrowserWorkspace(): void {
             }
             box.hidden = false;
             this.tabPreviewTabId = tabId;
+            this.tabPreviewGroupKey = "";
             const wrapper = this.querySelector<HTMLElement>(`[data-tabs] .workspace-tab[data-id="${tabId}"]`);
             if (!wrapper) return;
             const rect = wrapper.getBoundingClientRect();
@@ -2402,7 +2779,7 @@ export function defineBrowserWorkspace(): void {
             if (!signal || !this.current(signal) || !this.tabs.includes(tab)) return;
             if (typeof captureLensSelection !== "function") return;
             if (!tab.iframe || tab.panelKind || tab.discarded || tab.loading || tab.failed) return;
-            if (this.active() !== tab || tab.iframe.hidden) return;
+            if ((this.active() !== tab && this.splitSecondaryTab() !== tab) || tab.iframe.hidden) return;
             const stage = this.element("[data-stage]");
             if (!stage) return;
             const sBox = stage.getBoundingClientRect();
@@ -2441,12 +2818,71 @@ export function defineBrowserWorkspace(): void {
         private scheduleTabPreview(tabId: string): void {
             if (this.tabPreviewTimer) clearTimeout(this.tabPreviewTimer);
             this.tabPreviewTabId = tabId;
+            this.tabPreviewGroupKey = "";
             const box = this.querySelector<HTMLElement>("[data-tab-preview]");
             if (box) box.hidden = true;
             this.tabPreviewTimer = setTimeout(() => {
                 this.tabPreviewTimer = undefined;
                 this.showTabPreview(tabId);
             }, 400);
+        }
+
+        private scheduleGroupPreview(key: string): void {
+            if (this.tabPreviewTimer) clearTimeout(this.tabPreviewTimer);
+            this.tabPreviewGroupKey = key;
+            this.tabPreviewTabId = "";
+            const box = this.querySelector<HTMLElement>("[data-tab-preview]");
+            if (box) box.hidden = true;
+            this.tabPreviewTimer = setTimeout(() => {
+                this.tabPreviewTimer = undefined;
+                this.showGroupPreview(key);
+            }, 400);
+        }
+
+        private showGroupPreview(key: string): void {
+            const box = this.querySelector<HTMLElement>("[data-tab-preview]");
+            const members = this.tabGroupMembers(key);
+            if (!box || !members.length) return;
+            const rep = members[0];
+            const jp = this.isJapanese();
+            const collapsed = this.collapsedTabGroups.has(key);
+            const titleEl = box.querySelector<HTMLElement>("[data-tab-preview-title]");
+            const subEl = box.querySelector<HTMLElement>("[data-tab-preview-sub]");
+            const metaEl = box.querySelector<HTMLElement>("[data-tab-preview-meta]");
+            if (titleEl) titleEl.textContent = this.tabGroupLabel(rep);
+            if (subEl) {
+                const titles = members.slice(0, 4).map((member) => member.title);
+                if (members.length > 4) titles.push(`+${members.length - 4}`);
+                subEl.textContent = titles.join(" · ");
+            }
+            if (metaEl) {
+                metaEl.textContent = [
+                    jp ? `${members.length} タブ` : `${members.length} tabs`,
+                    collapsed ? (jp ? "折りたたみ中" : "Collapsed") : (jp ? "展開中" : "Expanded"),
+                ].join(" · ");
+            }
+            const thumbEl = box.querySelector<HTMLImageElement>("[data-tab-preview-thumb]");
+            if (thumbEl) {
+                thumbEl.hidden = true;
+                thumbEl.removeAttribute("src");
+            }
+            box.hidden = false;
+            this.tabPreviewGroupKey = key;
+            this.tabPreviewTabId = "";
+            const chip = this.querySelector<HTMLElement>(`[data-tabs] .workspace-tab-group-chip[data-group-key="${key}"]`);
+            if (!chip) return;
+            const rect = chip.getBoundingClientRect();
+            const vw = window.innerWidth || 1024;
+            const vh = window.innerHeight || 768;
+            const mw = box.offsetWidth || 280;
+            const mh = box.offsetHeight || 64;
+            if (this.verticalTabs && window.matchMedia?.("(min-width: 641px)").matches) {
+                box.style.left = `${Math.round(Math.min(vw - mw - 8, rect.right + 8))}px`;
+                box.style.top = `${Math.round(Math.max(8, Math.min(vh - mh - 8, rect.top)))}px`;
+            } else {
+                box.style.left = `${Math.round(Math.max(8, Math.min(vw - mw - 8, rect.left)))}px`;
+                box.style.top = `${Math.round(Math.min(vh - mh - 8, rect.bottom + 8))}px`;
+            }
         }
 
         private openPageContextMenu(
@@ -2584,6 +3020,14 @@ export function defineBrowserWorkspace(): void {
             } else if (mod && event.shiftKey && key === "s") {
                 event.preventDefault();
                 void this.takeScreenshot();
+            } else if (mod && event.shiftKey && key === "c") {
+                event.preventDefault();
+                const activeTab = this.active();
+                const url = activeTab ? (this.sfDisplay(activeTab) ?? activeTab.url) : "";
+                if (url) void this.copyTextToClipboard(url, "Page URL");
+            } else if (mod && event.shiftKey && key === "k") {
+                event.preventDefault();
+                this.toggleCloak();
             } else if (mod && !event.shiftKey && key === "t") {
                 event.preventDefault();
                 this.newTab();
@@ -2694,6 +3138,9 @@ export function defineBrowserWorkspace(): void {
                 } else if (this.extensionPopup) {
                     event.preventDefault();
                     this.closeExtensionPopup();
+                } else if (this.extensionSidePanel) {
+                    event.preventDefault();
+                    this.closeExtensionSidePanel();
                 } else if (this.tabSearchOpen) {
                     event.preventDefault();
                     this.closeTabSearch();
@@ -3978,6 +4425,9 @@ export function defineBrowserWorkspace(): void {
                     tab.thumbnailKey = undefined;
                 }
                 tab.readerAvailable = this.readerHeuristic(tab.iframe.contentDocument);
+                tab.readingMinutes = tab.readerAvailable
+                    ? this.readingMinutesForDoc(tab.iframe.contentDocument)
+                    : undefined;
                 tab.title = title;
                 tab.iframe.title = `${title} — proxied web page`;
                 if (this.active() === tab && document.activeElement !== this.element("[data-address]")) {
@@ -4377,9 +4827,11 @@ export function defineBrowserWorkspace(): void {
                     queryTabGroups: async (info: ExtensionTabGroupQueryInfo): Promise<ChromeTabGroupLike[]> => this.extensionQueryTabGroups(info ?? {}),
                     getTabGroup: async (id: number): Promise<ChromeTabGroupLike> => this.extensionGetTabGroup(id),
                     updateTabGroup: async (id: number, props: ExtensionTabGroupUpdateProps): Promise<ChromeTabGroupLike> => this.extensionUpdateTabGroup(id, props ?? {}),
+                    moveTabGroup: async (id: number, props: ExtensionTabGroupMoveProps): Promise<ChromeTabGroupLike> => this.extensionMoveTabGroup(id, props ?? {}),
                     removeTab: async (id: number): Promise<void> => { this.extensionRemoveTab(id); },
                     openPopup: (extId: string): void => { void this.extensionOpenPopup(extId); },
                     openOptionsPage: (extId: string): void => { void this.openExtensionOptions(extId); },
+                    openSidePanel: (extId: string, tabId?: number): void => { void this.extensionOpenSidePanel(extId, tabId); },
                     confirmPermissions: async (extId: string, permissions: string[], hostPatterns: string[]): Promise<boolean> =>
                         this.extensionConfirmPermissions(extId, permissions, hostPatterns),
                     uiLocale: /(?:^|\/)jp(?:\/|$)/.test(window.location.pathname) ? "ja" : "en",
@@ -4486,7 +4938,7 @@ export function defineBrowserWorkspace(): void {
                 if (!sourceWin) return;
                 // (b) Registered popup/options windows first: sandboxed srcdoc
                 // frames have origin "null" and are not tab frames.
-                const registeredExtId = this.popupFrames.get(sourceWin);
+                const registeredExtId = this.popupFrames.get(sourceWin) ?? this.sidePanelFrames.get(sourceWin);
                 if (registeredExtId) {
                     if (event.origin !== "null" && event.origin !== window.location.origin) return;
                     if (data.extId !== registeredExtId) return;
@@ -4632,6 +5084,9 @@ export function defineBrowserWorkspace(): void {
         private extensionUpdateTabGroup(id: number, props: ExtensionTabGroupUpdateProps): ChromeTabGroupLike {
             const found = this.extensionGroupByExtId(id);
             if (!found) throw new Error(`No tab group with id: ${id}.`);
+            const groupBefore = this.captureTabGroupStates();
+            this.tabGroupEventSuppression++;
+            try {
             const rep = found.members[0];
             if (typeof props?.title === "string") {
                 this.renameTabGroup(rep.id, props.title);
@@ -4656,6 +5111,51 @@ export function defineBrowserWorkspace(): void {
                     this.saveCollapsedTabGroups();
                     this.renderTabs();
                 }
+            }
+            } finally {
+                this.tabGroupEventSuppression--;
+            }
+            this.emitTabGroupDiff(groupBefore);
+            return this.extensionGetTabGroup(id);
+        }
+
+        private extensionMoveTabGroup(id: number, props: ExtensionTabGroupMoveProps): ChromeTabGroupLike {
+            const found = this.extensionGroupByExtId(id);
+            if (!found) throw new Error(`No tab group with id: ${id}.`);
+            if (props?.windowId !== undefined && props.windowId !== 1 && props.windowId !== -2) {
+                throw new Error(`No window with id: ${props.windowId}.`);
+            }
+            const rawIndex = Number(props?.index);
+            if (!Number.isFinite(rawIndex)) throw new Error("Missing index for tabGroups.move");
+            const members = [...found.members];
+            const beforeIndices = new Map(members.map((member) => [member.id, this.tabs.indexOf(member)]));
+            const beforeOrder = this.tabs.map((tab) => tab.id);
+            const boundary = this.pinnedCount();
+            for (const member of [...members].sort((a, b) => this.tabs.indexOf(b) - this.tabs.indexOf(a))) {
+                const at = this.tabs.indexOf(member);
+                if (at >= 0) this.tabs.splice(at, 1);
+            }
+            const insertPos = rawIndex < 0
+                ? this.tabs.length
+                : Math.max(boundary, Math.min(this.tabs.length, Math.trunc(rawIndex)));
+            this.tabs.splice(insertPos, 0, ...members);
+            const orderChanged = beforeOrder.some((tabId, i) => this.tabs[i]?.id !== tabId);
+            this.renderTabs();
+            this.persist();
+            if (orderChanged) {
+                for (const member of members) {
+                    const toIndex = this.tabs.indexOf(member);
+                    const fromIndex = beforeIndices.get(member.id) ?? toIndex;
+                    if (toIndex !== fromIndex && member.extId !== undefined) {
+                        this.broadcastTabsEvent({
+                            name: "moved",
+                            tabId: member.extId,
+                            moveInfo: { windowId: 1, fromIndex, toIndex },
+                        });
+                    }
+                }
+                const group = this.extensionTabGroups().find((item) => item.id === id);
+                if (group) this.broadcastTabGroupsEvent({ name: "moved", group: { ...group } });
             }
             return this.extensionGetTabGroup(id);
         }
@@ -4922,6 +5422,8 @@ export function defineBrowserWorkspace(): void {
             if (typeof props?.pinned === "boolean" && props.pinned !== Boolean(found.tab.pinned)) {
                 this.togglePinTab(found.tab.id);
             }
+            const groupBeforeForUpdate = typeof props?.groupId === "number" && Number.isFinite(props.groupId)
+                ? this.captureTabGroupStates() : undefined;
             if (typeof props?.groupId === "number" && Number.isFinite(props.groupId)) {
                 if (props.groupId === -1) {
                     if (found.tab.groupColor) {
@@ -4942,6 +5444,7 @@ export function defineBrowserWorkspace(): void {
                     }
                 }
             }
+            if (groupBeforeForUpdate) this.emitTabGroupDiff(groupBeforeForUpdate);
             if (typeof props?.muted === "boolean" && props.muted !== Boolean(found.tab.muted)) {
                 this.toggleMuteTab(found.tab.id);
             }
@@ -5006,16 +5509,19 @@ export function defineBrowserWorkspace(): void {
         private async registerPanelFrame(
             panel: HTMLElement,
             extId: string,
-            kind: "popup" | "options",
+            kind: "popup" | "options" | "sidePanel",
+            opts?: { frames?: Map<Window, string>; isCurrent?: () => boolean },
         ): Promise<void> {
+            const frames = opts?.frames ?? this.popupFrames;
             for (let attempt = 0; attempt < 5; attempt++) {
                 try {
-                    if (!panel.isConnected || this.extensionPopup !== panel) return;
+                    const current = opts?.isCurrent ? opts.isCurrent() : this.extensionPopup === panel;
+                    if (!panel.isConnected || !current) return;
                     const iframe = panel.querySelector<HTMLIFrameElement>("iframe");
                     let win: Window | null = null;
                     try { win = iframe?.contentWindow ?? null; } catch { win = null; }
                     if (win) {
-                        if (!this.popupFrames.has(win)) this.popupFrames.set(win, extId);
+                        if (!frames.has(win)) frames.set(win, extId);
                         try { this.extensionHost?.registerExtFrame?.(extId, win, kind); } catch {}
                         return;
                     }
@@ -5097,6 +5603,7 @@ export function defineBrowserWorkspace(): void {
                     return;
                 }
                 if (this.extensionPopup) this.closeExtensionPopup();
+                this.closeExtensionSidePanel();
                 if (!id) {
                     this.extensionPopupFallback("Extension popup is unavailable. Opening Extensions.");
                     return;
@@ -5155,6 +5662,180 @@ export function defineBrowserWorkspace(): void {
                 } catch {
                     // Popup failures must not affect browsing.
                 }
+            }
+        }
+
+        private ensureExtensionSidePanel(): HTMLElement {
+            const existing = this.extensionSidePanel;
+            if (existing?.isConnected) return existing;
+            if (existing) {
+                try { existing.remove(); } catch {}
+                this.extensionSidePanel = undefined;
+            }
+            const panel = document.createElement("div");
+            panel.className = "workspace-ext-sidepanel";
+            panel.setAttribute("data-extension-sidepanel", "");
+            panel.setAttribute("role", "complementary");
+            panel.setAttribute("aria-label", "Extension side panel");
+            const header = document.createElement("div");
+            header.className = "workspace-ext-sidepanel-header";
+            const title = document.createElement("span");
+            title.className = "workspace-ext-sidepanel-title";
+            const close = document.createElement("button");
+            close.type = "button";
+            close.className = "workspace-icon-button";
+            close.dataset.action = "close-extension-sidepanel";
+            const closeLabel = this.isJapanese() ? "サイドパネルを閉じる" : "Close side panel";
+            close.setAttribute("aria-label", closeLabel);
+            close.title = closeLabel;
+            close.append(this.icon("m6 6 12 12M6 18 18 6"));
+            close.addEventListener("click", () => {
+                try { this.closeExtensionSidePanel(); } catch {}
+            });
+            header.append(title, close);
+            const body = document.createElement("div");
+            body.className = "workspace-ext-sidepanel-body";
+            panel.append(header, body);
+            this.element("[data-stage]").append(panel);
+            this.extensionSidePanel = panel;
+            return panel;
+        }
+
+        private closeExtensionSidePanel(): void {
+            this.extensionSidePanelGeneration++;
+            this.extensionSidePanelExtId = "";
+            this.extensionSidePanelTabId = undefined;
+            this.extensionSidePanelPath = "";
+            for (const win of [...this.sidePanelFrames.keys()]) {
+                try { this.extensionHost?.unregisterExtFrame?.(win); } catch {}
+            }
+            this.sidePanelFrames.clear();
+            try { this.extensionSidePanel?.remove(); } catch {}
+            this.extensionSidePanel = undefined;
+            try { this.element("[data-stage]").classList.remove("is-ext-sidepanel-docked"); } catch {}
+        }
+
+        private syncExtensionSidePanelVisibility(active: BrowserTab | undefined = this.active()): void {
+            const panel = this.extensionSidePanel;
+            const stage = this.querySelector<HTMLElement>("[data-stage]");
+            if (!panel || !stage) {
+                try { stage?.classList.remove("is-ext-sidepanel-docked"); } catch {}
+                return;
+            }
+            let show = active?.panelKind !== "ai" && active?.panelKind !== "connection";
+            if (show && this.extensionSidePanelExtId) {
+                let fx: { path?: string | null; enabled?: boolean } | null | undefined;
+                try { fx = this.extensionHost?.extensionSidePanelFor?.(this.extensionSidePanelExtId, active?.extId); } catch {}
+                if (fx) {
+                    if (fx.enabled === false || !fx.path) show = false;
+                    else if (fx.path !== this.extensionSidePanelPath) {
+                        void this.extensionOpenSidePanel(this.extensionSidePanelExtId, active?.extId, true);
+                        return;
+                    }
+                }
+            }
+            panel.hidden = !show;
+            stage.classList.toggle("is-ext-sidepanel-docked", show);
+        }
+
+        private async extensionOpenSidePanel(extId: string, tabId?: number, force = false): Promise<void> {
+            let panel: HTMLElement | undefined;
+            let generation = -1;
+            try {
+                if (!this.isConnected) return;
+                const id = typeof extId === "string" ? extId.trim() : String(extId ?? "").trim();
+                if (!id) {
+                    this.status("Extension side panel is unavailable.");
+                    return;
+                }
+                let target = this.active();
+                if (tabId !== undefined) {
+                    const found = this.extensionTabById(tabId);
+                    if (!found) {
+                        this.status("Extension side panel is unavailable for that tab.");
+                        return;
+                    }
+                    target = found.tab;
+                    if (target !== this.active()) this.select(target.id);
+                }
+                const targetExtId = target?.extId;
+                if (!force && this.extensionSidePanel && this.extensionSidePanelExtId === id
+                    && this.extensionSidePanelTabId === targetExtId) {
+                    this.closeExtensionSidePanel();
+                    return;
+                }
+                let fx: { path?: string | null; enabled?: boolean } | null | undefined;
+                try { fx = this.extensionHost?.extensionSidePanelFor?.(id, targetExtId); } catch {}
+                if (fx && fx.enabled === false) {
+                    this.status("The extension side panel is not enabled for this tab.");
+                    return;
+                }
+                let path = fx?.path ?? undefined;
+                this.closeExtensionPopup();
+                this.setLensDocked(false);
+                if (this.splitSecondaryId) this.closeSplit();
+                generation = ++this.extensionSidePanelGeneration;
+                panel = this.ensureExtensionSidePanel();
+                this.extensionSidePanelExtId = id;
+                this.extensionSidePanelTabId = targetExtId;
+                this.extensionSidePanelPath = path ?? "";
+                const titleEl = panel.querySelector<HTMLElement>(".workspace-ext-sidepanel-title");
+                if (titleEl) titleEl.textContent = this.extensionDisplayName(id);
+                try { panel.setAttribute("aria-busy", "true"); } catch {}
+                const body = panel.querySelector<HTMLElement>(".workspace-ext-sidepanel-body") ?? panel;
+                let rendered = false;
+                let extName = "";
+                try {
+                    const [{ renderExtensionPopup }, { getExtension }] = await Promise.all([
+                        import("./extensions/popup"),
+                        import("./extensions/store"),
+                    ]);
+                    if (generation !== this.extensionSidePanelGeneration || this.extensionSidePanel !== panel || !this.isConnected) return;
+                    const ext = typeof getExtension === "function" ? await getExtension(id) : null;
+                    if (generation !== this.extensionSidePanelGeneration || this.extensionSidePanel !== panel || !this.isConnected) return;
+                    if (!ext) {
+                        this.closeExtensionSidePanel();
+                        this.status("This extension has no side panel.");
+                        return;
+                    }
+                    extName = this.extensionDisplayName(id, ext);
+                    if (titleEl) titleEl.textContent = extName;
+                    if (!path) {
+                        const candidate = (ext as { manifest?: { side_panel?: { default_path?: unknown } } }).manifest?.side_panel?.default_path;
+                        if (typeof candidate === "string" && candidate.trim()) path = candidate.trim();
+                    }
+                    if (!path) {
+                        this.closeExtensionSidePanel();
+                        this.status("This extension has no side panel.");
+                        return;
+                    }
+                    this.extensionSidePanelPath = path;
+                    rendered = await (renderExtensionPopup as unknown as (
+                        c: HTMLElement, e: unknown, opts?: Record<string, unknown>,
+                    ) => Promise<boolean>)(body, ext, { popupOverride: path });
+                } catch {
+                    rendered = false;
+                }
+                if (generation !== this.extensionSidePanelGeneration || this.extensionSidePanel !== panel || !this.isConnected) return;
+                try { panel.removeAttribute("aria-busy"); } catch {}
+                if (!rendered) {
+                    this.closeExtensionSidePanel();
+                    this.status("Extension side panel is unavailable.");
+                    return;
+                }
+                try { panel.setAttribute("aria-label", `${extName || id} side panel`); } catch {}
+                this.syncExtensionSidePanelVisibility();
+                void this.registerPanelFrame(panel, id, "sidePanel", {
+                    frames: this.sidePanelFrames,
+                    isCurrent: () => this.extensionSidePanel === panel && this.extensionSidePanelGeneration === generation,
+                });
+            } catch {
+                try {
+                    if ((panel && this.extensionSidePanel === panel) || (generation >= 0 && generation === this.extensionSidePanelGeneration && this.extensionSidePanel)) {
+                        this.closeExtensionSidePanel();
+                    }
+                    this.status("Extension side panel is unavailable.");
+                } catch {}
             }
         }
 
@@ -5288,6 +5969,15 @@ export function defineBrowserWorkspace(): void {
         private handleExtensionToolbarAction(extId: string): void {
             if (!extId) return;
             const activeTab = this.active();
+            // Chrome: openPanelOnActionClick wins over popup and onClicked.
+            try {
+                const fx = this.extensionHost?.extensionSidePanelFor?.(extId, activeTab?.extId);
+                if (fx?.path && fx.enabled !== false
+                    && this.extensionHost?.extensionSidePanelOpenOnActionClick?.(extId)) {
+                    void this.extensionOpenSidePanel(extId, activeTab?.extId);
+                    return;
+                }
+            } catch {}
             let popupPath: string | undefined | null;
             try {
                 popupPath = this.extensionHost?.extensionActionPopupFor?.(extId, activeTab?.extId);
@@ -5862,6 +6552,10 @@ export function defineBrowserWorkspace(): void {
 
         private startLens(): void {
             const tab = this.active();
+            if (this.splitSecondaryTab()) {
+                this.status(this.isJapanese() ? "レンズを使うには分割ビューを閉じてください。" : "Close split view to use Superfission Lens.");
+                return;
+            }
             if (!tab?.iframe) {
                 this.status("Open a webpage tab first to use Superfission Lens, or click Share tab for external Chrome tabs.");
                 return;
@@ -6192,6 +6886,7 @@ export function defineBrowserWorkspace(): void {
                 this.status("AI chat is not available right now.");
                 return;
             }
+            this.closeExtensionSidePanel();
             this.setLensDocked(true);
             host.__sfPendingLens = query;
             if (query.dataUrl) {
@@ -6296,7 +6991,13 @@ export function defineBrowserWorkspace(): void {
         private dispose(tab: BrowserTab): void {
             // Capture the stable ext id and announce removal before any
             // caller splices the tab out of this.tabs.
+            if (tab.id === this.splitSecondaryId) this.splitSecondaryId = "";
+            if (tab.extId !== undefined && tab.extId === this.extensionSidePanelTabId) this.closeExtensionSidePanel();
             const removedExtId = tab.extId;
+            const removedGroupKey = this.tabGroupKey(tab);
+            const removedGroup = removedGroupKey && this.tabGroupMembers(removedGroupKey).length === 1
+                ? this.extensionTabGroups().find((group) => group.id === this.extensionGroupId(tab))
+                : undefined;
             if (removedExtId !== undefined) {
                 this.broadcastTabsEvent({
                     name: "removed",
@@ -6304,6 +7005,7 @@ export function defineBrowserWorkspace(): void {
                     removeInfo: { isWindowClosing: false, windowId: 1 },
                 });
             }
+            if (removedGroup) this.broadcastTabGroupsEvent({ name: "removed", group: { ...removedGroup } });
             this.pendingExtensionTabs.delete(tab);
             this.clearProxyLoadTimeout(tab);
             this.detachFrameLoadHandler(tab);
@@ -6416,6 +7118,13 @@ export function defineBrowserWorkspace(): void {
                 newFolderInput.placeholder = jp ? "新しいフォルダ名" : "New folder name";
                 newFolderInput.setAttribute("aria-label", jp ? "新しいフォルダ名" : "New folder name");
             }
+            const readingCheckbox = box.querySelector<HTMLInputElement>("[data-bookmark-reading]");
+            if (readingCheckbox) {
+                const canonical = webUrl(url) ?? url;
+                readingCheckbox.checked = this.readingList.some((page) => page.url === canonical);
+            }
+            const readingLabel = box.querySelector<HTMLElement>("[data-bookmark-reading-label]");
+            if (readingLabel) readingLabel.textContent = jp ? "あとで読むリストに追加" : "Add to reading list";
             box.hidden = false;
             const anchor = this.querySelector<HTMLElement>('[data-action="bookmark"]')?.getBoundingClientRect();
             if (anchor && anchor.width > 0) {
@@ -6467,12 +7176,17 @@ export function defineBrowserWorkspace(): void {
             }
             if (folder === BOOKMARKS_BAR_FOLDER) delete entry.folder;
             else entry.folder = folder;
+            const readingCheckbox = this.querySelector<HTMLInputElement>("[data-bookmark-reading]");
+            let readingChanged = false;
+            if (readingCheckbox) {
+                readingChanged = this.setReadingListEntry(this.bookmarkPopUrl, entry.title, readingCheckbox.checked);
+            }
             this.persist();
             this.updateBookmark();
             this.renderSavedPages();
             this.renderLibrary();
             this.closeBookmarkPopover(true);
-            this.status("Bookmark updated.");
+            if (!readingChanged) this.status("Bookmark updated.");
         }
 
         private removeBookmarkPopover(): void {
@@ -7018,6 +7732,7 @@ export function defineBrowserWorkspace(): void {
             const descEl = box.querySelector<HTMLElement>("[data-site-info-desc]");
             const muteBtn = box.querySelector<HTMLButtonElement>("[data-site-mute-btn]");
             const copyBtn = box.querySelector<HTMLButtonElement>('[data-action="site-copy-url"]');
+            const translateBtn = box.querySelector<HTMLButtonElement>("[data-site-translate-btn]");
             if (sf) {
                 if (hostEl) hostEl.textContent = sf;
                 if (descEl) descEl.textContent = "Built-in Superfission page running locally in your workspace.";
@@ -7044,6 +7759,11 @@ export function defineBrowserWorkspace(): void {
                 muteBtn.textContent = tab?.muted ? "Unmute site" : "Mute site";
             }
             if (copyBtn) copyBtn.disabled = !tab?.url;
+            if (translateBtn) {
+                const jp = this.isJapanese();
+                translateBtn.textContent = jp ? "ページを翻訳" : "Translate page";
+                translateBtn.disabled = !tab || !!tab.panelKind || !!tab.sfRoute || !!tab.blobUrl || !webUrl(tab.url);
+            }
             const anchor = this.querySelector<HTMLElement>("[data-site-icon]")?.getBoundingClientRect();
             if (anchor && anchor.width > 0) {
                 box.style.left = `${Math.max(8, Math.min((window.innerWidth || 1024) - 310, Math.round(anchor.left)))}px`;
@@ -7089,6 +7809,8 @@ export function defineBrowserWorkspace(): void {
                 ["Ctrl+= / Ctrl+- / Ctrl+0", "ズームイン / アウト / リセット"],
                 ["Ctrl+S", "ページを保存"],
                 ["Ctrl+Shift+S", "スクリーンショット"],
+                ["Ctrl+Shift+C", "ページのURLをコピー"],
+                ["Ctrl+Shift+K", "クロークを切り替え"],
                 ["Ctrl+Shift+T", "閉じたタブを再度開く"],
                 ["Ctrl+Shift+A", "タブを検索"],
                 ["Ctrl+Shift+V", "垂直タブを切り替え"],
@@ -7111,6 +7833,8 @@ export function defineBrowserWorkspace(): void {
                 ["Ctrl+= / Ctrl+- / Ctrl+0", "Zoom in / out / reset"],
                 ["Ctrl+S", "Save page"],
                 ["Ctrl+Shift+S", "Screenshot"],
+                ["Ctrl+Shift+C", "Copy page URL"],
+                ["Ctrl+Shift+K", "Toggle cloak"],
                 ["Ctrl+Shift+T", "Reopen closed tab"],
                 ["Ctrl+Shift+A", "Search tabs"],
                 ["Ctrl+Shift+V", "Toggle vertical tabs"],
@@ -7434,6 +8158,31 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
+        private readingMinutesForText(text: string): number {
+            const cleaned = text.replace(/\s+/g, " ").trim();
+            if (!cleaned) return 0;
+            const minutes = this.isJapanese()
+                ? cleaned.replace(/\s/g, "").length / 400
+                : cleaned.split(" ").filter(Boolean).length / 200;
+            return Math.max(1, Math.min(999, Math.round(minutes) || 1));
+        }
+
+        private readingMinutesForDoc(doc: Document | null | undefined): number | undefined {
+            try {
+                const root = doc?.querySelector("article") ?? doc?.querySelector("main") ?? doc?.body;
+                if (!root) return undefined;
+                const texts: string[] = [];
+                for (const el of Array.from(root.querySelectorAll("p"))) {
+                    const text = (el.textContent ?? "").trim();
+                    if (text.length >= 40) texts.push(text);
+                }
+                const minutes = this.readingMinutesForText(texts.join("\n"));
+                return minutes > 0 ? minutes : undefined;
+            } catch {
+                return undefined;
+            }
+        }
+
         private readerHeuristic(doc: Document | null | undefined): boolean {
             try {
                 const root = doc?.querySelector("article") ?? doc?.querySelector("main") ?? doc?.body;
@@ -7469,6 +8218,7 @@ export function defineBrowserWorkspace(): void {
                 .replace(/</g, "&lt;")
                 .replace(/>/g, "&gt;");
             const blocks: string[] = [];
+            const rawTexts: string[] = [];
             let chars = 0;
             try {
                 for (const el of Array.from(root.querySelectorAll("h1, h2, h3, h4, p, li, blockquote, pre"))) {
@@ -7479,6 +8229,7 @@ export function defineBrowserWorkspace(): void {
                     if (!isHeading && text.length < 40) continue;
                     if (blocks.length && blocks[blocks.length - 1] === text) continue;
                     blocks.push(isHeading ? `<h2>${escapeText(text)}</h2>` : `<p>${escapeText(text)}</p>`);
+                    if (!isHeading) rawTexts.push(text);
                     chars += text.length;
                     if (blocks.length >= 200 || chars >= 100_000) break;
                 }
@@ -7489,12 +8240,15 @@ export function defineBrowserWorkspace(): void {
             }
             const title = (doc.title || tab.title || "Reader").trim().slice(0, 200);
             const sourceUrl = this.sfDisplay(tab) ?? tab.url;
+            const readingMinutes = this.readingMinutesForText(rawTexts.join("\n"));
+            if (readingMinutes > 0) tab.readingMinutes = readingMinutes;
             const closeStyle = "</" + "style>";
             const docHtml = [
                 "<!doctype html><html><head><meta charset=\"utf-8\">",
                 `<title>${escapeText(title)}</title>`,
-                `<style>body{margin:0 auto;max-width:680px;padding:40px 20px 64px;background:#14171f;color:#edf2ff;font:18px/1.7 Georgia,serif}h1{font-size:28px;line-height:1.3}h2{margin-top:1.4em;font-size:22px}p{margin:1em 0}${closeStyle}</head>`,
+                `<style>body{margin:0 auto;max-width:680px;padding:40px 20px 64px;background:#14171f;color:#edf2ff;font:18px/1.7 Georgia,serif}h1{font-size:28px;line-height:1.3}h2{margin-top:1.4em;font-size:22px}p{margin:1em 0}.sf-reading-meta{color:#9aa3b8;font-size:14px;margin:0 0 1.5em}${closeStyle}</head>`,
                 `<body><h1>${escapeText(title)}</h1>`,
+                readingMinutes > 0 ? `<p class="sf-reading-meta">${this.isJapanese() ? `約${readingMinutes}分で読めます` : `${readingMinutes} min read`}</p>` : "",
                 ...blocks,
                 "</" + "body></" + "html>",
             ].join("");
@@ -7577,6 +8331,40 @@ export function defineBrowserWorkspace(): void {
             this.status(`Viewing source of ${sourceUrl}.`);
         }
 
+        private toggleCloak(): void {
+            const jp = this.isJapanese();
+            try {
+                let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+                if (!this.cloakActive) {
+                    this.cloakSavedTitle = document.title;
+                    this.cloakSavedIconHref = link?.getAttribute("href") ?? null;
+                    this.cloakCreatedIcon = false;
+                    if (!link) {
+                        link = document.createElement("link");
+                        link.rel = "icon";
+                        document.head.append(link);
+                        this.cloakCreatedIcon = true;
+                    }
+                    link.type = "image/svg+xml";
+                    link.setAttribute("href", "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%234285f4'/%3E%3Cpath d='M7 4h8l4 4v12H7z' fill='%23fff'/%3E%3C/svg%3E");
+                    document.title = jp ? "Google ドキュメント" : "Google Docs";
+                    this.cloakActive = true;
+                    this.status(jp ? "クロークを有効にしました。Ctrl+Shift+Kで戻ります。" : "Cloak on. Press Ctrl+Shift+K to restore.");
+                } else {
+                    document.title = this.cloakSavedTitle;
+                    if (link) {
+                        if (this.cloakCreatedIcon) link.remove();
+                        else if (this.cloakSavedIconHref !== null) link.setAttribute("href", this.cloakSavedIconHref);
+                    }
+                    this.cloakActive = false;
+                    this.cloakCreatedIcon = false;
+                    this.status(jp ? "クロークを解除しました。" : "Cloak off.");
+                }
+            } catch {
+                this.status(jp ? "クロークを利用できません。" : "Cloak is unavailable right now.");
+            }
+        }
+
         private async toggleFullscreen(): Promise<void> {
             try {
                 if (document.fullscreenElement) {
@@ -7655,7 +8443,7 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
-        private showLibrary(kind: "bookmarks" | "history" | "downloads"): void {
+        private showLibrary(kind: "bookmarks" | "history" | "downloads" | "reading"): void {
             this.library = kind;
             this.libraryFolder = "";
             this.element("[data-library]").hidden = false;
@@ -7669,7 +8457,7 @@ export function defineBrowserWorkspace(): void {
             this.element("[data-library]").hidden = true;
             this.libraryExpanded();
             const compact = window.matchMedia?.("(max-width: 480px)").matches;
-            const fallback = this.library === "downloads" || (compact && this.library === "history") ? "bookmarks" : this.library;
+            const fallback = this.library === "downloads" || this.library === "reading" || (compact && this.library === "history") ? "bookmarks" : this.library;
             this.querySelector<HTMLElement>(`[data-action="${fallback}"]`)?.focus();
         }
 
@@ -7684,7 +8472,11 @@ export function defineBrowserWorkspace(): void {
         }
 
         private renderLibrary(): void {
-            const titles = { bookmarks: "Bookmarks", history: "History", downloads: "Downloads" };
+            const jpTitles = this.isJapanese();
+            const titles = {
+                bookmarks: "Bookmarks", history: "History", downloads: "Downloads",
+                reading: jpTitles ? "あとで読むリスト" : "Reading list",
+            };
             this.element("[data-library-title]").textContent = titles[this.library];
             for (const btn of Array.from(this.querySelectorAll<HTMLElement>("[data-library-tab]"))) {
                 btn.setAttribute("aria-selected", String(btn.dataset.libraryTab === this.library));
@@ -7749,13 +8541,20 @@ export function defineBrowserWorkspace(): void {
                 }
                 return;
             }
-            let pages = query ? this.data[this.library].filter((page) => `${page.title} ${page.url}`.toLocaleLowerCase().includes(query)) : this.data[this.library];
+            const source: SavedPage[] = this.library === "reading"
+                ? this.readingList
+                : this.data[this.library as "bookmarks" | "history"];
+            let pages = query ? source.filter((page) => `${page.title} ${page.url}`.toLocaleLowerCase().includes(query)) : source;
             if (this.library === "bookmarks" && this.libraryFolder) {
                 pages = pages.filter((page) => bookmarkFolder(page) === this.libraryFolder);
             }
             if (!pages.length) {
                 const empty = document.createElement("li");
-                empty.textContent = query ? "No matching saved pages." : this.library === "history" && !this.data.saveVisits ? "History saving is off." : "No saved pages yet.";
+                empty.textContent = query
+                    ? (jpTitles ? "一致するページがありません。" : "No matching saved pages.")
+                    : this.library === "reading"
+                        ? (jpTitles ? "あとで読むページはまだありません。" : "No pages saved for reading yet.")
+                        : this.library === "history" && !this.data.saveVisits ? "History saving is off." : "No saved pages yet.";
                 fragment.append(empty);
             }
             for (const page of pages) {
@@ -7764,6 +8563,15 @@ export function defineBrowserWorkspace(): void {
                 open.type = "button";
                 open.dataset.action = "open-page";
                 open.dataset.url = page.url;
+                if (this.library === "reading") {
+                    const readingPage = page as ReadingPage;
+                    open.dataset.read = String(readingPage.read);
+                    if (!readingPage.read) {
+                        open.setAttribute("aria-label", jpTitles
+                            ? `${page.title}（未読）`
+                            : `${page.title} (unread)`);
+                    }
+                }
                 const title = document.createElement("span");
                 title.textContent = page.title || new URL(page.url).hostname;
                 const url = document.createElement("small");
@@ -7820,6 +8628,39 @@ export function defineBrowserWorkspace(): void {
             this.recordDownload("superfission-bookmarks.json", "sf://bookmarks");
             setTimeout(() => URL.revokeObjectURL(url), 1000);
             this.status("Bookmark export prepared. It includes saved page addresses; share it carefully.");
+        }
+
+        // Google Translate's proxied hostname form: dots in the origin host
+        // become dashes under -translate.goog, with _x_tr_* query params.
+        private translateUrlFor(rawUrl: string): string | null {
+            const url = webUrl(rawUrl);
+            if (!url) return null;
+            try {
+                const parsed = new URL(url);
+                const tl = this.isJapanese() ? "ja" : "en";
+                const host = `${parsed.hostname.replace(/\./g, "-")}-translate.goog`;
+                const query = new URLSearchParams(parsed.search);
+                query.set("_x_tr_sl", "auto");
+                query.set("_x_tr_tl", tl);
+                query.set("_x_tr_hl", tl);
+                query.set("_x_tr_pto", "wapp");
+                return `https://${host}${parsed.pathname}?${query.toString()}${parsed.hash}`;
+            } catch {
+                return null;
+            }
+        }
+
+        private translateTab(tab: BrowserTab | undefined): void {
+            const jp = this.isJapanese();
+            const dest = tab && !tab.panelKind && !tab.sfRoute && !tab.blobUrl
+                ? this.translateUrlFor(tab.url)
+                : null;
+            if (!tab || !dest) {
+                this.status(jp ? "翻訳するにはウェブページのタブを開いてください。" : "Open a webpage tab to translate it.");
+                return;
+            }
+            this.openWorkspaceTab(dest);
+            this.status(jp ? "新しいタブで翻訳を開きました。" : "Opened the translated page in a new tab.");
         }
 
         private openWorkspaceTab(destination: string): void {
@@ -7928,9 +8769,12 @@ export function defineBrowserWorkspace(): void {
                 } else if (action === "tab-ctx-reload" && ctxTab) {
                     this.reloadTab(ctxTab);
                 } else if (action === "tab-ctx-duplicate") this.duplicateTab(ctxId);
+                else if (action === "tab-ctx-split") this.toggleSplitTab(ctxId);
                 else if (action === "tab-ctx-discard") this.discardTab(ctxId);
                 else if (action === "tab-ctx-pin") this.togglePinTab(ctxId);
                 else if (action === "tab-ctx-mute") this.toggleMuteTab(ctxId);
+                else if (action === "tab-ctx-reading") this.toggleReadingForTab(ctxId);
+                else if (action === "tab-ctx-translate") this.translateTab(ctxTab);
                 else if (action === "tab-ctx-group") this.setTabGroup(ctxId, target.dataset.color ?? "");
                 else if (action === "tab-ctx-group-rename") {
                     const input = this.querySelector<HTMLInputElement>("[data-tab-group-name]");
@@ -7980,6 +8824,8 @@ export function defineBrowserWorkspace(): void {
             if (action === "new-tab") {
                 this.newTab();
                 this.element<HTMLInputElement>("[data-address]").focus();
+            } else if (action === "close-split") {
+                this.closeSplit();
             } else if (action === "toggle-tab-group") {
                 if (target.dataset.groupKey) this.toggleTabGroup(target.dataset.groupKey);
             } else if (action?.startsWith("group-ctx-")) {
@@ -8039,6 +8885,7 @@ export function defineBrowserWorkspace(): void {
             else if (action === "show-bookmarks") this.showLibrary("bookmarks");
             else if (action === "show-history") this.showLibrary("history");
             else if (action === "show-downloads") this.showLibrary("downloads");
+            else if (action === "show-reading") this.showLibrary("reading");
             else if (action === "close-library") this.closeLibrary();
             else if (action === "open-find") this.openFindBar();
             else if (action === "find-next") this.stepFind(1);
@@ -8056,6 +8903,8 @@ export function defineBrowserWorkspace(): void {
             } else if (action === "toggle-fullscreen") void this.toggleFullscreen();
             else if (action === "save-page") this.saveActivePage();
             else if (action === "screenshot") void this.takeScreenshot();
+            else if (action === "toggle-cloak") this.toggleCloak();
+            else if (action === "translate-page") this.translateTab(tab);
             else if (action === "open-shortcuts-pop") this.openShortcutsPopover();
             else if (action === "close-shortcuts-pop") this.closeShortcutsPopover();
             else if (action === "remove-shortcut" && target.dataset.url) this.removeCustomShortcut(target.dataset.url);
@@ -8138,6 +8987,9 @@ export function defineBrowserWorkspace(): void {
                         .catch(() => this.status("Could not copy URL."));
                 }
                 this.closeSiteInfo();
+            } else if (action === "site-translate") {
+                this.closeSiteInfo();
+                this.translateTab(tab);
             } else if (action === "site-toggle-mute" && tab) {
                 this.toggleMuteTab(tab.id);
                 this.closeSiteInfo();
@@ -8145,16 +8997,22 @@ export function defineBrowserWorkspace(): void {
                 this.downloads = this.downloads.filter((d) => d.id !== target.dataset.id);
                 this.renderLibrary();
             } else if (action === "close-extension-popup") this.closeExtensionPopup();
+            else if (action === "close-extension-sidepanel") this.closeExtensionSidePanel();
             else if (action === "open-app") {
                 this.closeSiteInfo();
                 void this.navigate(target.dataset.sf ? `sf://${target.dataset.sf}` : new URL(target.dataset.path!, window.location.href).href);
             } else if (action === "open-page" || action === "open-shortcut" || action === "open-bookmark") {
+                if (action === "open-page" && this.library === "reading") this.markReadingPageRead(target.dataset.url!);
                 void this.navigate(target.dataset.url!);
                 this.element("[data-library]").hidden = true;
                 this.libraryExpanded();
                 this.element<HTMLInputElement>("[data-address]").focus();
             } else if (action === "remove-page") {
-                if (this.library === "bookmarks" || this.library === "history") {
+                if (this.library === "reading") {
+                    this.readingList = this.readingList.filter((page) => page.url !== target.dataset.url);
+                    this.saveReadingList();
+                    this.renderLibrary();
+                } else if (this.library === "bookmarks" || this.library === "history") {
                     this.data[this.library] = this.data[this.library].filter((page) => page.url !== target.dataset.url);
                     this.persist();
                     this.updateBookmark();

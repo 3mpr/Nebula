@@ -394,6 +394,10 @@ export function backgroundShimSource(
   var tabsOnDetached = createEvent();
   var tabsOnReplaced = createEvent();
   var tabsOnZoomChange = createEvent();
+  var tabGroupsOnCreated = createEvent();
+  var tabGroupsOnUpdated = createEvent();
+  var tabGroupsOnRemoved = createEvent();
+  var tabGroupsOnMoved = createEvent();
   var alarmsOnAlarm = createEvent();
   var storageChangedEvents = {};
   var storageOnChanged = createEvent();
@@ -2510,11 +2514,16 @@ export function backgroundShimSource(
       var promise = request('tabGroups', { op: 'update', groupId: split.args[0], updateProperties: updateProperties });
       return invoke(promise, split.callback);
     },
-    move: makeRejectFn('tabGroups.move'),
-    onCreated: createEvent().event,
-    onUpdated: createEvent().event,
-    onRemoved: createEvent().event,
-    onMoved: createEvent().event
+    move: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var moveProperties = isObject(split.args[1]) ? split.args[1] : {};
+      var promise = request('tabGroups', { op: 'move', groupId: split.args[0], moveProperties: moveProperties });
+      return invoke(promise, split.callback);
+    },
+    onCreated: tabGroupsOnCreated.event,
+    onUpdated: tabGroupsOnUpdated.event,
+    onRemoved: tabGroupsOnRemoved.event,
+    onMoved: tabGroupsOnMoved.event
   };
   var system = {
     cpu: {
@@ -2945,6 +2954,16 @@ export function backgroundShimSource(
       tabsOnZoomChange.fire(zoomInfo);
     }
   }
+  function dispatchTabGroupsEvent(data) {
+    var payload = payloadOf(data);
+    var rawName = (isObject(payload) && payload.name) || data.name || data.type || '';
+    var name = String(rawName).replace(/^on/i, '').replace(/^tab-?groups?[-_.]/i, '').toLowerCase();
+    var group = isObject(payload) && payload.group ? payload.group : isObject(payload) ? payload : data;
+    if (name === 'created') tabGroupsOnCreated.fire(group);
+    else if (name === 'updated') tabGroupsOnUpdated.fire(group);
+    else if (name === 'removed') tabGroupsOnRemoved.fire(group);
+    else if (name === 'moved') tabGroupsOnMoved.fire(group);
+  }
   function dispatchAlarmEvent(data) {
     var payload = payloadOf(data);
     var alarm;
@@ -3150,6 +3169,10 @@ export function backgroundShimSource(
     }
     if (kind === 'tabs-event') {
       dispatchTabsEvent(data);
+      return;
+    }
+    if (kind === 'tab-groups-event') {
+      dispatchTabGroupsEvent(data);
       return;
     }
     if (kind === 'alarm-event') {

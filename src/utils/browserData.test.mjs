@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { bookmarkFolder, readBrowserData, resolveAddress, sanitizeBookmarkFolder, savedPages, webUrl } from "./browserData.ts";
+import { bookmarkFolder, readBrowserData, readingPages, resolveAddress, sanitizeBookmarkFolder, savedPages, webUrl } from "./browserData.ts";
 
 test("addresses default to HTTPS and searches are encoded", () => {
     const template = "https://duckduckgo.com/?q=%s";
@@ -56,6 +56,27 @@ test("bookmark folders sanitize, canonicalize specials, and omit the bar", () =>
     }));
     assert.equal(data.bookmarks[0].folder, "Work");
     assert.equal("folder" in data.history[0], false);
+});
+
+test("reading pages sanitize like saved pages and keep only literal read flags", () => {
+    const pages = readingPages([
+        { url: "https://a.example/", title: "A", visitedAt: 5, read: true, folder: "Work" },
+        { url: "https://a.example", title: "Dup", read: false },
+        { url: "https://b.example/", title: "B", read: 1 },
+        { url: "javascript:alert(1)", read: true },
+        { url: "https://c.example/", title: "C", read: "yes" },
+    ]);
+    assert.equal(pages.length, 3);
+    assert.deepEqual(pages[0], { url: "https://a.example/", title: "A", visitedAt: 5, read: true });
+    assert.equal("folder" in pages[0], false, "folders are stripped from reading entries");
+    assert.equal(pages[1].read, false, "truthy non-boolean read flags do not count");
+    assert.equal(pages[2].read, false);
+    assert.deepEqual(readingPages("nope"), []);
+    assert.deepEqual(readingPages(null), []);
+    assert.equal(readingPages([
+        { url: "https://a.example/", read: true },
+        { url: "https://b.example/", read: true },
+    ], 1).length, 1, "limit respected");
 });
 
 test("visit persistence is opt-in and malformed/unknown formats are ignored", () => {

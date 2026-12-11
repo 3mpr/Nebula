@@ -101,6 +101,10 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
   var tabsDetachedListeners = [];
   var tabsReplacedListeners = [];
   var tabsZoomChangeListeners = [];
+  var tabGroupsCreatedListeners = [];
+  var tabGroupsUpdatedListeners = [];
+  var tabGroupsRemovedListeners = [];
+  var tabGroupsMovedListeners = [];
   var actionClickedListeners = [];
   var alarmListeners = [];
   var permissionsAddedListeners = [];
@@ -978,6 +982,17 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
     else if (name === 'replaced' || name === 'replace') fireListeners(tabsReplacedListeners, [payload.addedTabId !== undefined ? payload.addedTabId : tabId, payload.removedTabId]);
     else if (name === 'zoomchange' || name === 'zoom-change') fireListeners(tabsZoomChangeListeners, [payload.zoomChangeInfo && typeof payload.zoomChangeInfo === 'object' ? payload.zoomChangeInfo : payload.zoomInfo && typeof payload.zoomInfo === 'object' ? payload.zoomInfo : payload]);
   }
+  function dispatchTabGroupsEvent(data) {
+    var payload = data && data.payload && typeof data.payload === 'object' ? data.payload : data;
+    if (!payload || typeof payload !== 'object') payload = {};
+    var rawName = payload.name || (data && data.name) || '';
+    var name = String(rawName).replace(/^on/i, '').replace(/^tab-?groups?[-_.]/i, '').toLowerCase();
+    var group = payload.group && typeof payload.group === 'object' ? payload.group : payload;
+    if (name === 'created') fireListeners(tabGroupsCreatedListeners, [group]);
+    else if (name === 'updated') fireListeners(tabGroupsUpdatedListeners, [group]);
+    else if (name === 'removed') fireListeners(tabGroupsRemovedListeners, [group]);
+    else if (name === 'moved') fireListeners(tabGroupsMovedListeners, [group]);
+  }
   function dispatchAlarmEvent(data) {
     var payload = data && data.payload && typeof data.payload === 'object' ? data.payload : data;
     var alarm = undefined;
@@ -1109,6 +1124,10 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
     }
     if (portKind === 'tabs-event') {
       dispatchTabsEvent(data);
+      return;
+    }
+    if (portKind === 'tab-groups-event' || portKind === 'tabGroups-event') {
+      dispatchTabGroupsEvent(data);
       return;
     }
     if (portKind === 'alarm-event' || portKind === 'alarms-event') {
@@ -2458,6 +2477,7 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
     };
     chromeObject.tabGroups = {
       TAB_GROUP_ID_NONE: -1,
+      Color: { GREY: 'grey', BLUE: 'blue', RED: 'red', YELLOW: 'yellow', GREEN: 'green', PINK: 'pink', PURPLE: 'purple', CYAN: 'cyan', ORANGE: 'orange' },
       query: function () {
         var s = takeCallback(arguments);
         var queryInfo = s.args[0] && typeof s.args[0] === 'object' ? s.args[0] : {};
@@ -2472,9 +2492,15 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
         var updateProperties = s.args[1] && typeof s.args[1] === 'object' ? s.args[1] : {};
         return withCallback(request('tabGroups', { op: 'update', groupId: s.args[0], updateProperties: updateProperties }), s.callback);
       },
-      onCreated: listenerRegistry([]),
-      onUpdated: listenerRegistry([]),
-      onRemoved: listenerRegistry([])
+      move: function () {
+        var s = takeCallback(arguments);
+        var moveProperties = s.args[1] && typeof s.args[1] === 'object' ? s.args[1] : {};
+        return withCallback(request('tabGroups', { op: 'move', groupId: s.args[0], moveProperties: moveProperties }), s.callback);
+      },
+      onCreated: listenerRegistry(tabGroupsCreatedListeners),
+      onUpdated: listenerRegistry(tabGroupsUpdatedListeners),
+      onRemoved: listenerRegistry(tabGroupsRemovedListeners),
+      onMoved: listenerRegistry(tabGroupsMovedListeners)
     };
     chromeObject.idle = {
       queryState: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve('active'), s.callback); },

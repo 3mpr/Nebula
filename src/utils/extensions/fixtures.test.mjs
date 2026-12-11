@@ -1427,6 +1427,11 @@ test("fixture6 MV3: dynamic DNR rules, session setAccessLevel, contextMenus, win
 				background: { service_worker: "sw.js" }
 			}),
 			"sw.js": `
+				var tgEvents = [];
+				chrome.tabGroups.onCreated.addListener((g) => tgEvents.push({ name: "created", id: g && g.id, title: g && g.title }));
+				chrome.tabGroups.onUpdated.addListener((g) => tgEvents.push({ name: "updated", id: g && g.id, title: g && g.title }));
+				chrome.tabGroups.onRemoved.addListener((g) => tgEvents.push({ name: "removed", id: g && g.id, title: g && g.title }));
+				chrome.tabGroups.onMoved.addListener((g) => tgEvents.push({ name: "moved", id: g && g.id, title: g && g.title }));
 				chrome.runtime.onMessage.addListener(async (msg) => {
 					if (msg && msg.op === "probe") {
 						await chrome.declarativeNetRequest.updateDynamicRules({
@@ -1442,6 +1447,9 @@ test("fixture6 MV3: dynamic DNR rules, session setAccessLevel, contextMenus, win
 						let tgGetErr = "";
 						try { await chrome.tabGroups.get(9999); } catch (e) { tgGetErr = String((e && e.message) || e); }
 						const tgUpdated = await chrome.tabGroups.update(7, { title: "Work", color: "red", collapsed: true });
+						const tgMoved = await chrome.tabGroups.move(7, { index: -1 });
+						let tgMoveErr = "";
+						try { await chrome.tabGroups.move(9999, { index: 0 }); } catch (e) { tgMoveErr = String((e && e.message) || e); }
 						const idleState = await chrome.idle.queryState(60);
 						const top = await chrome.topSites.get();
 						const cpu = await chrome.system.cpu.getInfo();
@@ -1457,6 +1465,9 @@ test("fixture6 MV3: dynamic DNR rules, session setAccessLevel, contextMenus, win
 							tgUpdatedTitle: tgUpdated && tgUpdated.title,
 							tgUpdatedColor: tgUpdated && tgUpdated.color,
 							tgUpdatedCollapsed: tgUpdated && tgUpdated.collapsed,
+							tgMovedId: tgMoved && tgMoved.id,
+							tgMoveErr,
+							tgEvents: tgEvents,
 							idleState,
 							topLen: top.length,
 							cpus: cpu.numOfProcessors,
@@ -1485,7 +1496,18 @@ test("fixture6 MV3: dynamic DNR rules, session setAccessLevel, contextMenus, win
 			};
 			return { ...sampleGroup };
 		};
+		const movedGroups = [];
+		host.callbacks.moveTabGroup = async (id, props = {}) => {
+			if (id !== 7) throw new Error(`No tab group with id: ${id}.`);
+			movedGroups.push({ id, index: props.index });
+			return { ...sampleGroup };
+		};
 		await host.start();
+		for (const name of ["created", "updated", "removed", "moved"]) {
+			host.broadcastTabGroupsEvent({ name, group: { id: 9, windowId: 1, title: "X", color: "red", collapsed: false } });
+		}
+		await settle();
+		await settle();
 
 		const { makeExtMessage } = world.messaging;
 		const resp = await world.callHost(host, makeExtMessage(extId, "runtime-message", { op: "probe" }));
@@ -1500,6 +1522,15 @@ test("fixture6 MV3: dynamic DNR rules, session setAccessLevel, contextMenus, win
 		assert.equal(resp.payload.tgUpdatedTitle, "Work");
 		assert.equal(resp.payload.tgUpdatedColor, "red");
 		assert.equal(resp.payload.tgUpdatedCollapsed, true);
+		assert.equal(resp.payload.tgMovedId, 7);
+		assert.deepEqual(movedGroups, [{ id: 7, index: -1 }]);
+		assert.match(resp.payload.tgMoveErr, /No tab group with id: 9999/);
+		assert.deepEqual(resp.payload.tgEvents, [
+			{ name: "created", id: 9, title: "X" },
+			{ name: "updated", id: 9, title: "X" },
+			{ name: "removed", id: 9, title: "X" },
+			{ name: "moved", id: 9, title: "X" }
+		]);
 		assert.equal(resp.payload.idleState, "active");
 		assert.equal(resp.payload.topLen, 0);
 		assert.ok(resp.payload.cpus >= 1);
@@ -1542,6 +1573,86 @@ test("fixture6 MV3: dynamic DNR rules, session setAccessLevel, contextMenus, win
 		const derived2 = await world.manifestMod.deriveExtensionIdFromKey("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A");
 		assert.equal(derived1, derived2);
 		assert.match(derived1, /^[a-p]{32}$/);
+	} finally {
+		world.dispose();
+	}
+});
+
+test("fixture7 sidePanel: per-tab options, open validation, openPanelOnActionClick gate", async () => {
+	const world = createWorld({ workerMode: "evaluate" });
+	try {
+		const extId = await world.installFixture("ext-sidepanel", "sidepanel", {
+			"manifest.json": json({
+				manifest_version: 3,
+				name: "Panel Ext",
+				version: "1.0.0",
+				permissions: ["sidePanel"],
+				background: { service_worker: "sw.js" },
+				action: { default_title: "Panel" },
+				side_panel: { default_path: "panel.html" }
+			}),
+			"sw.js": [
+				"chrome.action.onClicked.addListener(function () {",
+				"  globalThis.__spClicks = (globalThis.__spClicks || 0) + 1;",
+				"});",
+				""
+			].join("\n"),
+			"panel.html": "<!DOCTYPE html><html><head><title>Panel</title></head><body>panel</body></html>"
+		});
+		const extKey = extId.id ?? extId;
+		const { host } = world.makeHost([
+			{ id: 3, url: "https://example.com/a", active: true },
+			{ id: 4, url: "https://example.com/b", active: false }
+		]);
+		const opened = [];
+		host.callbacks.openSidePanel = (id, tabId) => opened.push({ id, tabId });
+		await host.start();
+		const worker = world.workerInstances[0];
+		assert.equal(worker.bootError, null, `worker boot failed: ${worker.bootError?.stack ?? worker.bootError}`);
+
+		const { makeExtMessage } = world.messaging;
+		const call = (payload) => world.callHost(host, makeExtMessage(extKey, "side-panel", payload));
+
+		let resp = await call({ op: "setOptions", options: { path: "alt.html", tabId: 3 } });
+		assert.equal(resp.ok, true, JSON.stringify(resp));
+		resp = await call({ op: "getOptions", options: { tabId: 3 } });
+		assert.equal(resp.payload.path, "alt.html");
+		resp = await call({ op: "getOptions", options: {} });
+		assert.equal(resp.payload.path, "panel.html", "global options fall back to the manifest path");
+		assert.equal(resp.payload.enabled, true);
+
+		resp = await call({ op: "setOptions", options: { enabled: false, tabId: 3 } });
+		assert.equal(resp.ok, true);
+		resp = await call({ op: "open", options: { tabId: 3 } });
+		assert.equal(resp.ok, false);
+		assert.match(resp.error, /no side panel is available/);
+		assert.equal(opened.length, 0);
+
+		resp = await call({ op: "open", options: { tabId: 4 } });
+		assert.equal(resp.ok, true, JSON.stringify(resp));
+		assert.deepEqual(opened, [{ id: extKey, tabId: 4 }]);
+
+		resp = await call({ op: "open", options: { tabId: "x" } });
+		assert.equal(resp.ok, false);
+		assert.match(resp.error, /tabId must be a number/);
+
+		assert.deepEqual(host.extensionSidePanelFor(extKey, 3), { path: "alt.html", enabled: false });
+		assert.deepEqual(host.extensionSidePanelFor(extKey, 4), { path: "panel.html", enabled: true });
+
+		// openPanelOnActionClick suppresses action.onClicked and opens the panel.
+		resp = await call({ op: "setPanelBehavior", options: { openPanelOnActionClick: true } });
+		assert.equal(resp.ok, true);
+		const gated = await host.dispatchActionClicked(extKey, { id: 4, url: "https://example.com/b", active: false });
+		assert.equal(gated, true);
+		assert.equal(opened.length, 2);
+		assert.deepEqual(opened[1], { id: extKey, tabId: 4 });
+		assert.equal(worker.vmSandbox.__spClicks, undefined, "onClicked suppressed by the panel gate");
+
+		resp = await call({ op: "setPanelBehavior", options: { openPanelOnActionClick: false } });
+		assert.equal(resp.ok, true);
+		const delivered = await host.dispatchActionClicked(extKey, { id: 4, url: "https://example.com/b", active: false });
+		assert.equal(delivered, true);
+		await waitFor(() => worker.vmSandbox.__spClicks === 1, "onClicked fires when the gate is off");
 	} finally {
 		world.dispose();
 	}

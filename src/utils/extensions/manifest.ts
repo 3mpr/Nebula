@@ -986,7 +986,7 @@ const HOST_DEPENDENT_PERMISSIONS = new Set([
 // `declarativeNetRequest` is supported statically (host request-rules
 // engine honors declarative_net_request rulesets), so it must not appear
 // here; `webRequestBlocking` gets its own known-limitation note below.
-const UNSUPPORTED_PERMISSIONS = ['offscreen', 'sidePanel'] as const;
+const UNSUPPORTED_PERMISSIONS = ['offscreen'] as const;
 
 /**
  * Soft, non-fatal issues with an already-parsed manifest: unknown
@@ -1075,18 +1075,11 @@ export function manifestWarnings(m: ExtensionManifest): string[] {
 	if (typeof record.devtools_page === 'string' && record.devtools_page.trim() !== '') {
 		warnings.push('"devtools_page" is declared but devtools pages are not supported.');
 	}
-	if (!isAbsent(record.side_panel)) {
-		warnings.push('"side_panel" is declared but side panel UI support is limited.');
-	}
 	for (const permission of UNSUPPORTED_PERMISSIONS) {
 		if (!permissionTexts.includes(permission)) continue;
 		if (permission === 'offscreen') {
 			warnings.push(
 				'Permission "offscreen" is declared but offscreen documents are not supported (no offscreen documents).'
-			);
-		} else if (permission === 'sidePanel') {
-			warnings.push(
-				'Permission "sidePanel" is declared but side panel UI support is limited ("side_panel" is not fully supported).'
 			);
 		} else {
 			warnings.push(`Permission "${permission}" is not supported.`);

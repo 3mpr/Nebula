@@ -5,6 +5,15 @@ export interface SavedPage {
     folder?: string;
 }
 
+// Reading List entries: saved-for-later pages, distinct from bookmarks
+// (no folder). `visitedAt` is when the page was added to the list.
+export interface ReadingPage {
+    url: string;
+    title: string;
+    visitedAt: number;
+    read: boolean;
+}
+
 export interface BrowserData {
     version: 1;
     saveVisits: boolean;
@@ -16,6 +25,7 @@ export interface BrowserData {
 export const MAX_TABS = 12;
 export const MAX_BOOKMARKS = 200;
 export const MAX_HISTORY = 500;
+export const MAX_READING_LIST = 500;
 export const BOOKMARKS_BAR_FOLDER = "Bookmarks bar";
 export const OTHER_BOOKMARKS_FOLDER = "Other bookmarks";
 export const MAX_BOOKMARK_FOLDER_LENGTH = 64;
@@ -108,6 +118,27 @@ export function savedPages(value: unknown, limit: number, includeFolder = false)
         if (pages.length >= limit) break;
     }
     return pages;
+}
+
+// Sanitize a stored Reading List with the same whitelist rules as saved
+// pages, preserving each entry's literal-true `read` flag (first entry per
+// canonical URL wins) and stripping bookmark folders.
+export function readingPages(value: unknown, limit = MAX_READING_LIST): ReadingPage[] {
+    if (!Array.isArray(value)) return [];
+    const readByUrl = new Map<string, boolean>();
+    for (const entry of value) {
+        if (!entry || typeof entry !== "object") continue;
+        const url = webUrl((entry as { url?: unknown }).url);
+        if (url && !readByUrl.has(url)) {
+            readByUrl.set(url, (entry as { read?: unknown }).read === true);
+        }
+    }
+    return savedPages(value, limit).map((page) => ({
+        url: page.url,
+        title: page.title,
+        visitedAt: page.visitedAt,
+        read: readByUrl.get(page.url) ?? false,
+    }));
 }
 
 export function readBrowserData(raw: string | null): BrowserData {

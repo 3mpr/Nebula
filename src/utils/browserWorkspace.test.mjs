@@ -101,6 +101,7 @@ async function fixture(initial = null, options = {}) {
             },
         },
     };
+    Object.assign(dependencies, options.dependencies ?? {});
     const context = dom.getInternalVMContext();
     // Imported pure helpers and the simulated page share Error identity in production.
     context.Error = Error;
@@ -1083,8 +1084,21 @@ test("reader mode button appears on article pages and opens a clean reader tab",
         iframe.dispatchEvent(new app.window.Event("load"));
         await settle();
         assert.equal(app.query('[data-action="reader"]').hidden, false, "reader button appears for article pages");
-        app.window.URL.createObjectURL = () => "blob:reader-test";
+        // Hover preview carries the reading-time estimate.
+        app.root.querySelector(".workspace-tab").dispatchEvent(new app.window.MouseEvent("pointerover", { bubbles: true, clientX: 10, clientY: 10 }));
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        assert.match(app.query("[data-tab-preview-meta]").textContent, /1 min read/);
+        let savedBlob;
+        app.window.URL.createObjectURL = (blob) => { savedBlob = blob; return "blob:reader-test"; };
         await app.click("reader");
+        const readerText = await new Promise((resolve, reject) => {
+            const reader = new app.window.FileReader();
+            reader.onload = () => resolve(String(reader.result));
+            reader.onerror = () => reject(reader.error);
+            reader.readAsText(savedBlob);
+        });
+        assert.match(readerText, /sf-reading-meta/);
+        assert.match(readerText, /1 min read/);
         assert.equal(app.root.querySelectorAll('[role="tab"]').length, 2);
         assert.match(app.query("[data-address]").value, /^reader:https:\/\/alpha\.example\/story/);
         assert.ok([...app.root.querySelectorAll("iframe")].some((f) => f.getAttribute("src") === "blob:reader-test"));
@@ -1873,6 +1887,461 @@ test("vertical tabs toggle, rail collapse, and settings postMessage work live an
         assert.equal(app.root.classList.contains("is-vertical-tabs"), false);
         assert.equal(app.root.classList.contains("is-rail-collapsed"), false);
         assert.equal(app.window.localStorage.getItem("superfission-vertical-tabs"), "0");
+    } finally { app.close(); }
+});
+
+test("split view: open via tab menu, swap on secondary select, divider drag, lens guard, close semantics", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://one.example/");
+        await app.click("new-tab");
+        await app.go("https://two.example/");
+        await app.click("new-tab");
+        await app.go("https://three.example/");
+        const wrappers = () => Array.from(app.root.querySelectorAll(".workspace-tab"));
+        const selectTab = (i) => app.root.querySelectorAll('[data-action="select-tab"]')[i].click();
+        const iframes = () => Array.from(app.root.querySelectorAll("iframe"));
+        const stage = () => app.query("[data-stage]");
+        const divider = () => app.query("[data-split-divider]");
+        const openCtxFor = (index) => {
+            wrappers()[index].dispatchEvent(new app.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 20 }));
+        };
+        const pointer = (type, target, clientX, pointerId = 7) => {
+            const event = new app.window.MouseEvent(type, { bubbles: true, cancelable: true, clientX, button: 0 });
+            Object.defineProperties(event, {
+                pointerId: { value: pointerId },
+                isPrimary: { value: true },
+                pointerType: { value: "mouse" },
+            });
+            target.dispatchEvent(event);
+        };
+
+        selectTab(0);
+        await settle();
+        openCtxFor(1);
+        assert.match(app.query("[data-ctx-split-label]").textContent, /Open in split view/);
+        assert.equal(app.query('[data-action="tab-ctx-split"]').disabled, false);
+        await app.click("tab-ctx-split");
+        assert.equal(stage().classList.contains("is-split"), true);
+        assert.equal(divider().hidden, false);
+        assert.equal(iframes()[0].hidden, false, "primary visible");
+        assert.equal(iframes()[1].hidden, false, "secondary visible");
+        assert.equal(iframes()[2].hidden, true, "third tab stays hidden");
+        assert.equal(iframes()[0].style.order, "1");
+        assert.equal(iframes()[1].style.order, "3");
+        assert.match(iframes()[0].style.flexBasis, /50%/);
+        assert.equal(wrappers()[1].classList.contains("is-split-secondary"), true);
+
+        // Lens refuses to start while split is active.
+        await app.click("lens-start");
+        assert.equal(app.query("[data-lens-overlay]").hidden, true);
+
+        // Clicking the secondary swaps panes.
+        selectTab(1);
+        await settle();
+        assert.equal(app.query("[data-address]").value, "https://two.example/");
+        assert.equal(app.query('[role="tab"][aria-selected="true"]').dataset.id, wrappers()[1].dataset.id);
+        assert.equal(iframes()[1].style.order, "1", "new primary is first pane");
+        assert.equal(iframes()[0].style.order, "3", "old primary became secondary");
+        assert.equal(wrappers()[0].classList.contains("is-split-secondary"), true);
+
+        // Divider drag resizes and persists only on release (clamped 20%).
+        const rect = { x: 0, y: 0, width: 1000, height: 800, left: 0, top: 0, right: 1000, bottom: 800, toJSON: () => ({}) };
+        stage().getBoundingClientRect = () => rect;
+        pointer("pointerdown", divider(), 500);
+        pointer("pointermove", divider(), 300);
+        assert.match(iframes()[1].style.flexBasis, /30%/, "primary follows divider");
+        assert.equal(app.window.localStorage.getItem("superfission-split-ratio"), null, "not persisted mid-drag");
+        pointer("pointermove", divider(), 50);
+        assert.match(iframes()[1].style.flexBasis, /20%/, "ratio clamped");
+        pointer("pointerup", divider(), 50);
+        assert.equal(app.window.localStorage.getItem("superfission-split-ratio"), "0.2");
+
+        // Selecting a third tab closes the split.
+        selectTab(2);
+        await settle();
+        assert.equal(stage().classList.contains("is-split"), false);
+        assert.equal(divider().hidden, true);
+        assert.equal(iframes()[2].hidden, false);
+        assert.equal(iframes()[0].hidden, true);
+
+        // Reopen (active=three, secondary=one), then close the secondary pane.
+        openCtxFor(0);
+        await app.click("tab-ctx-split");
+        assert.equal(stage().classList.contains("is-split"), true);
+        const secondaryId = wrappers()[0].dataset.id;
+        app.root.querySelector(`[data-action="close-tab"][data-id="${secondaryId}"]`).click();
+        await settle();
+        assert.equal(stage().classList.contains("is-split"), false, "closing secondary closes split");
+        assert.equal(iframes().length, 2);
+        assert.equal(app.query("[data-address]").value, "https://three.example/");
+
+        // Reopen (secondary=two), then close the primary: secondary takes over alone.
+        const twoIndex = wrappers().findIndex((w) => w.querySelector('[role="tab"]').getAttribute("aria-label")?.startsWith("two.example"));
+        openCtxFor(twoIndex);
+        await app.click("tab-ctx-split");
+        assert.equal(stage().classList.contains("is-split"), true);
+        const primaryId = app.query('[role="tab"][aria-selected="true"]').dataset.id;
+        app.root.querySelector(`[data-action="close-tab"][data-id="${primaryId}"]`).click();
+        await settle();
+        assert.equal(stage().classList.contains("is-split"), false);
+        assert.equal(app.query("[data-address]").value, "https://two.example/");
+    } finally { app.close(); }
+});
+
+test("extension side panel: open/toggle, action-click precedence, per-tab path and disable sync", async () => {
+    const hosts = [];
+    const renders = [];
+    let disableSecondTab = false;
+    const fakeManifest = {
+        name: "Panel Ext",
+        action: { default_title: "Panel Ext" },
+        side_panel: { default_path: "panel.html" },
+    };
+    const fakeRecord = { id: "ext-a", enabled: true, name: "Panel Ext", manifest: fakeManifest };
+    class FakeHost {
+        constructor(callbacks) {
+            this.callbacks = callbacks;
+            this.clicked = [];
+            hosts.push(this);
+        }
+        async start() {}
+        dispose() {}
+        async listExtensions() { return [fakeRecord]; }
+        extensionActionPopupFor() { return null; }
+        async dispatchActionClicked(extId) { this.clicked.push(extId); return true; }
+        extensionSidePanelFor(extId, tabId) {
+            if (tabId === 2 && disableSecondTab) return { path: "alt.html", enabled: false };
+            return { path: tabId === 2 ? "alt.html" : "panel.html", enabled: true };
+        }
+        extensionSidePanelOpenOnActionClick() { return true; }
+        broadcastTabsEvent() {}
+        broadcastTabGroupsEvent() {}
+        async applyContentScripts() {}
+    }
+    const app = await fixture(null, {
+        dependencies: {
+            "./extensions/host": { ExtensionHost: FakeHost },
+            "./extensions/store": {
+                getExtension: async () => fakeRecord,
+                listExtensions: async () => [fakeRecord],
+            },
+            "./extensions/popup": {
+                renderExtensionPopup: async (body, ext, opts) => {
+                    renders.push(opts?.popupOverride);
+                    body.replaceChildren(body.ownerDocument.createElement("iframe"));
+                    return true;
+                },
+                revokeExtensionPopupBlobUrls: () => {},
+            },
+        },
+    });
+    try {
+        await settle(); await settle(); await settle(); await settle();
+        const host = hosts[0];
+        assert.ok(host, "fake extension host constructed");
+        await app.go("https://one.example/");
+        const tabsNow = await host.callbacks.queryTabs({});
+        const firstId = tabsNow[0].id;
+
+        // chrome.sidePanel.open via the host callback renders the manifest panel docked.
+        host.callbacks.openSidePanel("ext-a", firstId);
+        await settle(); await settle(); await settle();
+        const panel = () => app.query("[data-extension-sidepanel]");
+        assert.ok(panel(), "side panel mounted in stage");
+        assert.equal(panel().hidden, false);
+        assert.equal(app.query("[data-stage]").classList.contains("is-ext-sidepanel-docked"), true);
+        assert.deepEqual(renders, ["panel.html"]);
+        assert.match(panel().querySelector(".workspace-ext-sidepanel-title").textContent, /Panel Ext/);
+
+        // Repeat open toggles it closed.
+        host.callbacks.openSidePanel("ext-a", firstId);
+        await settle();
+        assert.equal(panel(), null, "second open toggles closed");
+
+        // Toolbar action with openPanelOnActionClick opens the panel and suppresses onClicked.
+        const actionBtn = app.query('[data-action="extension-action"][data-ext-id="ext-a"]');
+        assert.ok(actionBtn, "extension toolbar button rendered");
+        actionBtn.click();
+        await settle(); await settle(); await settle();
+        assert.ok(panel(), "action click opened the side panel");
+        assert.deepEqual(host.clicked, [], "dispatchActionClicked suppressed");
+
+        // Switching to a tab with a different per-tab path re-renders that path.
+        await app.click("new-tab");
+        await app.go("https://two.example/");
+        await settle(); await settle(); await settle();
+        assert.equal(renders.at(-1), "alt.html", "per-tab path applied on tab switch");
+        assert.equal(panel().hidden, false);
+
+        // Disabling the panel for the active tab hides (but keeps) it on next select.
+        disableSecondTab = true;
+        const selectTab = (i) => app.root.querySelectorAll('[data-action="select-tab"]')[i].click();
+        selectTab(0);
+        await settle(); await settle(); await settle();
+        selectTab(1);
+        await settle();
+        assert.ok(panel(), "panel stays mounted while disabled");
+        assert.equal(panel().hidden, true);
+        assert.equal(app.query("[data-stage]").classList.contains("is-ext-sidepanel-docked"), false);
+
+        // Escape closes it entirely.
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await settle();
+        assert.equal(panel(), null);
+    } finally { app.close(); }
+});
+
+test("extras: Ctrl+Shift+K cloak toggles title/icon, Ctrl+Shift+C copies URL, group chip hover preview", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://first.example/");
+        await app.click("new-tab");
+        await app.go("https://second.example/");
+        const key = (init) => app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { bubbles: true, ...init }));
+
+        // Cloak on/off restores the original title.
+        app.window.document.title = "Superfission";
+        key({ key: "k", ctrlKey: true, shiftKey: true });
+        await settle();
+        assert.equal(app.window.document.title, "Google Docs");
+        assert.ok(app.window.document.querySelector('link[rel="icon"]'), "cloak favicon link present");
+        key({ key: "k", ctrlKey: true, shiftKey: true });
+        await settle();
+        assert.equal(app.window.document.title, "Superfission");
+        assert.equal(app.window.document.querySelector('link[rel="icon"]'), null, "created cloak icon removed on restore");
+
+        // Copy page URL shortcut.
+        let copied = "";
+        Object.defineProperty(app.window.navigator, "clipboard", {
+            configurable: true,
+            value: { writeText: async (text) => { copied = text; } },
+        });
+        key({ key: "c", ctrlKey: true, shiftKey: true });
+        await settle();
+        assert.equal(copied, "https://second.example/");
+
+        // Group both tabs cyan and hover the chip: preview lists members.
+        const openCtxFor = (index) => {
+            app.root.querySelectorAll(".workspace-tab")[index]
+                .dispatchEvent(new app.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 20 }));
+        };
+        openCtxFor(0);
+        app.query('[data-action="tab-ctx-group"][data-color="cyan"]').click();
+        await settle();
+        openCtxFor(1);
+        app.query('[data-action="tab-ctx-group"][data-color="cyan"]').click();
+        await settle();
+        const chip = app.query(".workspace-tab-group-chip");
+        assert.ok(chip);
+        chip.dispatchEvent(new app.window.MouseEvent("pointerover", { bubbles: true, clientX: 10, clientY: 10 }));
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const preview = app.query("[data-tab-preview]");
+        assert.equal(preview.hidden, false);
+        assert.match(app.query("[data-tab-preview-title]").textContent, /Cyan/);
+        assert.match(app.query("[data-tab-preview-sub]").textContent, /first\.example/);
+        assert.match(app.query("[data-tab-preview-meta]").textContent, /2 tabs/);
+        chip.dispatchEvent(new app.window.MouseEvent("pointerout", { bubbles: true }));
+        await settle();
+        assert.equal(preview.hidden, true);
+    } finally { app.close(); }
+});
+
+test("translate: menu and tab-context actions open a translate.goog tab for web pages only", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://news.example.com/story?x=1");
+        const tabsBefore = app.root.querySelectorAll(".workspace-tab").length;
+        await app.click("translate-page");
+        await settle();
+        assert.equal(app.root.querySelectorAll(".workspace-tab").length, tabsBefore + 1, "translate opens a new tab");
+        const dest = app.state.navigations.at(-1);
+        assert.match(dest, /news-example-com-translate\.goog\/story\?x=1&_x_tr_sl=auto&_x_tr_tl=en/);
+
+        // Tab context menu on a web tab is enabled; on an internal tab disabled.
+        const openCtx = (index) => app.root.querySelectorAll(".workspace-tab")[index]
+            .dispatchEvent(new app.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 20 }));
+        openCtx(0);
+        assert.equal(app.query('[data-action="tab-ctx-translate"]').disabled, false);
+        app.query("[data-tab-menu]").hidden = true;
+
+        // Site info translate button follows the same gating.
+        await app.click("toggle-site-info");
+        assert.equal(app.query("[data-site-translate-btn]").disabled, false);
+        await app.click("close-site-info");
+
+        await app.go("sf://ai");
+        const aiIndex = Array.from(app.root.querySelectorAll(".workspace-tab")).findIndex((w) => w.classList.contains("is-active"));
+        openCtx(aiIndex);
+        assert.equal(app.query('[data-action="tab-ctx-translate"]').disabled, true, "internal tabs cannot be translated");
+    } finally { app.close(); }
+});
+
+test("reading list: tab menu + popover add, badge counts unread, opening marks read, remove is independent", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://article.example/story");
+        const openCtx = () => {
+            app.root.querySelector(".workspace-tab")
+                .dispatchEvent(new app.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 20 }));
+        };
+        const stored = () => JSON.parse(app.window.localStorage.getItem("superfission-reading-list") ?? "[]");
+
+        // Tab menu: add to reading list.
+        openCtx();
+        assert.match(app.query("[data-ctx-reading-label]").textContent, /Add to reading list/);
+        assert.equal(app.query('[data-action="tab-ctx-reading"]').disabled, false);
+        await app.click("tab-ctx-reading");
+        assert.equal(stored().length, 1);
+        assert.equal(stored()[0].url, "https://article.example/story");
+        assert.equal(stored()[0].read, false);
+        assert.equal(app.query("[data-reading-unread-badge]").hidden, false);
+        assert.equal(app.query("[data-reading-unread-badge]").textContent, "1");
+        assert.match(app.query('[data-library-tab="reading"]').getAttribute("aria-label"), /1 unread/);
+
+        // Reopening the menu offers removal; adding again via the popover keeps one entry.
+        openCtx();
+        assert.match(app.query("[data-ctx-reading-label]").textContent, /Remove from reading list/);
+        app.query("[data-tab-menu]").hidden = true;
+        await app.click("bookmark");
+        assert.equal(app.query("[data-bookmark-reading]").checked, true, "popover reflects reading membership");
+        app.query("[data-bookmark-form]").dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+        await settle();
+        assert.equal(stored().length, 1, "popover save does not duplicate the entry");
+
+        // Library: reading tab lists the entry unread; folder select hidden.
+        await app.click("show-reading");
+        assert.equal(app.query("[data-library]").hidden, false);
+        assert.equal(app.query("[data-library-title]").textContent, "Reading list");
+        assert.equal(app.query("[data-library-folder]").hidden, true);
+        const row = app.query('[data-library-items] [data-action="open-page"]');
+        assert.equal(row.dataset.read, "false");
+        assert.match(row.getAttribute("aria-label"), /\(unread\)/);
+
+        // Opening from the library marks it read and clears the badge.
+        await app.click("open-page");
+        await settle();
+        assert.equal(stored()[0].read, true);
+        assert.equal(app.query("[data-reading-unread-badge]").hidden, true);
+
+        // Remove via library row; the bookmark must survive.
+        await app.click("show-reading");
+        await app.click("remove-page");
+        assert.equal(stored().length, 0);
+        assert.match(app.state.raw ?? "", /article\.example/, "bookmark persists independently");
+    } finally { app.close(); }
+});
+
+test("chrome.tabGroups: lifecycle events fire on group/rename/collapse/close and move() reorders as a block", async () => {
+    const hosts = [];
+    class FakeHost {
+        constructor(callbacks) {
+            this.callbacks = callbacks;
+            this.groupEvents = [];
+            this.tabsEvents = [];
+            hosts.push(this);
+        }
+        async start() {}
+        dispose() {}
+        async listExtensions() { return []; }
+        broadcastTabsEvent(payload) { this.tabsEvents.push(JSON.parse(JSON.stringify(payload))); }
+        broadcastTabGroupsEvent(payload) { this.groupEvents.push(JSON.parse(JSON.stringify(payload))); }
+    }
+    const app = await fixture(null, { dependencies: { "./extensions/host": { ExtensionHost: FakeHost } } });
+    try {
+        await settle(); await settle(); await settle();
+        const host = hosts[0];
+        assert.ok(host, "fake extension host constructed");
+        await app.go("https://first.example/");
+        await app.click("new-tab");
+        await app.go("https://second.example/");
+        await app.click("new-tab");
+        await app.go("https://third.example/");
+        const wrappers = () => Array.from(app.root.querySelectorAll(".workspace-tab"));
+        const order = () => wrappers().map((w) => w.dataset.id);
+        const openCtxFor = (index) => {
+            wrappers()[index].dispatchEvent(new app.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 20 }));
+        };
+        const names = () => host.groupEvents.map((e) => e.name);
+
+        // Group first tab -> created; second tab joins same color -> no new group event.
+        openCtxFor(0);
+        app.query('[data-action="tab-ctx-group"][data-color="cyan"]').click();
+        await settle();
+        assert.deepEqual(names(), ["created"]);
+        const groupId = host.groupEvents[0].group.id;
+        assert.equal(host.groupEvents[0].group.color, "cyan");
+        openCtxFor(1);
+        app.query('[data-action="tab-ctx-group"][data-color="cyan"]').click();
+        await settle();
+        assert.deepEqual(names(), ["created"], "joining an existing group fires no group event");
+
+        // Rename -> updated with same id.
+        openCtxFor(0);
+        const nameInput = app.query("[data-tab-group-name]");
+        nameInput.value = "Work";
+        nameInput.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        await settle();
+        assert.deepEqual(names(), ["created", "updated"]);
+        assert.equal(host.groupEvents[1].group.id, groupId);
+        assert.equal(host.groupEvents[1].group.title, "Work");
+
+        // Collapse via chip -> updated{collapsed:true}; activating a member expands -> updated{collapsed:false}.
+        app.query(".workspace-tab-group-chip").click();
+        await settle();
+        assert.equal(host.groupEvents.at(-1).name, "updated");
+        assert.equal(host.groupEvents.at(-1).group.collapsed, true);
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Tab", ctrlKey: true, bubbles: true }));
+        await settle();
+        assert.equal(host.groupEvents.at(-1).name, "updated");
+        assert.equal(host.groupEvents.at(-1).group.collapsed, false);
+
+        // move() to the end, then back to 0: block moves, per-tab + group moved events fire.
+        const initialOrder = order();
+        host.groupEvents.length = 0;
+        host.tabsEvents.length = 0;
+        const movedGroup = await host.callbacks.moveTabGroup(groupId, { index: -1 });
+        assert.equal(movedGroup.id, groupId);
+        assert.deepEqual(order(), [initialOrder[2], initialOrder[0], initialOrder[1]]);
+        assert.deepEqual(names(), ["moved"]);
+        assert.equal(host.tabsEvents.filter((e) => e.name === "moved").length, 2);
+        await host.callbacks.moveTabGroup(groupId, { index: 0 });
+        assert.deepEqual(order(), initialOrder);
+
+        // Errors: unknown id, missing index.
+        await assert.rejects(() => host.callbacks.moveTabGroup(9999, { index: 0 }), /No tab group with id: 9999/);
+        await assert.rejects(() => host.callbacks.moveTabGroup(groupId, {}), /Missing index/);
+
+        // Pinned boundary: pin the third tab, then move(0) must clamp behind it (no-op here).
+        openCtxFor(2);
+        await app.click("tab-ctx-pin");
+        assert.equal(wrappers()[0].classList.contains("is-pinned"), true);
+        host.groupEvents.length = 0;
+        await host.callbacks.moveTabGroup(groupId, { index: 0 });
+        assert.equal(wrappers()[0].classList.contains("is-pinned"), true, "group did not enter the pinned prefix");
+        assert.deepEqual(names(), [], "clamped no-op move fires no group event");
+
+        // One API update with title+collapsed coalesces to a single updated event.
+        await host.callbacks.updateTabGroup(groupId, { title: "Work2", collapsed: true });
+        assert.equal(host.groupEvents.length, 1);
+        assert.equal(host.groupEvents[0].name, "updated");
+        assert.equal(host.groupEvents[0].group.title, "Work2");
+        assert.equal(host.groupEvents[0].group.collapsed, true);
+        await host.callbacks.updateTabGroup(groupId, { collapsed: false });
+
+        // Closing members one by one: removed fires only with the last member.
+        host.groupEvents.length = 0;
+        const memberIds = wrappers().filter((w) => w.dataset.groupName === "Work2").map((w) => w.dataset.id);
+        assert.equal(memberIds.length, 2);
+        const closeById = (id) => app.root.querySelector(`[data-action="close-tab"][data-id="${id}"]`).click();
+        closeById(memberIds[0]);
+        await settle();
+        assert.deepEqual(names(), [], "group survives with one member");
+        closeById(memberIds[1]);
+        await settle();
+        assert.deepEqual(names(), ["removed"]);
+        assert.equal(host.groupEvents[0].group.id, groupId);
+        assert.equal(host.groupEvents[0].group.title, "Work2");
     } finally { app.close(); }
 });
 
