@@ -1,6 +1,7 @@
 ---
 interface Inputs {
     input: boolean;
+    id?: string;
     required?: boolean;
     placeholder?: string;
     validate?: boolean;
@@ -49,7 +50,7 @@ const { title, description, input, select, both, button } = Astro.props;
     <div class="flex h-full w-full flex-grow flex-col justify-end gap-4">
         <!-- We only want to render an input if it's enabled -->
         {(input.input && !both.enabled) &&
-            <input aria-label={title} class="h-11 w-full rounded-xl border border-input-border-color/70 bg-input p-3 text-sm text-input-text placeholder:text-input-text/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color" required={input.required} placeholder={input.placeholder} />
+            <input aria-label={title} id={input.id} class="h-11 w-full rounded-xl border border-input-border-color/70 bg-input p-3 text-sm text-input-text placeholder:text-input-text/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color" required={input.required} placeholder={input.placeholder} />
         }
         <!-- Same with dropdown selections -->
         {select.select &&

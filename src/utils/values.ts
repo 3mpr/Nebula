@@ -97,6 +97,7 @@ interface SettingsVals {
     proxy: {
       searchEngine: string,
       wispServer: string,
+      userAgent: string,
         transport: {
             key: string,
             available: { 
@@ -136,6 +137,7 @@ const SettingsVals: SettingsVals = {
   proxy: {
       searchEngine: "searchEngine",
       wispServer: "wispServer",
+      userAgent: "proxyUserAgent",
         transport: {
             key: "transport",
             available: {

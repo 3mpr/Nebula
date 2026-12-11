@@ -5,6 +5,7 @@
     import { defaultStore } from "@utils/storage";
     import { Settings } from "@utils/settings";
     import { SettingsVals, resolveWispServer } from "@utils/values";
+    import { installProxyUserAgent } from "@utils/proxyUserAgent";
     import { log } from "@utils/index";
     import { Marketplace } from "@utils/marketplace";
     import { installMarketplaceBridge } from "@utils/marketplaceBridge";
@@ -122,6 +123,7 @@
           }
         });
         installProxyContext(window.controller);
+        await installProxyUserAgent(window.controller);
         log({ type: 'info', bg: true, prefix: true }, `General init completed! \n\nServiceWorker: ${serviceWorker.active?.state}`);
         return mp;
     }

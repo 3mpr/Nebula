@@ -37,6 +37,17 @@ const t = useTranslations(lang);
             select={{ select: false }}
             both={{ enabled: false }}
         />
+        <div class="w-64">
+            <SettingsCard
+                title="User-Agent"
+                description="Change navigator.userAgent and the HTTP User-Agent seen by proxied sites. Other browser hints may still reveal your actual browser. Leave blank to use your browser default."
+                input={{ input: true, id: 'proxyuseragent', placeholder: 'Blank uses browser default' }}
+                button={{ name: 'Save User-Agent', id: 'saveproxyuseragent' }}
+                select={{ select: false }}
+                both={{ enabled: false }}
+            />
+            <p id="proxyuseragentfeedback" class="mt-2 text-sm text-text-color" role="status" aria-live="polite"></p>
+        </div>
     </div>
     </SettingsSection>
   </SettingsLayout>
@@ -47,12 +58,16 @@ const t = useTranslations(lang);
     import { defaultStore } from "@utils/storage";
     import { SettingsVals } from "@utils/values";
     import { Elements } from "@utils/index";
+    import { saveProxyUserAgent } from "@utils/proxyUserAgent";
 
     const handler = async () => {
         const els = Elements.select([
             { type: 'id', val: 'lang' },
             { type: 'id', val: 'setlang' },
-            { type: 'id', val: 'resetinstance' }
+            { type: 'id', val: 'resetinstance' },
+            { type: 'id', val: 'proxyuseragent' },
+            { type: 'id', val: 'saveproxyuseragent' },
+            { type: 'id', val: 'proxyuseragentfeedback' }
         ]);
         const lang = await defaultStore.getVal(SettingsVals.i18n.lang);
         const val = Elements.exists<HTMLSelectElement>(await els.next());
@@ -64,6 +79,36 @@ const t = useTranslations(lang);
         });
 
         const resetButton = Elements.exists<HTMLButtonElement>(await els.next());
+        const userAgentInput = Elements.exists<HTMLInputElement>(await els.next());
+        const saveUserAgentButton = Elements.exists<HTMLButtonElement>(await els.next());
+        const userAgentFeedback = Elements.exists<HTMLParagraphElement>(await els.next());
+        userAgentInput.value = await defaultStore.getVal(SettingsVals.proxy.userAgent) ?? "";
+        userAgentInput.autocomplete = "off";
+        userAgentInput.spellcheck = false;
+        Elements.attachEvent(saveUserAgentButton, "click", async () => {
+            saveUserAgentButton.disabled = true;
+            userAgentFeedback.textContent = "";
+            try {
+                const savedUserAgent = await saveProxyUserAgent(userAgentInput.value);
+                userAgentInput.value = savedUserAgent ?? "";
+                userAgentFeedback.dataset.state = "success";
+                userAgentFeedback.classList.add("text-green-500");
+                userAgentFeedback.classList.remove("text-red-500");
+                userAgentFeedback.textContent = savedUserAgent
+                    ? "User-Agent saved."
+                    : "User-Agent override cleared.";
+            } catch (error) {
+                userAgentFeedback.dataset.state = "error";
+                userAgentFeedback.classList.add("text-red-500");
+                userAgentFeedback.classList.remove("text-green-500");
+                userAgentFeedback.textContent = error instanceof Error
+                    ? error.message
+                    : "Could not save the User-Agent override.";
+            } finally {
+                saveUserAgentButton.disabled = false;
+            }
+        });
+
         Elements.attachEvent(resetButton, "click", async () => {
             const t = await navigator.serviceWorker.getRegistrations();
             t.map(async (reg) => {
