@@ -2722,9 +2722,23 @@ export function backgroundPageShimSource(
   var tabGroups = {
     TAB_GROUP_ID_NONE: -1,
     Color: { GREY: 'grey', BLUE: 'blue', RED: 'red', YELLOW: 'yellow', GREEN: 'green', PINK: 'pink', PURPLE: 'purple', CYAN: 'cyan', ORANGE: 'orange' },
-    query: dualMethod([]),
-    get: makeRejectFn('tabGroups.get'),
-    update: makeRejectFn('tabGroups.update'),
+    query: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var queryInfo = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('tabGroups', { op: 'query', queryInfo: queryInfo });
+      return invoke(promise, split.callback);
+    },
+    get: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var promise = request('tabGroups', { op: 'get', groupId: split.args[0] });
+      return invoke(promise, split.callback);
+    },
+    update: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var updateProperties = isObject(split.args[1]) ? split.args[1] : {};
+      var promise = request('tabGroups', { op: 'update', groupId: split.args[0], updateProperties: updateProperties });
+      return invoke(promise, split.callback);
+    },
     move: makeRejectFn('tabGroups.move'),
     onCreated: silentEvent(),
     onUpdated: silentEvent(),

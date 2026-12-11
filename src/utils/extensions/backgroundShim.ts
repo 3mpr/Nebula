@@ -2495,10 +2495,21 @@ export function backgroundShimSource(
     Color: { GREY: 'grey', BLUE: 'blue', RED: 'red', YELLOW: 'yellow', GREEN: 'green', PINK: 'pink', PURPLE: 'purple', CYAN: 'cyan', ORANGE: 'orange' },
     query: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
-      return invoke(Promise.resolve([]), split.callback);
+      var queryInfo = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('tabGroups', { op: 'query', queryInfo: queryInfo });
+      return invoke(promise, split.callback);
     },
-    get: makeRejectFn('tabGroups.get'),
-    update: makeRejectFn('tabGroups.update'),
+    get: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var promise = request('tabGroups', { op: 'get', groupId: split.args[0] });
+      return invoke(promise, split.callback);
+    },
+    update: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var updateProperties = isObject(split.args[1]) ? split.args[1] : {};
+      var promise = request('tabGroups', { op: 'update', groupId: split.args[0], updateProperties: updateProperties });
+      return invoke(promise, split.callback);
+    },
     move: makeRejectFn('tabGroups.move'),
     onCreated: createEvent().event,
     onUpdated: createEvent().event,

@@ -1439,6 +1439,9 @@ test("fixture6 MV3: dynamic DNR rules, session setAccessLevel, contextMenus, win
 						const wins = await chrome.windows.getAll({ populate: true });
 						const selfInfo = await chrome.management.getSelf();
 						const groups = await chrome.tabGroups.query({});
+						let tgGetErr = "";
+						try { await chrome.tabGroups.get(9999); } catch (e) { tgGetErr = String((e && e.message) || e); }
+						const tgUpdated = await chrome.tabGroups.update(7, { title: "Work", color: "red", collapsed: true });
 						const idleState = await chrome.idle.queryState(60);
 						const top = await chrome.topSites.get();
 						const cpu = await chrome.system.cpu.getInfo();
@@ -1450,6 +1453,10 @@ test("fixture6 MV3: dynamic DNR rules, session setAccessLevel, contextMenus, win
 							tabCount: wins[0] && Array.isArray(wins[0].tabs) ? wins[0].tabs.length : 0,
 							selfId: selfInfo.id,
 							groupsLen: groups.length,
+							tgGetErr,
+							tgUpdatedTitle: tgUpdated && tgUpdated.title,
+							tgUpdatedColor: tgUpdated && tgUpdated.color,
+							tgUpdatedCollapsed: tgUpdated && tgUpdated.collapsed,
 							idleState,
 							topLen: top.length,
 							cpus: cpu.numOfProcessors,
@@ -1462,6 +1469,22 @@ test("fixture6 MV3: dynamic DNR rules, session setAccessLevel, contextMenus, win
 		const shownNotifs = [];
 		const { host } = world.makeHost([{ id: 1, url: "https://example.com/page", active: true }]);
 		host.callbacks.showNotification = (id, details) => shownNotifs.push({ id, details });
+		let sampleGroup = { id: 7, windowId: 1, title: "", color: "blue", collapsed: false };
+		host.callbacks.queryTabGroups = async (info = {}) => (info.color === "red" ? [] : [{ ...sampleGroup }]);
+		host.callbacks.getTabGroup = async (id) => {
+			if (id !== 7) throw new Error(`No tab group with id: ${id}.`);
+			return { ...sampleGroup };
+		};
+		host.callbacks.updateTabGroup = async (id, props = {}) => {
+			if (id !== 7) throw new Error(`No tab group with id: ${id}.`);
+			sampleGroup = {
+				...sampleGroup,
+				title: typeof props.title === "string" ? props.title : sampleGroup.title,
+				color: typeof props.color === "string" ? props.color : sampleGroup.color,
+				collapsed: typeof props.collapsed === "boolean" ? props.collapsed : sampleGroup.collapsed
+			};
+			return { ...sampleGroup };
+		};
 		await host.start();
 
 		const { makeExtMessage } = world.messaging;
@@ -1472,7 +1495,11 @@ test("fixture6 MV3: dynamic DNR rules, session setAccessLevel, contextMenus, win
 		assert.equal(resp.payload.winCount, 1);
 		assert.equal(resp.payload.tabCount, 1);
 		assert.equal(resp.payload.selfId, extId);
-		assert.equal(resp.payload.groupsLen, 0);
+		assert.equal(resp.payload.groupsLen, 1);
+		assert.match(resp.payload.tgGetErr, /No tab group with id: 9999/);
+		assert.equal(resp.payload.tgUpdatedTitle, "Work");
+		assert.equal(resp.payload.tgUpdatedColor, "red");
+		assert.equal(resp.payload.tgUpdatedCollapsed, true);
 		assert.equal(resp.payload.idleState, "active");
 		assert.equal(resp.payload.topLen, 0);
 		assert.ok(resp.payload.cpus >= 1);

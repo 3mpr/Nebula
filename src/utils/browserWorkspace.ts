@@ -146,10 +146,32 @@ interface ExtensionTabCreateProps {
     [key: string]: unknown;
 }
 
+interface ChromeTabGroupLike {
+    id: number;
+    windowId: number;
+    title: string;
+    color: string;
+    collapsed: boolean;
+}
+
+interface ExtensionTabGroupQueryInfo {
+    windowId?: number;
+    color?: string;
+    collapsed?: boolean;
+    title?: string;
+}
+
+interface ExtensionTabGroupUpdateProps {
+    title?: string;
+    color?: string;
+    collapsed?: boolean;
+}
+
 interface ExtensionTabUpdateProps {
     url?: string;
     active?: boolean;
     pinned?: boolean;
+    groupId?: number;
     discarded?: boolean;
     [key: string]: unknown;
 }
@@ -208,7 +230,7 @@ const SF_ROUTES: Record<string, string> = {
     settings: "settings/appearance", appearance: "settings/appearance",
     connection: "settings/pr", proxy: "settings/pr", tab: "settings/tab",
     misc: "settings/misc", credits: "settings/credits", browser: "browser",
-    downloads: "downloads", history: "history", bookmarks: "bookmarks",
+    downloads: "downloads", history: "history", bookmarks: "bookmarks", shortcuts: "shortcuts",
 };
 const SF_CANONICAL_ROUTES = new Set(Object.values(SF_ROUTES));
 const SF_TITLES: Record<string, string> = {
@@ -216,7 +238,7 @@ const SF_TITLES: Record<string, string> = {
     "settings/appearance": "Appearance", "settings/pr": "Connection settings",
     "settings/tab": "Tab settings", "settings/misc": "Miscellaneous",
     "settings/credits": "Credits", browser: "Browser", downloads: "Downloads",
-    history: "History", bookmarks: "Bookmarks",
+    history: "History", bookmarks: "Bookmarks", shortcuts: "Keyboard shortcuts",
 };
 const SF_OMNIBOX_PAGES: Array<{ value: string; title: string }> = [
     { value: "sf://ai", title: "AI chat" },
@@ -231,6 +253,7 @@ const SF_OMNIBOX_PAGES: Array<{ value: string; title: string }> = [
     { value: "sf://downloads", title: "Downloads" },
     { value: "sf://history", title: "History" },
     { value: "sf://bookmarks", title: "Bookmarks" },
+    { value: "sf://shortcuts", title: "Keyboard shortcuts" },
 ];
 
 const GLOBE_PATH = "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM3 12h18M12 3a18 18 0 0 1 0 18 18 18 0 0 1 0-18Z";
@@ -251,6 +274,7 @@ const SITE_GLYPHS: Array<[string, string]> = [
 
 const STORAGE_KEY = "browserWorkspace";
 const HOST_ZOOM_KEY = "browserWorkspaceZoom";
+const CUSTOM_SHORTCUTS_KEY = "superfission-custom-shortcuts";
 const MAX_HOST_ZOOM = 100;
 const DEFAULT_SHORTCUTS = [
     { title: "Google", url: "https://www.google.com/" },
@@ -345,6 +369,9 @@ export function defineBrowserWorkspace(): void {
         private collapsedTabGroups = new Set<string>();
         private tabGroupIds = new Map<string, number>();
         private nextTabGroupId = 1;
+        private groupMenuKey = "";
+        private shortcutsPopOpen = false;
+        private customShortcuts: Array<{ title: string; url: string }> = [];
         private frameKeyboardDocs = new WeakSet<Document>();
         private frameContextDocs = new WeakSet<Document>();
         private faviconCache = new Map<string, string>();
@@ -418,6 +445,8 @@ export function defineBrowserWorkspace(): void {
             this.hideTabPreview();
             this.closeBookmarkPopover(false);
             this.closeMediaSessions();
+            this.closeGroupContextMenu();
+            this.closeShortcutsPopover();
             this.closeFindBar();
             this.closeTabSearch();
             this.closeSiteInfo();
@@ -487,6 +516,27 @@ export function defineBrowserWorkspace(): void {
                 }
             } catch {
                 this.collapsedTabGroups = new Set();
+            }
+            try {
+                const rawShortcuts = localStorage.getItem(CUSTOM_SHORTCUTS_KEY);
+                const parsedShortcuts: unknown = rawShortcuts ? JSON.parse(rawShortcuts) : [];
+                if (Array.isArray(parsedShortcuts)) {
+                    const seenShortcuts = new Set<string>();
+                    for (const entry of parsedShortcuts) {
+                        if (!entry || typeof entry !== "object") continue;
+                        const record = entry as { title?: unknown; url?: unknown };
+                        const url = webUrl(record.url);
+                        if (!url || seenShortcuts.has(url)) continue;
+                        seenShortcuts.add(url);
+                        this.customShortcuts.push({
+                            title: typeof record.title === "string" ? record.title.slice(0, 40) : new URL(url).hostname,
+                            url,
+                        });
+                        if (this.customShortcuts.length >= 24) break;
+                    }
+                }
+            } catch {
+                this.customShortcuts = [];
             }
             this.applyVerticalTabs(this.verticalTabs, false);
             this.newTab();
@@ -685,6 +735,34 @@ export function defineBrowserWorkspace(): void {
                     this.closeTabSearch();
                 }
             }, { signal });
+            this.querySelector<HTMLElement>("[data-media-list]")?.addEventListener("input", (event) => {
+                const slider = event.target as HTMLInputElement;
+                const tabId = slider.dataset.id;
+                const mediaIndex = Number(slider.dataset.mediaIndex);
+                if (!tabId || !Number.isInteger(mediaIndex)) return;
+                const mediaTab = this.tabs.find((item) => item.id === tabId);
+                try {
+                    const elements = Array.from(mediaTab?.iframe?.contentDocument?.querySelectorAll<HTMLMediaElement>("audio, video") ?? []);
+                    const media = elements[mediaIndex];
+                    if (!media) return;
+                    if (slider.dataset.mediaSeek !== undefined) {
+                        const value = Number(slider.value);
+                        if (Number.isFinite(value)) media.currentTime = value;
+                    } else if (slider.dataset.mediaVolume !== undefined) {
+                        const value = Number(slider.value);
+                        if (Number.isFinite(value)) media.volume = Math.max(0, Math.min(1, value));
+                    }
+                } catch {}
+            }, { signal });
+            this.querySelector<HTMLFormElement>("[data-shortcut-form]")?.addEventListener("submit", (event) => {
+                event.preventDefault();
+                const form = event.target as HTMLFormElement;
+                const urlInput = form.querySelector<HTMLInputElement>("[data-shortcut-url]");
+                const nameInput = form.querySelector<HTMLInputElement>("[data-shortcut-name]");
+                this.addCustomShortcut(nameInput?.value ?? "", urlInput?.value ?? "");
+                if (urlInput) urlInput.value = "";
+                if (nameInput) nameInput.value = "";
+            }, { signal });
             this.element("[data-newtab-form]").addEventListener("submit", (event) => {
                 event.preventDefault();
                 void this.navigate(this.element<HTMLInputElement>("[data-newtab-address]").value);
@@ -798,6 +876,13 @@ export function defineBrowserWorkspace(): void {
                 tabsContainer.scrollLeft += wheel.deltaY;
             }, { signal, passive: false });
             tabsContainer.addEventListener("contextmenu", (event) => {
+                const chipEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab-group-chip");
+                if (chipEl?.dataset.groupKey) {
+                    event.preventDefault();
+                    this.hideTabPreview();
+                    this.openGroupContextMenu(chipEl.dataset.groupKey, (event as MouseEvent).clientX, (event as MouseEvent).clientY);
+                    return;
+                }
                 const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
                 const tabId = tabEl?.dataset.id;
                 if (!tabId) return;
@@ -833,6 +918,16 @@ export function defineBrowserWorkspace(): void {
             }, { signal });
             tabsContainer.addEventListener("dragover", (event) => {
                 if (!this.draggingTabId) return;
+                const chipEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab-group-chip");
+                if (chipEl?.dataset.groupKey) {
+                    const dragged = this.tabs.find((tab) => tab.id === this.draggingTabId);
+                    if (dragged && !dragged.pinned && this.tabGroupKey(dragged) !== chipEl.dataset.groupKey) {
+                        event.preventDefault();
+                        for (const el of Array.from(tabsContainer.querySelectorAll(".is-drop-target"))) el.classList.remove("is-drop-target");
+                        chipEl.classList.add("is-drop-target");
+                    }
+                    return;
+                }
                 const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
                 if (!tabEl || tabEl.dataset.id === this.draggingTabId) return;
                 event.preventDefault();
@@ -840,16 +935,23 @@ export function defineBrowserWorkspace(): void {
                 tabEl.classList.add("is-drop-target");
             }, { signal });
             tabsContainer.addEventListener("dragleave", (event) => {
-                const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
-                tabEl?.classList.remove("is-drop-target");
+                const target = event.target as HTMLElement | null;
+                target?.closest<HTMLElement>(".workspace-tab")?.classList.remove("is-drop-target");
+                target?.closest<HTMLElement>(".workspace-tab-group-chip")?.classList.remove("is-drop-target");
             }, { signal });
             tabsContainer.addEventListener("drop", (event) => {
                 if (!this.draggingTabId) return;
-                const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
-                const targetId = tabEl?.dataset.id;
+                const sourceId = this.draggingTabId;
+                const chipEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab-group-chip");
                 event.preventDefault();
                 for (const el of Array.from(tabsContainer.querySelectorAll(".is-drop-target"))) el.classList.remove("is-drop-target");
-                const sourceId = this.draggingTabId;
+                if (chipEl?.dataset.groupKey) {
+                    this.draggingTabId = "";
+                    this.joinTabGroupByKey(sourceId, chipEl.dataset.groupKey);
+                    return;
+                }
+                const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
+                const targetId = tabEl?.dataset.id;
                 this.draggingTabId = "";
                 if (targetId && targetId !== sourceId) {
                     this.moveTab(sourceId, targetId);
@@ -1012,6 +1114,8 @@ export function defineBrowserWorkspace(): void {
                 this.closePageContextMenu();
                 if (this.siteInfoOpen) this.closeSiteInfo();
                 if (this.mediaSessionsOpen) this.closeMediaSessions();
+                this.closeGroupContextMenu();
+                this.closeShortcutsPopover();
                 this.closeBookmarkPopover(false);
                 this.hideOmniboxSuggestions();
             }
@@ -1388,9 +1492,37 @@ export function defineBrowserWorkspace(): void {
             slot.replaceChildren(this.icon(path));
         }
 
+        private saveCustomShortcuts(): void {
+            try {
+                localStorage.setItem(CUSTOM_SHORTCUTS_KEY, JSON.stringify(this.customShortcuts));
+            } catch {}
+        }
+
+        private addCustomShortcut(rawTitle: string, rawUrl: string): void {
+            const url = webUrl(rawUrl.trim());
+            if (!url) {
+                this.status(this.isJapanese() ? "有効なhttp(s) URLを入力してください。" : "Enter a valid http(s) URL for the shortcut.");
+                return;
+            }
+            const title = rawTitle.trim().slice(0, 40) || new URL(url).hostname;
+            this.customShortcuts = this.customShortcuts.filter((item) => item.url !== url);
+            this.customShortcuts.unshift({ title, url });
+            this.customShortcuts = this.customShortcuts.slice(0, 24);
+            this.saveCustomShortcuts();
+            this.renderSavedPages();
+            this.status(this.isJapanese() ? `ショートカットを追加しました: ${title}` : `Added shortcut ${title}.`);
+        }
+
+        private removeCustomShortcut(url: string): void {
+            this.customShortcuts = this.customShortcuts.filter((item) => item.url !== url);
+            this.saveCustomShortcuts();
+            this.renderSavedPages();
+        }
+
         private renderSavedPages(): void {
             const bar = document.createDocumentFragment();
-            for (const page of this.data.bookmarks.filter((item) => bookmarkFolder(item) === BOOKMARKS_BAR_FOLDER).slice(0, 6)) {
+            const barPages = this.data.bookmarks.filter((item) => bookmarkFolder(item) === BOOKMARKS_BAR_FOLDER);
+            for (const page of barPages.slice(0, 6)) {
                 const button = document.createElement("button");
                 button.type = "button";
                 button.dataset.action = "open-bookmark";
@@ -1401,6 +1533,17 @@ export function defineBrowserWorkspace(): void {
                 button.append(this.icon("m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9L12 3Z"), label);
                 bar.append(button);
             }
+            if (barPages.length > 6) {
+                const overflow = document.createElement("button");
+                overflow.type = "button";
+                overflow.dataset.action = "show-bookmarks";
+                overflow.textContent = "»";
+                overflow.title = this.isJapanese()
+                    ? `あと ${barPages.length - 6} 件のブックマーク`
+                    : `${barPages.length - 6} more bookmarks`;
+                overflow.setAttribute("aria-label", overflow.title);
+                bar.append(overflow);
+            }
             if (!bar.childNodes.length) {
                 const hint = document.createElement("p");
                 hint.textContent = "Bookmark a page to keep it here.";
@@ -1409,7 +1552,20 @@ export function defineBrowserWorkspace(): void {
             this.element("[data-bookmarks-bar]").replaceChildren(bar);
 
             const shortcuts = document.createDocumentFragment();
-            const pages = this.data.bookmarks.length ? this.data.bookmarks.slice(0, 8) : DEFAULT_SHORTCUTS;
+            const mergedShortcuts: Array<{ title: string; url: string; custom?: boolean }> = [];
+            const seenShortcutUrls = new Set<string>();
+            for (const item of this.customShortcuts) {
+                if (seenShortcutUrls.has(item.url)) continue;
+                seenShortcutUrls.add(item.url);
+                mergedShortcuts.push({ title: item.title, url: item.url, custom: true });
+            }
+            for (const item of this.data.bookmarks) {
+                if (seenShortcutUrls.has(item.url)) continue;
+                seenShortcutUrls.add(item.url);
+                mergedShortcuts.push({ title: item.title, url: item.url });
+            }
+            if (!mergedShortcuts.length) mergedShortcuts.push(...DEFAULT_SHORTCUTS);
+            const pages = mergedShortcuts.slice(0, 8);
             for (const page of pages) {
                 const button = document.createElement("button");
                 button.type = "button";
@@ -1447,7 +1603,22 @@ export function defineBrowserWorkspace(): void {
                 label.className = "workspace-shortcut-label";
                 label.textContent = title;
                 button.append(icon, label);
-                shortcuts.append(button);
+                const wrap = document.createElement("span");
+                wrap.className = "workspace-shortcut-wrap";
+                wrap.append(button);
+                if (page.custom) {
+                    const removeBtn = document.createElement("button");
+                    removeBtn.type = "button";
+                    removeBtn.className = "workspace-shortcut-remove";
+                    removeBtn.dataset.action = "remove-shortcut";
+                    removeBtn.dataset.url = page.url;
+                    removeBtn.textContent = "×";
+                    const removeLabel = this.isJapanese() ? `${title} のショートカットを削除` : `Remove shortcut ${title}`;
+                    removeBtn.setAttribute("aria-label", removeLabel);
+                    removeBtn.title = removeLabel;
+                    wrap.append(removeBtn);
+                }
+                shortcuts.append(wrap);
             }
             this.element("[data-shortcuts]").replaceChildren(shortcuts);
         }
@@ -1490,6 +1661,10 @@ export function defineBrowserWorkspace(): void {
                     ? (jp ? "水平タブに切り替え" : "Horizontal tabs")
                     : (jp ? "垂直タブに切り替え" : "Vertical tabs");
             }
+            const screenshotLabel = this.querySelector<HTMLElement>("[data-screenshot-label]");
+            if (screenshotLabel) screenshotLabel.textContent = jp ? "スクリーンショット" : "Screenshot";
+            const shortcutsLabel = this.querySelector<HTMLElement>("[data-shortcuts-label]");
+            if (shortcutsLabel) shortcutsLabel.textContent = jp ? "キーボードショートカット" : "Keyboard shortcuts";
             const collapseBtn = this.querySelector<HTMLButtonElement>('[data-action="toggle-rail-collapse"]');
             if (collapseBtn) collapseBtn.setAttribute("aria-pressed", String(this.verticalRailCollapsed));
             if (save) {
@@ -1698,6 +1873,22 @@ export function defineBrowserWorkspace(): void {
             return tab.groupColor[0].toUpperCase() + tab.groupColor.slice(1);
         }
 
+        // Group identity is derived from color+name, so rename/recolor moves
+        // the key: carry collapse state (and the stable extension groupId)
+        // over to the new key.
+        private transferTabGroupState(oldKey: string, newKey: string): void {
+            if (!oldKey || !newKey || oldKey === newKey) return;
+            const extId = this.tabGroupIds.get(oldKey);
+            if (extId !== undefined) {
+                this.tabGroupIds.delete(oldKey);
+                if (!this.tabGroupIds.has(newKey)) this.tabGroupIds.set(newKey, extId);
+            }
+            if (this.collapsedTabGroups.delete(oldKey)) {
+                this.collapsedTabGroups.add(newKey);
+                this.saveCollapsedTabGroups();
+            }
+        }
+
         private saveCollapsedTabGroups(): void {
             try {
                 localStorage.setItem(TAB_GROUPS_COLLAPSED_KEY, JSON.stringify([...this.collapsedTabGroups]));
@@ -1748,10 +1939,7 @@ export function defineBrowserWorkspace(): void {
             for (const member of members) member.groupColor = parsed;
             if (oldKey) {
                 const newKey = this.tabGroupKey(tab);
-                if (newKey && newKey !== oldKey && this.collapsedTabGroups.delete(oldKey)) {
-                    this.collapsedTabGroups.add(newKey);
-                    this.saveCollapsedTabGroups();
-                }
+                if (newKey) this.transferTabGroupState(oldKey, newKey);
             }
             this.renderTabs();
             this.broadcastTabGroupUpdate(members);
@@ -1787,10 +1975,7 @@ export function defineBrowserWorkspace(): void {
             }
             if (oldKey) {
                 const newKey = this.tabGroupKey(tab);
-                if (newKey && newKey !== oldKey && this.collapsedTabGroups.delete(oldKey)) {
-                    this.collapsedTabGroups.add(newKey);
-                    this.saveCollapsedTabGroups();
-                }
+                if (newKey) this.transferTabGroupState(oldKey, newKey);
             }
             this.renderTabs();
             this.broadcastTabGroupUpdate(members);
@@ -1814,6 +1999,93 @@ export function defineBrowserWorkspace(): void {
             }
             this.saveCollapsedTabGroups();
             this.renderTabs();
+        }
+
+        private joinTabGroupByKey(tabId: string, key: string): void {
+            const tab = this.tabs.find((item) => item.id === tabId);
+            if (!tab || tab.pinned || !key || this.tabGroupKey(tab) === key) return;
+            const member = this.tabGroupMembers(key)[0];
+            if (!member) return;
+            tab.groupColor = member.groupColor;
+            tab.groupName = member.groupName;
+            this.renderTabs();
+            this.broadcastTabGroupUpdate([tab]);
+            this.status(`Grouped ${tab.title} (${this.tabGroupLabel(tab)}).`);
+        }
+
+        private openGroupContextMenu(key: string, clientX: number, clientY: number): void {
+            const menu = this.querySelector<HTMLElement>("[data-group-menu]");
+            if (!menu || !this.tabGroupMembers(key).length) return;
+            this.closeTabContextMenu();
+            this.groupMenuKey = key;
+            const member = this.tabGroupMembers(key)[0];
+            const jp = this.isJapanese();
+            const collapsed = this.collapsedTabGroups.has(key);
+            const toggleLabel = menu.querySelector<HTMLElement>("[data-group-menu-toggle-label]");
+            if (toggleLabel) toggleLabel.textContent = collapsed
+                ? (jp ? "グループを展開" : "Expand group")
+                : (jp ? "グループを折りたたむ" : "Collapse group");
+            const ungroupLabel = menu.querySelector<HTMLElement>("[data-group-menu-ungroup-label]");
+            if (ungroupLabel) ungroupLabel.textContent = jp ? "グループを解除" : "Ungroup group";
+            const closeLabel = menu.querySelector<HTMLElement>("[data-group-menu-close-label]");
+            if (closeLabel) closeLabel.textContent = jp ? "グループのタブを閉じる" : "Close group tabs";
+            menu.setAttribute("aria-label", jp ? `${this.tabGroupLabel(member)} グループの操作` : `${this.tabGroupLabel(member)} group actions`);
+            menu.hidden = false;
+            const vw = window.innerWidth || 1024;
+            const vh = window.innerHeight || 768;
+            const mw = menu.offsetWidth || 220;
+            const mh = menu.offsetHeight || 120;
+            menu.style.left = `${Math.round(Math.max(8, Math.min(vw - mw - 8, clientX)))}px`;
+            menu.style.top = `${Math.round(Math.max(8, Math.min(vh - mh - 8, clientY)))}px`;
+        }
+
+        private closeGroupContextMenu(): void {
+            this.groupMenuKey = "";
+            const menu = this.querySelector<HTMLElement>("[data-group-menu]");
+            if (menu) menu.hidden = true;
+        }
+
+        private ungroupTabGroup(key: string): void {
+            const members = this.tabGroupMembers(key);
+            for (const member of members) {
+                member.groupColor = undefined;
+                member.groupName = undefined;
+            }
+            if (this.collapsedTabGroups.delete(key)) this.saveCollapsedTabGroups();
+            this.renderTabs();
+            this.broadcastTabGroupUpdate(members);
+            this.status(`Ungrouped ${members.length} ${members.length === 1 ? "tab" : "tabs"}.`);
+        }
+
+        private closeTabGroup(key: string): void {
+            const members = this.tabGroupMembers(key);
+            if (!members.length) return;
+            const activeWasMember = members.some((member) => member.id === this.activeId);
+            for (const member of [...members].reverse()) {
+                const index = this.tabs.indexOf(member);
+                if (index < 0) continue;
+                this.recordClosedTab(member);
+                this.dispose(member);
+                this.tabs.splice(index, 1);
+            }
+            if (this.collapsedTabGroups.delete(key)) this.saveCollapsedTabGroups();
+            if (!this.tabs.length) this.newTab();
+            else if (activeWasMember || !this.active()) {
+                const fallback = this.tabs.find((tab) => !tab.pinned) ?? this.tabs[0];
+                this.select(fallback.id);
+            } else this.renderTabs();
+            this.persist();
+            this.status(`Closed ${members.length} ${members.length === 1 ? "tab" : "tabs"} in group.`);
+        }
+
+        private moveActiveTab(direction: 1 | -1): void {
+            const activeTab = this.active();
+            if (!activeTab) return;
+            const index = this.tabs.indexOf(activeTab);
+            const targetIndex = index + direction;
+            if (targetIndex < 0 || targetIndex >= this.tabs.length) return;
+            const target = this.tabs[targetIndex];
+            if (target) this.moveTab(activeTab.id, target.id);
         }
 
         private duplicateTab(id: string): void {
@@ -1949,6 +2221,7 @@ export function defineBrowserWorkspace(): void {
             const index = this.tabs.findIndex((item) => item.id === tabId);
             if (!menu || index < 0) return;
             const tab = this.tabs[index];
+            this.closeGroupContextMenu();
             this.tabMenuTargetId = tabId;
             const jp = this.isJapanese();
 
@@ -2308,6 +2581,20 @@ export function defineBrowserWorkspace(): void {
             } else if (mod && event.shiftKey && key === "t") {
                 event.preventDefault();
                 this.reopenClosedTab();
+            } else if (mod && event.shiftKey && key === "s") {
+                event.preventDefault();
+                void this.takeScreenshot();
+            } else if (mod && !event.shiftKey && key === "t") {
+                event.preventDefault();
+                this.newTab();
+                this.element<HTMLInputElement>("[data-address]").focus();
+            } else if (mod && !event.shiftKey && key === "w") {
+                event.preventDefault();
+                const activeTab = this.active();
+                if (activeTab) this.closeTabById(activeTab.id);
+            } else if (event.key === "F11") {
+                event.preventDefault();
+                void this.toggleFullscreen();
             } else if (mod && event.shiftKey && key === "v") {
                 event.preventDefault();
                 this.applyVerticalTabs(!this.verticalTabs, true);
@@ -2369,12 +2656,16 @@ export function defineBrowserWorkspace(): void {
                 const step = event.shiftKey ? -1 : 1;
                 const next = this.tabs[(current + step + this.tabs.length) % this.tabs.length];
                 if (next) this.select(next.id);
+            } else if (mod && event.shiftKey && (event.key === "PageDown" || event.key === "PageUp") && this.tabs.length > 1) {
+                // Chrome: Ctrl+Shift+PageDown/PageUp moves the active tab.
+                event.preventDefault();
+                this.moveActiveTab(event.key === "PageDown" ? 1 : -1);
             } else if (mod && !event.shiftKey && event.key === "PageDown" && this.tabs.length > 1) {
                 event.preventDefault();
                 const current = this.tabs.findIndex((tab) => tab.id === this.activeId);
                 const next = this.tabs[(current + 1) % this.tabs.length];
                 if (next) this.select(next.id);
-            } else if (mod && event.shiftKey && event.key === "PageUp" && this.tabs.length > 1) {
+            } else if (mod && !event.shiftKey && event.key === "PageUp" && this.tabs.length > 1) {
                 event.preventDefault();
                 const current = this.tabs.findIndex((tab) => tab.id === this.activeId);
                 const next = this.tabs[(current - 1 + this.tabs.length) % this.tabs.length];
@@ -2394,6 +2685,9 @@ export function defineBrowserWorkspace(): void {
                 if (this.tabMenuTargetId) {
                     event.preventDefault();
                     this.closeTabContextMenu();
+                } else if (this.groupMenuKey) {
+                    event.preventDefault();
+                    this.closeGroupContextMenu();
                 } else if (this.pageMenuTarget) {
                     event.preventDefault();
                     this.closePageContextMenu();
@@ -2412,6 +2706,9 @@ export function defineBrowserWorkspace(): void {
                 } else if (this.bookmarkPopUrl) {
                     event.preventDefault();
                     this.closeBookmarkPopover(true);
+                } else if (this.shortcutsPopOpen) {
+                    event.preventDefault();
+                    this.closeShortcutsPopover();
                 } else if (this.lensActive) {
                     event.preventDefault();
                     this.cancelLens();
@@ -2823,6 +3120,11 @@ export function defineBrowserWorkspace(): void {
                 if (sf === "history" || sf === "bookmarks") {
                     target.loading = false;
                     this.showLibrary(sf);
+                    return;
+                }
+                if (sf === "shortcuts") {
+                    target.loading = false;
+                    this.openShortcutsPopover();
                     return;
                 }
                 if (sf === undefined && this.routeKeyForUrl(url) === "history") {
@@ -4072,6 +4374,9 @@ export function defineBrowserWorkspace(): void {
                     queryTabs: async (info: ExtensionTabQueryInfo): Promise<ChromeTabLike[]> => this.extensionQueryTabs(info ?? {}),
                     createTab: async (props: ExtensionTabCreateProps): Promise<ChromeTabLike | undefined> => this.extensionCreateTab(props ?? {}),
                     updateTab: async (id: number, props: ExtensionTabUpdateProps): Promise<ChromeTabLike | undefined> => this.extensionUpdateTab(id, props ?? {}),
+                    queryTabGroups: async (info: ExtensionTabGroupQueryInfo): Promise<ChromeTabGroupLike[]> => this.extensionQueryTabGroups(info ?? {}),
+                    getTabGroup: async (id: number): Promise<ChromeTabGroupLike> => this.extensionGetTabGroup(id),
+                    updateTabGroup: async (id: number, props: ExtensionTabGroupUpdateProps): Promise<ChromeTabGroupLike> => this.extensionUpdateTabGroup(id, props ?? {}),
                     removeTab: async (id: number): Promise<void> => { this.extensionRemoveTab(id); },
                     openPopup: (extId: string): void => { void this.extensionOpenPopup(extId); },
                     openOptionsPage: (extId: string): void => { void this.openExtensionOptions(extId); },
@@ -4265,6 +4570,94 @@ export function defineBrowserWorkspace(): void {
                 discarded: tab.discarded ?? false,
                 status: tab.discarded ? "unloaded" : tab.loading ? "loading" : tab.failed ? "error" : "complete",
             };
+        }
+
+        private extensionTabGroups(): ChromeTabGroupLike[] {
+            const byKey = new Map<string, BrowserTab[]>();
+            for (const tab of this.tabs) {
+                const key = this.tabGroupKey(tab);
+                if (!key) continue;
+                const members = byKey.get(key) ?? [];
+                members.push(tab);
+                byKey.set(key, members);
+            }
+            const groups: Array<{ group: ChromeTabGroupLike; firstIndex: number }> = [];
+            for (const [key, members] of byKey) {
+                const rep = members[0];
+                groups.push({
+                    firstIndex: this.tabs.indexOf(rep),
+                    group: {
+                        id: this.extensionGroupId(rep),
+                        windowId: 1,
+                        title: rep.groupName ?? "",
+                        color: rep.groupColor ?? "grey",
+                        collapsed: this.collapsedTabGroups.has(key),
+                    },
+                });
+            }
+            groups.sort((a, b) => a.firstIndex - b.firstIndex);
+            return groups.map((item) => item.group);
+        }
+
+        private extensionGroupByExtId(id: number): { key: string; members: BrowserTab[]; group: ChromeTabGroupLike } | undefined {
+            for (const group of this.extensionTabGroups()) {
+                if (group.id !== id) continue;
+                const rep = this.tabs.find((tab) => this.extensionGroupId(tab) === id);
+                if (!rep) return undefined;
+                const key = this.tabGroupKey(rep);
+                if (!key) return undefined;
+                return { key, members: this.tabGroupMembers(key), group };
+            }
+            return undefined;
+        }
+
+        private extensionQueryTabGroups(info: ExtensionTabGroupQueryInfo): ChromeTabGroupLike[] {
+            let groups = this.extensionTabGroups();
+            if (info.windowId !== undefined && info.windowId !== 1) return [];
+            if (typeof info.color === "string") groups = groups.filter((group) => group.color === info.color);
+            if (typeof info.collapsed === "boolean") groups = groups.filter((group) => group.collapsed === info.collapsed);
+            if (typeof info.title === "string") {
+                const needle = info.title.toLocaleLowerCase();
+                groups = groups.filter((group) => group.title.toLocaleLowerCase().includes(needle));
+            }
+            return groups;
+        }
+
+        private extensionGetTabGroup(id: number): ChromeTabGroupLike {
+            const found = this.extensionGroupByExtId(id);
+            if (!found) throw new Error(`No tab group with id: ${id}.`);
+            return found.group;
+        }
+
+        private extensionUpdateTabGroup(id: number, props: ExtensionTabGroupUpdateProps): ChromeTabGroupLike {
+            const found = this.extensionGroupByExtId(id);
+            if (!found) throw new Error(`No tab group with id: ${id}.`);
+            const rep = found.members[0];
+            if (typeof props?.title === "string") {
+                this.renameTabGroup(rep.id, props.title);
+            }
+            if (typeof props?.color === "string") {
+                const colorMap: Record<string, string> = { grey: "blue", pink: "purple", orange: "red" };
+                const wanted = colorMap[props.color] ?? props.color;
+                if (TAB_GROUP_COLORS.has(wanted as TabGroupColor)) {
+                    const current = this.extensionGroupByExtId(id);
+                    if (current) this.setTabGroup(current.members[0].id, wanted);
+                }
+            }
+            if (typeof props?.collapsed === "boolean") {
+                const current = this.extensionGroupByExtId(id);
+                const currentTab = current?.members[0] ?? rep;
+                const key = this.tabGroupKey(currentTab);
+                if (key) {
+                    // toggleTabGroup would move activation when collapsing the
+                    // active tab's group; for an API update just flip state.
+                    if (props.collapsed) this.collapsedTabGroups.add(key);
+                    else this.collapsedTabGroups.delete(key);
+                    this.saveCollapsedTabGroups();
+                    this.renderTabs();
+                }
+            }
+            return this.extensionGetTabGroup(id);
         }
 
         private extensionTabById(id: number | string): { tab: BrowserTab; index: number } | undefined {
@@ -4528,6 +4921,26 @@ export function defineBrowserWorkspace(): void {
             if (!this.isConnected) return undefined;
             if (typeof props?.pinned === "boolean" && props.pinned !== Boolean(found.tab.pinned)) {
                 this.togglePinTab(found.tab.id);
+            }
+            if (typeof props?.groupId === "number" && Number.isFinite(props.groupId)) {
+                if (props.groupId === -1) {
+                    if (found.tab.groupColor) {
+                        found.tab.groupColor = undefined;
+                        found.tab.groupName = undefined;
+                        this.renderTabs();
+                        this.broadcastTabGroupUpdate([found.tab]);
+                    }
+                } else {
+                    const target = this.extensionGroupByExtId(props.groupId);
+                    if (!target) throw new Error(`No tab group with id: ${props.groupId}.`);
+                    if (!found.tab.pinned) {
+                        const rep = target.members[0];
+                        found.tab.groupColor = rep.groupColor;
+                        found.tab.groupName = rep.groupName;
+                        this.renderTabs();
+                        this.broadcastTabGroupUpdate([found.tab]);
+                    }
+                }
             }
             if (typeof props?.muted === "boolean" && props.muted !== Boolean(found.tab.muted)) {
                 this.toggleMuteTab(found.tab.id);
@@ -6648,6 +7061,87 @@ export function defineBrowserWorkspace(): void {
             this.querySelector<HTMLElement>("[data-site-icon]")?.setAttribute("aria-expanded", "false");
         }
 
+        private openShortcutsPopover(): void {
+            const box = this.querySelector<HTMLElement>("[data-shortcuts-pop]");
+            const list = box?.querySelector<HTMLElement>("[data-shortcuts-list]");
+            if (!box || !list) return;
+            this.closeSiteInfo();
+            this.closeMediaSessions();
+            this.closeTabSearch();
+            this.closeTabContextMenu();
+            this.closeGroupContextMenu();
+            this.closeBookmarkPopover(false);
+            const jp = this.isJapanese();
+            const titleEl = box.querySelector<HTMLElement>("[data-shortcuts-title]");
+            if (titleEl) titleEl.textContent = jp ? "キーボードショートカット" : "Keyboard shortcuts";
+            box.setAttribute("aria-label", jp ? "キーボードショートカット" : "Keyboard shortcuts");
+            const rows: Array<[string, string]> = jp ? [
+                ["Ctrl+T", "新しいタブ"],
+                ["Ctrl+W", "現在のタブを閉じる"],
+                ["Ctrl+Tab / Ctrl+PageDown", "次のタブ"],
+                ["Ctrl+Shift+Tab / Ctrl+PageUp", "前のタブ"],
+                ["Ctrl+Shift+PageDown / PageUp", "タブを移動"],
+                ["Ctrl+1–9", "タブ番号に移動"],
+                ["Ctrl+L / Ctrl+K", "アドレスバーにフォーカス"],
+                ["Ctrl+F / Ctrl+G", "ページ内検索 / 次の一致"],
+                ["Ctrl+R / F5", "再読み込み"],
+                ["Ctrl+D", "ブックマーク"],
+                ["Ctrl+= / Ctrl+- / Ctrl+0", "ズームイン / アウト / リセット"],
+                ["Ctrl+S", "ページを保存"],
+                ["Ctrl+Shift+S", "スクリーンショット"],
+                ["Ctrl+Shift+T", "閉じたタブを再度開く"],
+                ["Ctrl+Shift+A", "タブを検索"],
+                ["Ctrl+Shift+V", "垂直タブを切り替え"],
+                ["Ctrl+Shift+L", "Superfission Lens"],
+                ["Ctrl+J / Ctrl+H / Ctrl+Shift+O", "ダウンロード / 履歴 / ブックマーク"],
+                ["F11", "全画面表示"],
+                ["Esc", "ポップオーバーを閉じる"],
+                ["矢印キー（タブ上）", "タブを移動"],
+            ] : [
+                ["Ctrl+T", "New tab"],
+                ["Ctrl+W", "Close current tab"],
+                ["Ctrl+Tab / Ctrl+PageDown", "Next tab"],
+                ["Ctrl+Shift+Tab / Ctrl+PageUp", "Previous tab"],
+                ["Ctrl+Shift+PageDown / PageUp", "Move tab"],
+                ["Ctrl+1–9", "Go to tab number"],
+                ["Ctrl+L / Ctrl+K", "Focus address bar"],
+                ["Ctrl+F / Ctrl+G", "Find in page / next match"],
+                ["Ctrl+R / F5", "Reload"],
+                ["Ctrl+D", "Bookmark this page"],
+                ["Ctrl+= / Ctrl+- / Ctrl+0", "Zoom in / out / reset"],
+                ["Ctrl+S", "Save page"],
+                ["Ctrl+Shift+S", "Screenshot"],
+                ["Ctrl+Shift+T", "Reopen closed tab"],
+                ["Ctrl+Shift+A", "Search tabs"],
+                ["Ctrl+Shift+V", "Toggle vertical tabs"],
+                ["Ctrl+Shift+L", "Superfission Lens"],
+                ["Ctrl+J / Ctrl+H / Ctrl+Shift+O", "Downloads / History / Bookmarks"],
+                ["F11", "Toggle fullscreen"],
+                ["Esc", "Close popover"],
+                ["Arrow keys (on a tab)", "Move between tabs"],
+            ];
+            const frag = document.createDocumentFragment();
+            for (const [keys, label] of rows) {
+                const row = document.createElement("div");
+                row.className = "workspace-shortcut-row";
+                const kbd = document.createElement("kbd");
+                kbd.textContent = keys;
+                const desc = document.createElement("span");
+                desc.textContent = label;
+                row.append(kbd, desc);
+                frag.append(row);
+            }
+            list.replaceChildren(frag);
+            this.shortcutsPopOpen = true;
+            box.hidden = false;
+        }
+
+        private closeShortcutsPopover(): void {
+            const box = this.querySelector<HTMLElement>("[data-shortcuts-pop]");
+            if (box) box.hidden = true;
+            this.shortcutsPopOpen = false;
+        }
+
         private toggleMediaSessions(): void {
             if (this.mediaSessionsOpen) this.closeMediaSessions();
             else this.openMediaSessions();
@@ -6698,6 +7192,11 @@ export function defineBrowserWorkspace(): void {
             const activeEl = document.activeElement as HTMLElement | null;
             const focusedAction = activeEl && box.contains(activeEl) ? activeEl.dataset?.action : undefined;
             const focusedId = focusedAction ? activeEl?.dataset.id : undefined;
+            const focusedSliderKind = activeEl && box.contains(activeEl)
+                ? (activeEl.dataset?.mediaSeek !== undefined ? "mediaSeek" : activeEl.dataset?.mediaVolume !== undefined ? "mediaVolume" : undefined)
+                : undefined;
+            const focusedSliderId = focusedSliderKind ? activeEl?.dataset.id : undefined;
+            const focusedSliderIndex = focusedSliderKind ? activeEl?.dataset.mediaIndex : undefined;
             const frag = document.createDocumentFragment();
             for (const tab of rows) {
                 const row = document.createElement("div");
@@ -6738,17 +7237,24 @@ export function defineBrowserWorkspace(): void {
                     const subRow = document.createElement("div");
                     subRow.className = "workspace-media-subrow";
                     const tag = typeof media.tagName === "string" ? media.tagName.toLowerCase() : "";
-                    const kind = tag === "video" ? (jp ? "動画" : "Video") : (jp ? "音声" : "Audio");
-                    let duration = "";
+                    const isVideo = tag === "video";
+                    const kind = isVideo ? (jp ? "動画" : "Video") : (jp ? "音声" : "Audio");
+                    let durationSeconds = 0;
                     try {
-                        if (Number.isFinite(media.duration) && media.duration > 0) {
-                            const total = Math.round(media.duration);
-                            duration = ` · ${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
-                        }
+                        if (Number.isFinite(media.duration) && media.duration > 0) durationSeconds = media.duration;
                     } catch {}
+                    let duration = "";
+                    if (durationSeconds > 0) {
+                        const total = Math.round(durationSeconds);
+                        duration = ` · ${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+                    }
+                    const head = document.createElement("div");
+                    head.className = "workspace-media-subrow-head";
                     const label = document.createElement("span");
                     label.className = "workspace-media-subrow-label";
                     label.textContent = `${kind}${duration}${media.paused ? (jp ? " · 一時停止中" : " · paused") : ""}`;
+                    const actions = document.createElement("span");
+                    actions.className = "workspace-media-subrow-actions";
                     const toggle = document.createElement("button");
                     toggle.type = "button";
                     toggle.className = "workspace-media-element-toggle";
@@ -6757,7 +7263,61 @@ export function defineBrowserWorkspace(): void {
                     toggle.dataset.mediaIndex = String(mediaIndex);
                     toggle.textContent = media.paused ? (jp ? "再生" : "Play") : (jp ? "一時停止" : "Pause");
                     toggle.setAttribute("aria-label", media.paused ? `Play ${tab.title}` : `Pause ${tab.title}`);
-                    subRow.append(label, toggle);
+                    actions.append(toggle);
+                    if (isVideo) {
+                        const pip = document.createElement("button");
+                        pip.type = "button";
+                        pip.className = "workspace-media-pip";
+                        pip.dataset.action = "media-element-pip";
+                        pip.dataset.id = tab.id;
+                        pip.dataset.mediaIndex = String(mediaIndex);
+                        pip.textContent = jp ? "小窓" : "PiP";
+                        pip.setAttribute("aria-label", jp ? `${tab.title} を小窓表示` : `Picture-in-picture ${tab.title}`);
+                        pip.title = jp ? "小窓表示（ピクチャーインピクチャー）" : "Picture-in-picture";
+                        actions.append(pip);
+                    }
+                    head.append(label, actions);
+                    subRow.append(head);
+                    if (durationSeconds > 0) {
+                        const seekRow = document.createElement("div");
+                        seekRow.className = "workspace-media-slider-row";
+                        const seekLabel = document.createElement("span");
+                        seekLabel.textContent = jp ? "位置" : "Seek";
+                        const seek = document.createElement("input");
+                        seek.type = "range";
+                        seek.className = "workspace-media-slider";
+                        seek.min = "0";
+                        seek.max = String(durationSeconds);
+                        seek.step = "0.1";
+                        let current = 0;
+                        try { if (Number.isFinite(media.currentTime)) current = media.currentTime; } catch {}
+                        seek.value = String(Math.max(0, Math.min(durationSeconds, current)));
+                        seek.dataset.mediaSeek = "";
+                        seek.dataset.id = tab.id;
+                        seek.dataset.mediaIndex = String(mediaIndex);
+                        seek.setAttribute("aria-label", jp ? `${tab.title} の再生位置` : `Seek ${tab.title}`);
+                        seekRow.append(seekLabel, seek);
+                        subRow.append(seekRow);
+                    }
+                    const volumeRow = document.createElement("div");
+                    volumeRow.className = "workspace-media-slider-row";
+                    const volumeLabel = document.createElement("span");
+                    volumeLabel.textContent = jp ? "音量" : "Volume";
+                    const volume = document.createElement("input");
+                    volume.type = "range";
+                    volume.className = "workspace-media-slider";
+                    volume.min = "0";
+                    volume.max = "1";
+                    volume.step = "0.05";
+                    let vol = 1;
+                    try { if (Number.isFinite(media.volume)) vol = media.volume; } catch {}
+                    volume.value = String(Math.max(0, Math.min(1, vol)));
+                    volume.dataset.mediaVolume = "";
+                    volume.dataset.id = tab.id;
+                    volume.dataset.mediaIndex = String(mediaIndex);
+                    volume.setAttribute("aria-label", jp ? `${tab.title} の音量` : `Volume ${tab.title}`);
+                    volumeRow.append(volumeLabel, volume);
+                    subRow.append(volumeRow);
                     frag.append(subRow);
                   } catch {}
                 });
@@ -6765,7 +7325,61 @@ export function defineBrowserWorkspace(): void {
             list.replaceChildren(frag);
             if (focusedAction && focusedId) {
                 try { list.querySelector<HTMLElement>(`[data-action="${focusedAction}"][data-id="${focusedId}"]`)?.focus({ preventScroll: true }); } catch {}
+            } else if (focusedSliderKind && focusedSliderId && focusedSliderIndex !== undefined) {
+                try {
+                    const attr = focusedSliderKind === "mediaSeek" ? "data-media-seek" : "data-media-volume";
+                    list.querySelector<HTMLElement>(`[${attr}][data-id="${focusedSliderId}"][data-media-index="${focusedSliderIndex}"]`)?.focus({ preventScroll: true });
+                } catch {}
             }
+        }
+
+        private async takeScreenshot(): Promise<void> {
+            const signal = this.events?.signal;
+            if (!signal || !this.current(signal)) return;
+            const tab = this.active();
+            const jp = this.isJapanese();
+            if (!tab?.iframe || tab.panelKind || tab.discarded) {
+                this.status(jp ? "ウェブページのタブを開いてからスクリーンショットを撮影してください。" : "Open a webpage tab first, then take a screenshot.");
+                return;
+            }
+            if (typeof captureLensSelection !== "function") {
+                this.status(jp ? "このタブではスクリーンショットを利用できません。" : "Screenshot capture is unavailable for this tab.");
+                return;
+            }
+            const stage = this.element("[data-stage]");
+            if (!stage) return;
+            const sBox = stage.getBoundingClientRect();
+            const iBox = tab.iframe.getBoundingClientRect();
+            if (iBox.width < 48 || iBox.height < 48 || sBox.width < 48 || sBox.height < 48) {
+                this.status(jp ? "このタブではスクリーンショットを利用できません。" : "Screenshot capture is unavailable for this tab.");
+                return;
+            }
+            let dataUrl: string | null = null;
+            try {
+                const capture = await captureLensSelection(tab.iframe, stage, {
+                    x: iBox.left - sBox.left,
+                    y: iBox.top - sBox.top,
+                    width: iBox.width,
+                    height: iBox.height,
+                }, { pageTitle: tab.title, pageUrl: tab.url });
+                dataUrl = capture?.dataUrl ?? null;
+            } catch {}
+            if (!this.current(signal) || this.active() !== tab) return;
+            if (!dataUrl) {
+                this.status(jp ? "スクリーンショットを撮影できませんでした。レンズの高精細スクリーンキャプチャをお試しください。" : "Could not capture this tab. Try the Lens HD screen crop instead.");
+                return;
+            }
+            const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+            const base = tab.title || tab.url || "tab";
+            const filename = this.sanitizeDownloadName(`${base}-screenshot-${stamp}.jpg`);
+            try {
+                const link = document.createElement("a");
+                link.href = dataUrl;
+                link.download = filename;
+                link.click();
+            } catch {}
+            this.recordDownload(filename, tab.url || filename);
+            this.status(jp ? `スクリーンショットを保存しました: ${filename}` : `Screenshot saved as ${filename}.`);
         }
 
         private saveActivePage(): void {
@@ -7289,6 +7903,8 @@ export function defineBrowserWorkspace(): void {
             const openMenu = this.querySelector<HTMLDetailsElement>(".workspace-menu[open]");
             if (openMenu && !rawTarget.closest(".workspace-menu")) openMenu.open = false;
             if (this.tabMenuTargetId && !rawTarget.closest("[data-tab-menu]")) this.closeTabContextMenu();
+            if (this.groupMenuKey && !rawTarget.closest('[data-group-menu], .workspace-tab-group-chip')) this.closeGroupContextMenu();
+            if (this.shortcutsPopOpen && !rawTarget.closest('[data-shortcuts-pop], [data-action="open-shortcuts-pop"]')) this.closeShortcutsPopover();
             if (this.pageMenuTarget && !rawTarget.closest("[data-page-menu]")) this.closePageContextMenu();
             if (this.tabSearchOpen && !rawTarget.closest('[data-tab-search], [data-action="toggle-tab-search"]')) this.closeTabSearch();
             if (this.siteInfoOpen && !rawTarget.closest('[data-site-info], [data-action="toggle-site-info"]')) this.closeSiteInfo();
@@ -7366,6 +7982,14 @@ export function defineBrowserWorkspace(): void {
                 this.element<HTMLInputElement>("[data-address]").focus();
             } else if (action === "toggle-tab-group") {
                 if (target.dataset.groupKey) this.toggleTabGroup(target.dataset.groupKey);
+            } else if (action?.startsWith("group-ctx-")) {
+                const key = this.groupMenuKey;
+                this.closeGroupContextMenu();
+                if (key) {
+                    if (action === "group-ctx-toggle") this.toggleTabGroup(key);
+                    else if (action === "group-ctx-ungroup") this.ungroupTabGroup(key);
+                    else if (action === "group-ctx-close") this.closeTabGroup(key);
+                }
             } else if (action === "home") {
                 const empty = this.tabs.find((item) => !item.url && !item.iframe && !item.panel && !item.frame);
                 if (empty) this.select(empty.id);
@@ -7431,6 +8055,10 @@ export function defineBrowserWorkspace(): void {
                 if (tab) this.setTabZoom(tab, 100);
             } else if (action === "toggle-fullscreen") void this.toggleFullscreen();
             else if (action === "save-page") this.saveActivePage();
+            else if (action === "screenshot") void this.takeScreenshot();
+            else if (action === "open-shortcuts-pop") this.openShortcutsPopover();
+            else if (action === "close-shortcuts-pop") this.closeShortcutsPopover();
+            else if (action === "remove-shortcut" && target.dataset.url) this.removeCustomShortcut(target.dataset.url);
             else if (action === "print-page") this.printActiveTab();
             else if (action === "reader") this.openReader();
             else if (action === "view-source") this.viewPageSource();
@@ -7475,6 +8103,31 @@ export function defineBrowserWorkspace(): void {
                 } catch {}
                 if (mediaTab) this.syncTabAudible(mediaTab);
                 this.renderTabs();
+            } else if (action === "media-element-pip" && target.dataset.id) {
+                const mediaTab = this.tabs.find((item) => item.id === target.dataset.id);
+                try {
+                    const elements = Array.from(mediaTab?.iframe?.contentDocument?.querySelectorAll<HTMLMediaElement>("audio, video") ?? []);
+                    const media = elements[Number(target.dataset.mediaIndex)] as (HTMLMediaElement & {
+                        requestPictureInPicture?: () => Promise<unknown>;
+                    }) | undefined;
+                    const doc = (media?.ownerDocument ?? mediaTab?.iframe?.contentDocument) as (Document & {
+                        pictureInPictureElement?: Element | null;
+                        exitPictureInPicture?: () => Promise<void>;
+                    }) | undefined;
+                    if (media && doc) {
+                        if (doc.pictureInPictureElement === media && doc.exitPictureInPicture) {
+                            void doc.exitPictureInPicture();
+                        } else if (typeof media.requestPictureInPicture === "function") {
+                            void media.requestPictureInPicture().catch(() => {
+                                this.status(this.isJapanese() ? "この動画は小窓表示できません。" : "Picture-in-picture is not available for this video.");
+                            });
+                        } else {
+                            this.status(this.isJapanese() ? "この動画は小窓表示できません。" : "Picture-in-picture is not available for this video.");
+                        }
+                    }
+                } catch {
+                    this.status(this.isJapanese() ? "この動画は小窓表示できません。" : "Picture-in-picture is not available for this video.");
+                }
             } else if (action === "toggle-site-info") this.toggleSiteInfo();
             else if (action === "close-site-info") this.closeSiteInfo();
             else if (action === "site-copy-url") {

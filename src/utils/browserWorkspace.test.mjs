@@ -1194,9 +1194,11 @@ test("media button lists audible tabs; muting retains the row and unmuting resto
         await app.go("https://alpha.example/watch");
         const iframe = app.query("iframe");
         const fakeMedia = {
-            tagName: "VIDEO", duration: 125, paused: false, muted: false, volume: 1,
+            tagName: "VIDEO", duration: 125, currentTime: 42, paused: false, muted: false, volume: 1,
+            pipRequested: false,
             pause() { this.paused = true; },
             play() { this.paused = false; return Promise.resolve(); },
+            requestPictureInPicture() { this.pipRequested = true; return Promise.resolve(); },
         };
         Object.defineProperty(iframe, "contentDocument", {
             configurable: true,
@@ -1221,6 +1223,22 @@ test("media button lists audible tabs; muting retains the row and unmuting resto
         assert.match(app.query("[data-media-list]").textContent, /paused/);
         await app.click("media-element-toggle");
         assert.equal(fakeMedia.paused, false, "element toggle plays it again");
+        // Seek + volume sliders drive the element directly.
+        const seek = app.query("[data-media-seek]");
+        assert.ok(seek, "seek slider rendered for finite-duration media");
+        assert.equal(seek.max, "125");
+        seek.value = "10";
+        seek.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+        assert.equal(fakeMedia.currentTime, 10);
+        const volume = app.query("[data-media-volume]");
+        assert.ok(volume, "volume slider rendered");
+        volume.value = "0.25";
+        volume.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+        assert.equal(fakeMedia.volume, 0.25);
+        // Picture-in-picture button requests PiP for video elements.
+        await app.click("media-element-pip");
+        assert.equal(fakeMedia.pipRequested, true);
+        fakeMedia.volume = 1;
         await app.click("media-toggle-mute");
         assert.equal(fakeMedia.muted, true);
         assert.equal(app.query("[data-media-sessions]").hidden, false, "muted row is retained in place");
@@ -1855,6 +1873,177 @@ test("vertical tabs toggle, rail collapse, and settings postMessage work live an
         assert.equal(app.root.classList.contains("is-vertical-tabs"), false);
         assert.equal(app.root.classList.contains("is-rail-collapsed"), false);
         assert.equal(app.window.localStorage.getItem("superfission-vertical-tabs"), "0");
+    } finally { app.close(); }
+});
+
+test("keyboard: Ctrl+T/W, Ctrl+Shift+PageDown moves the tab, F11 fullscreen, sf://shortcuts popover", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://first.example/");
+        await app.click("new-tab");
+        await app.go("https://second.example/");
+        await app.click("new-tab");
+        await app.go("https://third.example/");
+        const wrappers = () => Array.from(app.root.querySelectorAll(".workspace-tab"));
+        const key = (init) => app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { bubbles: true, ...init }));
+
+        key({ key: "t", ctrlKey: true });
+        await settle();
+        assert.equal(wrappers().length, 4, "Ctrl+T opens a new tab");
+        key({ key: "w", ctrlKey: true });
+        await settle();
+        assert.equal(wrappers().length, 3, "Ctrl+W closes the current tab");
+
+        // Move the first tab one step right via Ctrl+Shift+PageDown.
+        wrappers()[0].querySelector('[role="tab"]').click();
+        await settle();
+        const before = wrappers().map((w) => w.dataset.id);
+        key({ key: "PageDown", ctrlKey: true, shiftKey: true });
+        await settle();
+        const after = wrappers().map((w) => w.dataset.id);
+        assert.deepEqual(after, [before[1], before[0], before[2]], "active tab moved right");
+
+        // F11 toggles fullscreen (stubbed element API).
+        let fullscreenCalls = 0;
+        app.window.document.documentElement.requestFullscreen = async () => { fullscreenCalls++; };
+        key({ key: "F11" });
+        await settle();
+        assert.equal(fullscreenCalls, 1);
+
+        // sf://shortcuts opens the reference popover; Escape closes it.
+        await app.go("sf://shortcuts");
+        assert.equal(app.query("[data-shortcuts-pop]").hidden, false);
+        assert.match(app.query("[data-shortcuts-list]").textContent, /Ctrl\+Shift\+S/);
+        assert.match(app.query("[data-shortcuts-list]").textContent, /Screenshot/);
+        key({ key: "Escape" });
+        assert.equal(app.query("[data-shortcuts-pop]").hidden, true);
+    } finally { app.close(); }
+});
+
+test("screenshot: menu action captures the active tab into Downloads", async () => {
+    const app = await fixture(null, {
+        captureLensSelection: async (iframe, stage, rect, meta) => ({
+            dataUrl: "data:image/jpeg;base64,SHOT",
+            extractedText: "",
+            imageAlts: [],
+            pageTitle: meta.pageTitle,
+            pageUrl: meta.pageUrl,
+            captureMode: "dom-canvas",
+        }),
+    });
+    try {
+        assert.ok(app.query('[data-action="screenshot"]'), "screenshot menu item exists");
+        await app.go("https://alpha.example/article");
+        const iframe = app.query("iframe");
+        const rect = { x: 0, y: 0, width: 1280, height: 800, left: 0, top: 0, right: 1280, bottom: 800, toJSON: () => ({}) };
+        app.query("[data-stage]").getBoundingClientRect = () => rect;
+        iframe.getBoundingClientRect = () => rect;
+        const prefix = app.state.frames[app.state.frames.length - 1].prefix;
+        Object.defineProperty(iframe, "contentWindow", {
+            configurable: true,
+            value: {
+                location: {
+                    origin: "https://nebula.example",
+                    pathname: `${prefix}${encodeURIComponent("https://alpha.example/article")}`,
+                    href: `https://nebula.example${prefix}${encodeURIComponent("https://alpha.example/article")}`,
+                },
+            },
+        });
+        Object.defineProperty(iframe, "contentDocument", {
+            configurable: true,
+            value: { title: "Alpha", body: { textContent: "alpha" }, querySelectorAll: () => [] },
+        });
+        iframe.dispatchEvent(new app.window.Event("load"));
+        await settle();
+        await settle();
+        await app.click("screenshot");
+        await settle();
+        await app.go("sf://downloads");
+        const rows = app.root.querySelectorAll('[data-library-items] [data-action="open-page"]');
+        assert.equal(rows.length, 1);
+        assert.match(rows[0].textContent, /Alpha-screenshot-.*\.jpg/);
+    } finally { app.close(); }
+});
+
+test("custom New Tab shortcuts: add/remove persists, bookmarks bar overflow appears", async () => {
+    const bookmarks = Array.from({ length: 8 }, (_, i) => ({
+        url: `https://bar${i + 1}.example/`, title: `Bar ${i + 1}`, visitedAt: 1,
+    }));
+    const app = await fixture(JSON.stringify({ version: 1, bookmarks }));
+    try {
+        const overflow = app.query('[data-bookmarks-bar] [data-action="show-bookmarks"]');
+        assert.ok(overflow, "overflow chip rendered when bar exceeds six");
+        assert.match(overflow.title, /2 more bookmarks/);
+
+        const nameInput = app.query("[data-shortcut-name]");
+        const urlInput = app.query("[data-shortcut-url]");
+        urlInput.value = "https://docs.example/guide";
+        nameInput.value = "Docs";
+        app.query("[data-shortcut-form]").dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+        await settle();
+        const tile = app.query('[data-action="open-shortcut"][data-url="https://docs.example/guide"]');
+        assert.ok(tile, "custom shortcut tile rendered");
+        assert.match(tile.textContent, /Docs/);
+        assert.match(app.window.localStorage.getItem("superfission-custom-shortcuts") ?? "", /docs\.example/);
+        await app.click("remove-shortcut");
+        assert.equal(app.query('[data-action="open-shortcut"][data-url="https://docs.example/guide"]'), null, "remove deletes the custom tile");
+        assert.equal(app.window.localStorage.getItem("superfission-custom-shortcuts"), "[]");
+    } finally { app.close(); }
+});
+
+test("dragging onto a group chip joins the group; chip menu ungroups and closes the group", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://first.example/");
+        await app.click("new-tab");
+        await app.go("https://second.example/");
+        await app.click("new-tab");
+        await app.go("https://third.example/");
+        await app.click("new-tab");
+        await app.go("https://fourth.example/");
+        const openCtxFor = (index) => {
+            app.root.querySelectorAll(".workspace-tab")[index]
+                .dispatchEvent(new app.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 20 }));
+        };
+        const wrappers = () => Array.from(app.root.querySelectorAll(".workspace-tab"));
+        const chip = () => app.root.querySelector(".workspace-tab-group-chip");
+
+        openCtxFor(0);
+        app.query('[data-action="tab-ctx-group"][data-color="cyan"]').click();
+        await settle();
+        openCtxFor(1);
+        app.query('[data-action="tab-ctx-group"][data-color="cyan"]').click();
+        await settle();
+        assert.ok(chip());
+
+        // Drag the third (ungrouped) tab onto the chip.
+        const third = wrappers()[2];
+        third.dispatchEvent(new app.window.Event("dragstart", { bubbles: true }));
+        chip().dispatchEvent(new app.window.Event("dragover", { bubbles: true, cancelable: true }));
+        assert.equal(chip().classList.contains("is-drop-target"), true, "chip highlights as drop target");
+        chip().dispatchEvent(new app.window.Event("drop", { bubbles: true, cancelable: true }));
+        await settle();
+        assert.equal(wrappers().filter((w) => w.dataset.groupColor === "cyan").length, 3, "dragged tab joined the group");
+        assert.match(chip().textContent, /3/);
+
+        // Chip context menu -> ungroup the whole group.
+        chip().dispatchEvent(new app.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 30 }));
+        assert.equal(app.query("[data-group-menu]").hidden, false);
+        await app.click("group-ctx-ungroup");
+        assert.equal(chip(), null, "chip disappears after ungroup");
+        assert.equal(wrappers().filter((w) => w.dataset.groupColor).length, 0);
+
+        // Re-group two tabs, then close the group from its menu.
+        openCtxFor(0);
+        app.query('[data-action="tab-ctx-group"][data-color="red"]').click();
+        await settle();
+        openCtxFor(1);
+        app.query('[data-action="tab-ctx-group"][data-color="red"]').click();
+        await settle();
+        assert.ok(chip());
+        chip().dispatchEvent(new app.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 30 }));
+        await app.click("group-ctx-close");
+        assert.equal(wrappers().length, 2, "group tabs closed, others remain");
     } finally { app.close(); }
 });
 

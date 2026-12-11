@@ -66,6 +66,9 @@ export interface ExtensionHostCallbacks {
     deleteHistory?(url: string): Promise<void>;
     bookmarksTree?(): Promise<BookmarkNode[]>;
     reloadTab?(tabId: number): Promise<void> | void;
+    queryTabGroups?(info: any): Promise<any[]>;
+    getTabGroup?(id: number): Promise<any>;
+    updateTabGroup?(id: number, props: any): Promise<any>;
     showNotification?(
         extId: string,
         details: { id: string; title: string; message: string; iconUrl?: string }
@@ -2136,6 +2139,9 @@ export class ExtensionHost {
                 case "tabs":
                     await this.routeTabs(extId, subAction, m, payload, payloadRaw, reply, internalOpts?.senderHint);
                     return;
+                case "tab-groups":
+                    await this.routeTabGroups(extId, subAction, m, payload, payloadRaw, reply);
+                    return;
                 case "action":
                     await this.routeAction(extId, subAction, payload, payloadRaw, reply);
                     return;
@@ -2246,6 +2252,7 @@ export class ExtensionHost {
             if (normalized.includes("notification")) return "notifications";
             if (compact.includes("webnavigation") || dashed.includes("web-navigation")) return "webnavigation";
             if (compact.includes("sidepanel") || dashed.includes("side-panel")) return "side-panel";
+            if (compact === "tabgroups" || dashed === "tab-groups") return "tab-groups";
             if (normalized.includes("tabs") || normalized === "tab") return "tabs";
             // MV2 chrome.browserAction.* / chrome.pageAction.* route exactly
             // like MV3 chrome.action.*.
@@ -3181,6 +3188,92 @@ export class ExtensionHost {
         );
         if (!match) return false;
         return this.dispatchOmnibox(match.extId, "onInputEntered", text, "currentTab");
+    }
+
+    private async routeTabGroups(
+        extId: string,
+        subAction: string,
+        m: AnyRecord,
+        payload: AnyRecord,
+        payloadRaw: any,
+        reply: (r: any) => void
+    ): Promise<void> {
+        if (!extId || !this.extensions.get(extId)?.enabled) {
+            reply({ error: "Extension is not installed or not enabled" });
+            return;
+        }
+        const numId = (value: any): number => {
+            const numeric = Number(value);
+            return Number.isFinite(numeric) ? numeric : NaN;
+        };
+        try {
+            switch (subAction) {
+                case "query": {
+                    const info: any =
+                        payload.queryInfo ??
+                        payload.query ??
+                        payload.info ??
+                        {};
+                    if (typeof this.callbacks.queryTabGroups !== "function") {
+                        reply([]);
+                        return;
+                    }
+                    const result = await this.callbacks.queryTabGroups(info ?? {});
+                    reply(Array.isArray(result) ? result : []);
+                    return;
+                }
+                case "get": {
+                    const id = numId(m.groupId ?? payload.groupId ?? payload.id ?? m.id);
+                    if (!Number.isFinite(id)) {
+                        reply({ error: "Missing tab group id for tabGroups.get" });
+                        return;
+                    }
+                    if (typeof this.callbacks.getTabGroup !== "function") {
+                        reply({ error: `No tab group with id: ${id}.` });
+                        return;
+                    }
+                    const result = await this.callbacks.getTabGroup(id);
+                    if (!result) {
+                        reply({ error: `No tab group with id: ${id}.` });
+                        return;
+                    }
+                    reply(result);
+                    return;
+                }
+                case "update": {
+                    const id = numId(m.groupId ?? payload.groupId ?? payload.id ?? m.id);
+                    if (!Number.isFinite(id)) {
+                        reply({ error: "Missing tab group id for tabGroups.update" });
+                        return;
+                    }
+                    const props: any =
+                        payload.updateProperties ??
+                        payload.props ??
+                        payload.properties ??
+                        payloadRaw ??
+                        {};
+                    if (typeof this.callbacks.updateTabGroup !== "function") {
+                        reply({ error: `No tab group with id: ${id}.` });
+                        return;
+                    }
+                    const result = await this.callbacks.updateTabGroup(id, props ?? {});
+                    if (!result) {
+                        reply({ error: `No tab group with id: ${id}.` });
+                        return;
+                    }
+                    reply(result);
+                    return;
+                }
+                case "move":
+                    reply({ error: "chrome.tabGroups.move is not supported in Superfission" });
+                    return;
+                default:
+                    reply({ error: `Unknown tabGroups operation: ${subAction}` });
+                    return;
+            }
+        } catch (error) {
+            reply({ error: errorText(error) });
+        }
     }
 
     private async routeAction(

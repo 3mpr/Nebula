@@ -2458,7 +2458,20 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
     };
     chromeObject.tabGroups = {
       TAB_GROUP_ID_NONE: -1,
-      query: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve([]), s.callback); },
+      query: function () {
+        var s = takeCallback(arguments);
+        var queryInfo = s.args[0] && typeof s.args[0] === 'object' ? s.args[0] : {};
+        return withCallback(request('tabGroups', { op: 'query', queryInfo: queryInfo }), s.callback);
+      },
+      get: function () {
+        var s = takeCallback(arguments);
+        return withCallback(request('tabGroups', { op: 'get', groupId: s.args[0] }), s.callback);
+      },
+      update: function () {
+        var s = takeCallback(arguments);
+        var updateProperties = s.args[1] && typeof s.args[1] === 'object' ? s.args[1] : {};
+        return withCallback(request('tabGroups', { op: 'update', groupId: s.args[0], updateProperties: updateProperties }), s.callback);
+      },
       onCreated: listenerRegistry([]),
       onUpdated: listenerRegistry([]),
       onRemoved: listenerRegistry([])
