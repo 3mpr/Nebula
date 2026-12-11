@@ -66,6 +66,7 @@ export interface ExtensionHostCallbacks {
     deleteHistory?(url: string): Promise<void>;
     bookmarksTree?(): Promise<BookmarkNode[]>;
     reloadTab?(tabId: number): Promise<void> | void;
+    detectLanguageInTab?(tabId?: number): Promise<any> | any;
     queryTabGroups?(info: any): Promise<any[]>;
     getTabGroup?(id: number): Promise<any>;
     updateTabGroup?(id: number, props: any): Promise<any>;
@@ -2740,6 +2741,17 @@ export class ExtensionHost {
                     const result = await this.callbacks.queryTabs({ id } as any);
                     const found = Array.isArray(result) ? (result[0] ?? null) : (result ?? null);
                     reply(found ? this.stripTab(extId, found) : null);
+                    return;
+                }
+                case "detectlanguage": {
+                    const rawId = payload.tabId ?? m.tabId;
+                    const id = rawId === undefined || rawId === null ? undefined : tabId(rawId);
+                    if (typeof this.callbacks.detectLanguageInTab !== "function") {
+                        reply({ error: "tabs.detectLanguage is not available in this window" });
+                        return;
+                    }
+                    const result = await this.callbacks.detectLanguageInTab(id !== undefined && Number.isFinite(id) ? id : undefined);
+                    reply(result ?? { isReliable: false, languages: [{ language: "en", percentage: 100 }] });
                     return;
                 }
                 case "reload": {

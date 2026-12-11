@@ -49,6 +49,7 @@ interface BrowserTab {
     navStack?: string[];
     navIndex?: number;
     readerAvailable?: boolean;
+    ephemeral?: boolean;
     readingMinutes?: number;
     isReader?: boolean;
     groupColor?: TabGroupColor;
@@ -549,7 +550,7 @@ export function defineBrowserWorkspace(): void {
             }
             if (!await this.waitForElements(signal) || !this.current(signal)) return;
             this.data = data;
-            if (storageUnavailable) this.status("Device storage is unavailable. This workspace can still browse without saving.");
+            if (storageUnavailable) this.status2("Device storage is unavailable. This workspace can still browse without saving.", "デバイスストレージを利用できません。保存なしでブラウジングできます。");
             this.restorable = [...this.data.session];
             if (this.data.saveVisits) this.loadClosedTabs();
             this.element("[data-restore]").hidden = this.restorable.length === 0;
@@ -759,6 +760,13 @@ export function defineBrowserWorkspace(): void {
                 event.preventDefault();
                 this.saveBookmarkPopover();
             }, { signal });
+            this.querySelector<HTMLFormElement>("[data-folder-form]")?.addEventListener("submit", (event) => {
+                event.preventDefault();
+                const input = this.querySelector<HTMLInputElement>("[data-folder-rename-input]");
+                this.renameActiveFolder(input?.value ?? "");
+                const form = event.target as HTMLFormElement;
+                form.hidden = true;
+            }, { signal });
             const groupNameInput = this.querySelector<HTMLInputElement>("[data-tab-group-name]");
             groupNameInput?.addEventListener("keydown", (event) => {
                 if (event.key === "Enter") {
@@ -909,7 +917,9 @@ export function defineBrowserWorkspace(): void {
                 }
                 this.persist();
                 this.renderLibrary();
-                this.status(this.data.saveVisits ? "History and session saving enabled on this device." : "Saved history and sessions removed. New visits will not be saved.");
+                this.status2(
+                    this.data.saveVisits ? "History and session saving enabled on this device." : "Saved history and sessions removed. New visits will not be saved.",
+                    this.data.saveVisits ? "このデバイスで履歴とセッションの保存を有効にしました。" : "保存された履歴とセッションを削除しました。新しい訪問は保存されません。");
             }, { signal });
             this.querySelector<HTMLInputElement>("[data-auto-discard]")?.addEventListener("change", (event) => {
                 const enabled = (event.target as HTMLInputElement).checked;
@@ -1150,7 +1160,7 @@ export function defineBrowserWorkspace(): void {
                 const url = webUrl(destination)
                     ?? (relativeAi ? new URL(destination.replace(/^\//, ""), this.packageBaseUrl()).href : null);
                 if (url) void this.navigate(url);
-                else this.status("This browser link is invalid. Use an HTTP or HTTPS address without embedded credentials.");
+                else this.status2("This browser link is invalid. Use an HTTP or HTTPS address without embedded credentials.", "このブラウザリンクは無効です。認証情報を含まないHTTP/HTTPSアドレスを使用してください。");
             }
         }
 
@@ -1285,19 +1295,23 @@ export function defineBrowserWorkspace(): void {
             if (status) status.textContent = message;
         }
 
+        private status2(en: string, jp: string): void {
+            this.status(this.isJapanese() ? jp : en);
+        }
+
         private network(): void {
             const network = this.element("[data-network]");
             network.textContent = navigator.onLine ? "Online" : "Offline";
             network.dataset.offline = String(!navigator.onLine);
-            if (!navigator.onLine) this.status("You are offline. Saved bookmarks are available; web pages need a connection.");
+            if (!navigator.onLine) this.status2("You are offline. Saved bookmarks are available; web pages need a connection.", "オフラインです。ブックマークは利用できますが、ウェブページには接続が必要です。");
         }
 
         private newTab(
             insertIndex?: number,
-            opts?: { pinned?: boolean; muted?: boolean; groupColor?: TabGroupColor; groupName?: string; discarded?: boolean; url?: string; zoom?: number },
+            opts?: { pinned?: boolean; muted?: boolean; groupColor?: TabGroupColor; groupName?: string; discarded?: boolean; url?: string; zoom?: number; ephemeral?: boolean },
         ): BrowserTab | undefined {
             if (this.tabs.length >= MAX_TABS) {
-                this.status(`Up to ${MAX_TABS} tabs can be open. Close a tab to add another.`);
+                this.status2(`Up to ${MAX_TABS} tabs can be open. Close a tab to add another.`, `開けるタブは${MAX_TABS}つまでです。タブを閉じてください。`);
                 return;
             }
             const pinned = opts?.pinned === true;
@@ -1314,6 +1328,7 @@ export function defineBrowserWorkspace(): void {
                 zoom: opts?.zoom,
                 zoomSeeded: opts?.zoom !== undefined,
                 discarded: opts?.discarded ?? false,
+                ephemeral: opts?.ephemeral === true,
             };
             const groupBefore = opts?.groupColor ? this.captureTabGroupStates() : undefined;
             const pinnedBoundary = this.pinnedCount();
@@ -1509,11 +1524,12 @@ export function defineBrowserWorkspace(): void {
                 }
                 if (groupCollapsed) continue;
                 const wrapper = document.createElement("div");
-                wrapper.className = `workspace-tab${tab.id === this.activeId ? " is-active" : ""}${tab.id === this.splitSecondaryId ? " is-split-secondary" : ""}${tab.pinned ? " is-pinned" : ""}${tab.muted ? " is-muted" : ""}${tab.audible && !tab.muted ? " is-audible" : ""}${tab.discarded ? " is-discarded" : ""}`;
+                wrapper.className = `workspace-tab${tab.id === this.activeId ? " is-active" : ""}${tab.id === this.splitSecondaryId ? " is-split-secondary" : ""}${tab.pinned ? " is-pinned" : ""}${tab.muted ? " is-muted" : ""}${tab.audible && !tab.muted ? " is-audible" : ""}${tab.discarded ? " is-discarded" : ""}${tab.ephemeral ? " is-ephemeral" : ""}`;
                 wrapper.dataset.id = tab.id;
                 wrapper.draggable = true;
                 if (tab.groupColor) wrapper.dataset.groupColor = tab.groupColor;
                 if (tab.groupName) wrapper.dataset.groupName = tab.groupName;
+                if (tab.ephemeral) wrapper.dataset.ephemeral = "true";
                 const select = document.createElement("button");
                 select.type = "button";
                 select.setAttribute("role", "tab");
@@ -1524,8 +1540,8 @@ export function defineBrowserWorkspace(): void {
                 select.dataset.id = tab.id;
                 select.id = `workspace-tab-${tab.id}`;
                 select.setAttribute("aria-label", jp
-                    ? `${tab.title}${tab.pinned ? "、固定済み" : ""}${tab.muted ? "、ミュート中" : ""}${tab.audible && !tab.muted ? "、音声再生中" : ""}${tab.discarded ? "、破棄済み" : ""}${tab.groupColor ? `、${this.tabGroupLabel(tab)}グループ` : ""}${tab.id === this.splitSecondaryId ? "、分割ビュー（右側）" : ""}${tab.loading ? "、読み込み中" : ""}${tab.failed ? "、読み込み失敗" : ""}`
-                    : `${tab.title}${tab.pinned ? ", pinned" : ""}${tab.muted ? ", muted" : ""}${tab.audible && !tab.muted ? ", playing sound" : ""}${tab.discarded ? ", discarded" : ""}${tab.groupColor ? `, ${this.tabGroupLabel(tab)} group` : ""}${tab.id === this.splitSecondaryId ? ", split view (right pane)" : ""}${tab.loading ? ", loading" : ""}${tab.failed ? ", failed to load" : ""}`);
+                    ? `${tab.title}${tab.pinned ? "、固定済み" : ""}${tab.muted ? "、ミュート中" : ""}${tab.audible && !tab.muted ? "、音声再生中" : ""}${tab.discarded ? "、破棄済み" : ""}${tab.ephemeral ? "、一時タブ" : ""}${tab.groupColor ? `、${this.tabGroupLabel(tab)}グループ` : ""}${tab.id === this.splitSecondaryId ? "、分割ビュー（右側）" : ""}${tab.loading ? "、読み込み中" : ""}${tab.failed ? "、読み込み失敗" : ""}`
+                    : `${tab.title}${tab.pinned ? ", pinned" : ""}${tab.muted ? ", muted" : ""}${tab.audible && !tab.muted ? ", playing sound" : ""}${tab.discarded ? ", discarded" : ""}${tab.ephemeral ? ", ephemeral" : ""}${tab.groupColor ? `, ${this.tabGroupLabel(tab)} group` : ""}${tab.id === this.splitSecondaryId ? ", split view (right pane)" : ""}${tab.loading ? ", loading" : ""}${tab.failed ? ", failed to load" : ""}`);
                 const faviconOrigin = this.faviconOriginFor(tab.url);
                 const faviconUrl = tab.faviconUrl ?? (faviconOrigin ? this.faviconCache.get(faviconOrigin) : undefined);
                 let icon: SVGSVGElement | HTMLImageElement;
@@ -1771,6 +1787,45 @@ export function defineBrowserWorkspace(): void {
             const url = tab?.url ?? "";
             const path = !url ? COMPASS_PATH : url.startsWith("https:") ? LOCK_PATH : GLOBE_PATH;
             slot.replaceChildren(this.icon(path));
+        }
+
+        private renameActiveFolder(rawName: string): void {
+            const jp = this.isJapanese();
+            const oldName = this.libraryFolder;
+            if (!oldName || oldName === BOOKMARKS_BAR_FOLDER || oldName === OTHER_BOOKMARKS_FOLDER) return;
+            const created = sanitizeBookmarkFolder(rawName);
+            if (!created) {
+                this.status(jp ? "フォルダ名を入力してください。" : "Enter a folder name.");
+                return;
+            }
+            const target = bookmarkFolderNames(this.data.bookmarks)
+                .find((name) => name.toLocaleLowerCase() === created.toLocaleLowerCase()) ?? created;
+            for (const page of this.data.bookmarks) {
+                if (bookmarkFolder(page) !== oldName) continue;
+                if (target === BOOKMARKS_BAR_FOLDER) delete page.folder;
+                else page.folder = target;
+            }
+            this.libraryFolder = target === BOOKMARKS_BAR_FOLDER ? "" : target;
+            this.persist();
+            this.renderSavedPages();
+            this.renderLibrary();
+            this.status(jp ? `フォルダ名を変更しました: ${target}` : `Folder renamed to ${target}.`);
+        }
+
+        private deleteActiveFolder(): void {
+            const jp = this.isJapanese();
+            const oldName = this.libraryFolder;
+            if (!oldName || oldName === BOOKMARKS_BAR_FOLDER || oldName === OTHER_BOOKMARKS_FOLDER) return;
+            for (const page of this.data.bookmarks) {
+                if (bookmarkFolder(page) === oldName) delete page.folder;
+            }
+            this.libraryFolder = "";
+            const form = this.querySelector<HTMLElement>("[data-folder-form]");
+            if (form) form.hidden = true;
+            this.persist();
+            this.renderSavedPages();
+            this.renderLibrary();
+            this.status(jp ? "フォルダを削除しました。ブックマークはブックマークバーに移動しました。" : "Folder deleted. Bookmarks moved to the Bookmarks bar.");
         }
 
         private saveReadingList(): void {
@@ -2059,7 +2114,7 @@ export function defineBrowserWorkspace(): void {
             if (collapseBtn) collapseBtn.setAttribute("aria-pressed", String(this.verticalRailCollapsed));
             if (save) {
                 try { localStorage.setItem(VERTICAL_TABS_KEY, enabled ? "1" : "0"); } catch {}
-                this.status(enabled ? "Vertical tabs enabled." : "Horizontal tabs enabled.");
+                this.status2(enabled ? "Vertical tabs enabled." : "Horizontal tabs enabled.", enabled ? "垂直タブを有効にしました。" : "水平タブを有効にしました。");
             }
             if (this.tabs.length) this.renderTabs();
         }
@@ -2106,7 +2161,7 @@ export function defineBrowserWorkspace(): void {
                 });
             }
             if (groupBefore) this.emitTabGroupDiff(groupBefore);
-            this.status(nextPinned ? `Pinned ${tab.title}.` : `Unpinned ${tab.title}.`);
+            this.status2(nextPinned ? `Pinned ${tab.title}.` : `Unpinned ${tab.title}.`, nextPinned ? `固定しました: ${tab.title}` : `固定を解除しました: ${tab.title}`);
         }
 
         private tabIsAudible(tab: BrowserTab): boolean {
@@ -2229,7 +2284,7 @@ export function defineBrowserWorkspace(): void {
                     tab: this.extensionTabInfo(tab, index),
                 });
             }
-            if (!opts?.silent) this.status(`Discarded ${tab.title}. It will reload when selected.`);
+            if (!opts?.silent) this.status2(`Discarded ${tab.title}. It will reload when selected.`, `破棄しました: ${tab.title}。選択すると再読み込みします。`);
             return true;
         }
 
@@ -2250,7 +2305,7 @@ export function defineBrowserWorkspace(): void {
                     tab: this.extensionTabInfo(tab, index),
                 });
             }
-            this.status(tab.muted ? `Muted ${tab.title}.` : `Unmuted ${tab.title}.`);
+            this.status2(tab.muted ? `Muted ${tab.title}.` : `Unmuted ${tab.title}.`, tab.muted ? `ミュートしました: ${tab.title}` : `ミュートを解除しました: ${tab.title}`);
         }
 
         // Group identity is color + normalized name: tabs sharing both are
@@ -2336,7 +2391,7 @@ export function defineBrowserWorkspace(): void {
                 this.renderTabs();
                 this.broadcastTabGroupUpdate([tab]);
                 this.emitTabGroupDiff(groupBefore);
-                this.status(`Removed ${tab.title} from tab group.`);
+                this.status2(`Removed ${tab.title} from tab group.`, `タブグループから外しました: ${tab.title}`);
                 return;
             }
             const oldKey = this.tabGroupKey(tab);
@@ -2350,9 +2405,11 @@ export function defineBrowserWorkspace(): void {
             this.broadcastTabGroupUpdate(members);
             this.emitTabGroupDiff(groupBefore);
             const label = this.tabGroupLabel(tab);
-            this.status(members.length > 1
+            this.status2(members.length > 1
                 ? `Grouped ${members.length} tabs (${label}).`
-                : `Grouped ${tab.title} (${label}).`);
+                : `Grouped ${tab.title} (${label}).`, members.length > 1
+                ? `タブ${members.length}件をグループ化しました（${label}）。`
+                : `グループ化しました: ${tab.title}（${label}）`);
         }
 
         private renameTabGroup(id: string, rawName: string): void {
@@ -2388,7 +2445,7 @@ export function defineBrowserWorkspace(): void {
             this.broadcastTabGroupUpdate(members);
             this.emitTabGroupDiff(groupBefore);
             const label = this.tabGroupLabel(tab);
-            this.status(name ? `Renamed tab group to "${label}".` : `Cleared tab group name (${label}).`);
+            this.status2(name ? `Renamed tab group to "${label}".` : `Cleared tab group name (${label}).`, name ? `タブグループ名を変更しました: ${label}` : `タブグループ名を消去しました（${label}）`);
         }
 
         private toggleTabGroup(key: string): void {
@@ -2421,7 +2478,7 @@ export function defineBrowserWorkspace(): void {
             tab.groupName = member.groupName;
             this.renderTabs();
             this.broadcastTabGroupUpdate([tab]);
-            this.status(`Grouped ${tab.title} (${this.tabGroupLabel(tab)}).`);
+            this.status2(`Grouped ${tab.title} (${this.tabGroupLabel(tab)}).`, `グループ化しました: ${tab.title}（${this.tabGroupLabel(tab)}）`);
         }
 
         private openGroupContextMenu(key: string, clientX: number, clientY: number): void {
@@ -2467,7 +2524,7 @@ export function defineBrowserWorkspace(): void {
             this.renderTabs();
             this.broadcastTabGroupUpdate(members);
             this.emitTabGroupDiff(groupBefore);
-            this.status(`Ungrouped ${members.length} ${members.length === 1 ? "tab" : "tabs"}.`);
+            this.status2(`Ungrouped ${members.length} ${members.length === 1 ? "tab" : "tabs"}.`, `${members.length}件のタブをグループから外しました。`);
         }
 
         private closeTabGroup(key: string): void {
@@ -2488,7 +2545,7 @@ export function defineBrowserWorkspace(): void {
                 this.select(fallback.id);
             } else this.renderTabs();
             this.persist();
-            this.status(`Closed ${members.length} ${members.length === 1 ? "tab" : "tabs"} in group.`);
+            this.status2(`Closed ${members.length} ${members.length === 1 ? "tab" : "tabs"} in group.`, `グループのタブ${members.length}件を閉じました。`);
         }
 
         private moveActiveTab(direction: 1 | -1): void {
@@ -2512,12 +2569,65 @@ export function defineBrowserWorkspace(): void {
                 groupColor: source.groupColor,
                 groupName: source.groupName,
                 zoom: source.zoom,
+                ephemeral: source.ephemeral,
             });
             if (!created) return;
             if (destination) void this.navigate(destination, created);
         }
 
+        private normalizedTabUrl(tab: BrowserTab): string {
+            const raw = this.sfDisplay(tab) ?? tab.url;
+            return webUrl(raw) ?? raw.trim();
+        }
+
+        private closeDuplicateTabs(keepId: string): void {
+            const keep = this.tabs.find((tab) => tab.id === keepId);
+            if (!keep) return;
+            const keepUrl = this.normalizedTabUrl(keep);
+            if (!keepUrl) return;
+            const seen = new Set<string>([keepUrl]);
+            let closed = 0;
+            for (let i = this.tabs.length - 1; i >= 0; i--) {
+                const candidate = this.tabs[i];
+                if (candidate.id === keepId || candidate.pinned) continue;
+                const url = this.normalizedTabUrl(candidate);
+                if (!url) continue;
+                if (seen.has(url)) {
+                    this.recordClosedTab(candidate);
+                    this.dispose(candidate);
+                    this.tabs.splice(i, 1);
+                    closed++;
+                } else {
+                    seen.add(url);
+                }
+            }
+            if (!this.tabs.length) this.newTab();
+            else this.select(this.active() ? this.activeId : keepId);
+            this.persist();
+            const jp = this.isJapanese();
+            if (closed > 0) {
+                this.status(jp
+                    ? `重複するタブを${closed}件閉じました。`
+                    : `Closed ${closed} duplicate ${closed === 1 ? "tab" : "tabs"}.`);
+            } else {
+                this.status(jp ? "重複するタブはありません。" : "No duplicate tabs to close.");
+            }
+        }
+
+        private toggleEphemeralTab(id: string): void {
+            const tab = this.tabs.find((item) => item.id === id);
+            if (!tab || tab.panelKind) return;
+            tab.ephemeral = !tab.ephemeral;
+            this.renderTabs();
+            this.persist();
+            const jp = this.isJapanese();
+            this.status(tab.ephemeral
+                ? (jp ? "一時タブをオンにしました。訪問履歴・セッション・最近閉じたタブには保存されません。" : "Ephemeral on: this tab's visits, session, and closed-tab entry will not be saved. Cookies and proxy traffic are still shared.")
+                : (jp ? "一時タブをオフにしました。" : "Ephemeral off: visits will be saved again."));
+        }
+
         private recordClosedTab(tab: BrowserTab): void {
+            if (tab.ephemeral) return;
             const destination = this.sfDisplay(tab) ?? tab.url;
             if (!destination) return;
             this.closedTabs.push({
@@ -2615,7 +2725,7 @@ export function defineBrowserWorkspace(): void {
             if (!this.tabs.length) this.newTab();
             else this.select(this.active() ? this.activeId : keepId);
             this.persist();
-            if (closed > 0) this.status(`Closed ${closed} other ${closed === 1 ? "tab" : "tabs"}.`);
+            if (closed > 0) this.status2(`Closed ${closed} other ${closed === 1 ? "tab" : "tabs"}.`, `他のタブ${closed}件を閉じました。`);
         }
 
         private closeTabsAfter(id: string): void {
@@ -2633,13 +2743,13 @@ export function defineBrowserWorkspace(): void {
             if (!this.tabs.length) this.newTab();
             else this.select(this.active() ? this.activeId : id);
             this.persist();
-            if (closed > 0) this.status(`Closed ${closed} ${closed === 1 ? "tab" : "tabs"}.`);
+            if (closed > 0) this.status2(`Closed ${closed} ${closed === 1 ? "tab" : "tabs"}.`, `タブ${closed}件を閉じました。`);
         }
 
         private reopenClosedTab(): void {
             const entry = this.closedTabs.pop();
             if (!entry) {
-                this.status("No recently closed tabs to reopen.");
+                this.status2("No recently closed tabs to reopen.", "最近閉じたタブはありません。");
                 return;
             }
             const created = this.reopenClosedEntry(entry);
@@ -2649,7 +2759,7 @@ export function defineBrowserWorkspace(): void {
                 return;
             }
             this.persistClosedTabs();
-            this.status(`Reopened ${entry.title || entry.url}.`);
+            this.status2(`Reopened ${entry.title || entry.url}.`, `再度開きました: ${entry.title || entry.url}`);
         }
 
         private moveTab(fromId: string, toId: string): void {
@@ -2778,6 +2888,24 @@ export function defineBrowserWorkspace(): void {
             if (reopenBtn) reopenBtn.disabled = this.closedTabs.length === 0;
             const closeOthersBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-close-others"]');
             if (closeOthersBtn) closeOthersBtn.disabled = !this.tabs.some((item) => item.id !== tabId && !item.pinned);
+            const dupLabel = menu.querySelector<HTMLElement>("[data-ctx-close-dup-label]");
+            if (dupLabel) dupLabel.textContent = jp ? "重複するタブを閉じる" : "Close duplicate tabs";
+            const dupBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-close-duplicates"]');
+            if (dupBtn) {
+                const ownUrl = this.normalizedTabUrl(tab);
+                dupBtn.disabled = !ownUrl || !this.tabs.some((item) => item.id !== tab.id && !item.pinned && this.normalizedTabUrl(item) === ownUrl);
+            }
+            const ephemeralLabel = menu.querySelector<HTMLElement>("[data-ctx-ephemeral-label]");
+            if (ephemeralLabel) {
+                ephemeralLabel.textContent = tab.ephemeral
+                    ? (jp ? "一時タブ：オン" : "Ephemeral tab: on")
+                    : (jp ? "一時タブ" : "Ephemeral tab");
+            }
+            const ephemeralBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-ephemeral"]');
+            if (ephemeralBtn) {
+                ephemeralBtn.disabled = !!tab.panelKind;
+                ephemeralBtn.setAttribute("aria-pressed", String(!!tab.ephemeral));
+            }
             const closeRightBtn = menu.querySelector<HTMLButtonElement>('[data-action="tab-ctx-close-right"]');
             if (closeRightBtn) closeRightBtn.disabled = !this.tabs.slice(index + 1).some((item) => !item.pinned);
 
@@ -3085,9 +3213,9 @@ export function defineBrowserWorkspace(): void {
         private async copyTextToClipboard(text: string, label: string): Promise<void> {
             try {
                 await navigator.clipboard?.writeText?.(text);
-                this.status(`${label} copied to clipboard.`);
+                this.status2(`${label} copied to clipboard.`, `${label}をコピーしました。`);
             } catch {
-                this.status(`Could not copy ${label.toLowerCase()} to the clipboard.`);
+                this.status2(`Could not copy ${label.toLowerCase()} to the clipboard.`, `${label}をクリップボードにコピーできませんでした。`);
             }
         }
 
@@ -3105,7 +3233,7 @@ export function defineBrowserWorkspace(): void {
                 if (!response.ok) throw new Error("download failed");
                 blob = await response.blob();
             } catch {
-                this.status("Could not save this file. Try opening it in a new tab instead.");
+                this.status2("Could not save this file. Try opening it in a new tab instead.", "このファイルを保存できませんでした。新しいタブで開くことをお試しください。");
                 return;
             }
             let filename = filenameHint ? this.sanitizeDownloadName(filenameHint) : "";
@@ -3126,9 +3254,9 @@ export function defineBrowserWorkspace(): void {
                 link.download = filename;
                 link.click();
                 this.recordDownload(filename, decodedUrl);
-                this.status(`Saving ${filename}.`);
+                this.status2(`Saving ${filename}.`, `保存中: ${filename}`);
             } catch {
-                this.status("Could not save this file. Try opening it in a new tab instead.");
+                this.status2("Could not save this file. Try opening it in a new tab instead.", "このファイルを保存できませんでした。新しいタブで開くことをお試しください。");
             } finally {
                 if (objectUrl) setTimeout(() => { try { URL.revokeObjectURL(objectUrl!); } catch {} }, 1000);
             }
@@ -3419,7 +3547,7 @@ export function defineBrowserWorkspace(): void {
                 if (tab.frame) tab.frame[direction]();
                 else tab.iframe?.contentWindow?.history[direction]();
             } catch {
-                this.status("This page could not be navigated. Try entering its address again.");
+                this.status2("This page could not be navigated. Try entering its address again.", "このページに移動できませんでした。アドレスを再入力してください。");
             }
             if (this.active() === tab) this.syncToolbarNav();
         }
@@ -3525,7 +3653,7 @@ export function defineBrowserWorkspace(): void {
                     this.renderTabs();
                     this.syncLoadError();
                     this.syncToolbarNav();
-                    this.status("This page could not be reloaded. Try entering its address again.");
+                    this.status2("This page could not be reloaded. Try entering its address again.", "このページを再読み込みできませんでした。アドレスを再入力してください。");
                 }
                 return;
             }
@@ -3545,7 +3673,7 @@ export function defineBrowserWorkspace(): void {
                 tab.failed = true;
                 this.renderTabs();
                 this.syncLoadError();
-                this.status("This page could not be reloaded. Try entering its address again.");
+                this.status2("This page could not be reloaded. Try entering its address again.", "このページを再読み込みできませんでした。アドレスを再入力してください。");
             }
         }
 
@@ -3624,7 +3752,7 @@ export function defineBrowserWorkspace(): void {
             tab.swRetries = (tab.swRetries ?? 0) + 1;
             tab.loading = true;
             this.renderTabs();
-            if (this.active() === tab) this.status("Reconnecting proxy worker…");
+            if (this.active() === tab) this.status2("Reconnecting proxy worker…", "プロキシ再接続中…");
             await this.ensureWorkerRoute(controller, true);
             if (!this.current(signal) || !this.tabs.includes(tab) || tab.attempt !== attempt) return;
             try {
@@ -3677,7 +3805,7 @@ export function defineBrowserWorkspace(): void {
                 if (sf === null) {
                     target.loading = false;
                     this.renderTabs();
-                    this.status("Unknown Superfission address. Try sf://ai, sf://games, sf://catalog, or sf://settings.");
+                    this.status2("Unknown Superfission address. Try sf://ai, sf://games, sf://catalog, or sf://settings.", "不明なSuperfissionアドレスです。sf://ai、sf://games、sf://catalog、sf://settingsをお試しください。");
                     return;
                 }
                 // Explicit web URLs do not depend on the search-engine preference.
@@ -3779,7 +3907,7 @@ export function defineBrowserWorkspace(): void {
                         target.title = new URL(url).hostname;
                         this.renderTabs();
                         this.syncLoadError();
-                        this.status("Blocked by an extension request rule.");
+                        this.status2("Blocked by an extension request rule.", "拡張機能のリクエストルールによりブロックされました。");
                         return;
                     }
                 }
@@ -3798,7 +3926,7 @@ export function defineBrowserWorkspace(): void {
                     this.element<HTMLInputElement>("[data-address]").value = this.sfDisplay(target) ?? url;
                     this.updateSiteIcon(target);
                 }
-                this.status("Connecting…");
+                this.status2("Connecting…", "接続中…");
                 const controller = await this.runtime();
                 if (!current()) return;
                 const onProxyLoad = () => {
@@ -3844,7 +3972,7 @@ export function defineBrowserWorkspace(): void {
                             });
                         } catch {}
                     }
-                    if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
+                    if (this.active() === target) this.status2("Page loaded. Use the address bar or saved pages to continue.", "ページを読み込みました。アドレスバーか保存ページから続行できます。");
                 };
                 if (!target.iframe) {
                     const iframe = document.createElement("iframe");
@@ -4460,7 +4588,7 @@ export function defineBrowserWorkspace(): void {
                 this.syncFrame(target);
                 void this.captureTabThumbnail(target);
                 try { target.iframe?.contentWindow?.postMessage({ type: "superfission-embed" }, window.location.origin); } catch {}
-                if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
+                if (this.active() === target) this.status2("Page loaded. Use the address bar or saved pages to continue.", "ページを読み込みました。アドレスバーか保存ページから続行できます。");
             };
             target.frameLoadHandler = onInternalLoad;
             target.iframe.addEventListener("load", onInternalLoad, { signal });
@@ -4966,6 +5094,7 @@ export function defineBrowserWorkspace(): void {
                     moveTabGroup: async (id: number, props: ExtensionTabGroupMoveProps): Promise<ChromeTabGroupLike> => this.extensionMoveTabGroup(id, props ?? {}),
                     getRecentlyClosedTabs: async (maxResults?: number): Promise<Array<{ lastModified: number; tab: ChromeTabLike }>> => this.extensionRecentlyClosed(maxResults),
                     restoreClosedTab: async (sessionId: string): Promise<ChromeTabLike> => this.extensionRestoreClosed(sessionId),
+                    detectLanguageInTab: async (tabId?: number) => this.detectLanguageInTab(tabId),
                     removeTab: async (id: number): Promise<void> => { this.extensionRemoveTab(id); },
                     openPopup: (extId: string): void => { void this.extensionOpenPopup(extId); },
                     openOptionsPage: (extId: string): void => { void this.openExtensionOptions(extId); },
@@ -5917,14 +6046,14 @@ export function defineBrowserWorkspace(): void {
                 if (!this.isConnected) return;
                 const id = typeof extId === "string" ? extId.trim() : String(extId ?? "").trim();
                 if (!id) {
-                    this.status("Extension side panel is unavailable.");
+                    this.status2("Extension side panel is unavailable.", "拡張機能のサイドパネルを利用できません。");
                     return;
                 }
                 let target = this.active();
                 if (tabId !== undefined) {
                     const found = this.extensionTabById(tabId);
                     if (!found) {
-                        this.status("Extension side panel is unavailable for that tab.");
+                        this.status2("Extension side panel is unavailable for that tab.", "そのタブでは拡張機能のサイドパネルを利用できません。");
                         return;
                     }
                     target = found.tab;
@@ -5939,7 +6068,7 @@ export function defineBrowserWorkspace(): void {
                 let fx: { path?: string | null; enabled?: boolean } | null | undefined;
                 try { fx = this.extensionHost?.extensionSidePanelFor?.(id, targetExtId); } catch {}
                 if (fx && fx.enabled === false) {
-                    this.status("The extension side panel is not enabled for this tab.");
+                    this.status2("The extension side panel is not enabled for this tab.", "このタブでは拡張機能のサイドパネルが有効になっていません。");
                     return;
                 }
                 let path = fx?.path ?? undefined;
@@ -5967,7 +6096,7 @@ export function defineBrowserWorkspace(): void {
                     if (generation !== this.extensionSidePanelGeneration || this.extensionSidePanel !== panel || !this.isConnected) return;
                     if (!ext) {
                         this.closeExtensionSidePanel();
-                        this.status("This extension has no side panel.");
+                        this.status2("This extension has no side panel.", "この拡張機能にサイドパネルはありません。");
                         return;
                     }
                     extName = this.extensionDisplayName(id, ext);
@@ -5978,7 +6107,7 @@ export function defineBrowserWorkspace(): void {
                     }
                     if (!path) {
                         this.closeExtensionSidePanel();
-                        this.status("This extension has no side panel.");
+                        this.status2("This extension has no side panel.", "この拡張機能にサイドパネルはありません。");
                         return;
                     }
                     this.extensionSidePanelPath = path;
@@ -5992,7 +6121,7 @@ export function defineBrowserWorkspace(): void {
                 try { panel.removeAttribute("aria-busy"); } catch {}
                 if (!rendered) {
                     this.closeExtensionSidePanel();
-                    this.status("Extension side panel is unavailable.");
+                    this.status2("Extension side panel is unavailable.", "拡張機能のサイドパネルを利用できません。");
                     return;
                 }
                 try { panel.setAttribute("aria-label", `${extName || id} side panel`); } catch {}
@@ -6006,7 +6135,7 @@ export function defineBrowserWorkspace(): void {
                     if ((panel && this.extensionSidePanel === panel) || (generation >= 0 && generation === this.extensionSidePanelGeneration && this.extensionSidePanel)) {
                         this.closeExtensionSidePanel();
                     }
-                    this.status("Extension side panel is unavailable.");
+                    this.status2("Extension side panel is unavailable.", "拡張機能のサイドパネルを利用できません。");
                 } catch {}
             }
         }
@@ -7128,6 +7257,7 @@ export function defineBrowserWorkspace(): void {
         }
 
         private record(tab: BrowserTab): void {
+            if (tab.ephemeral) return;
             if (this.data.saveVisits && tab.url) {
                 // Only the new visit needs validation; existing history is already normalized.
                 const [page] = savedPages([{ url: tab.url, title: tab.title, visitedAt: Date.now() }], 1);
@@ -7137,7 +7267,7 @@ export function defineBrowserWorkspace(): void {
         }
 
         private persist(): void {
-            this.data.session = this.data.saveVisits ? this.tabs.filter((tab) => tab.url).map((tab) => {
+            this.data.session = this.data.saveVisits ? this.tabs.filter((tab) => tab.url && !tab.ephemeral).map((tab) => {
                 const key = this.tabGroupKey(tab);
                 return {
                     url: tab.url,
@@ -7279,6 +7409,8 @@ export function defineBrowserWorkspace(): void {
             if (titleEl) titleEl.textContent = jp ? (added ? "ブックマークを追加しました" : "ブックマークを編集") : (added ? "Bookmark added" : "Edit bookmark");
             const input = box.querySelector<HTMLInputElement>("[data-bookmark-name]");
             if (input) input.value = entry.title;
+            const urlInput = box.querySelector<HTMLInputElement>("[data-bookmark-url]");
+            if (urlInput) urlInput.value = entry.url;
             const folderLabel = box.querySelector<HTMLElement>("[data-bookmark-folder-label]");
             if (folderLabel) folderLabel.textContent = jp ? "フォルダ" : "Folder";
             const folderSelect = box.querySelector<HTMLSelectElement>("[data-bookmark-folder]");
@@ -7346,6 +7478,22 @@ export function defineBrowserWorkspace(): void {
                 this.closeBookmarkPopover(false);
                 return;
             }
+            const jpSave = this.isJapanese();
+            const urlInput = this.querySelector<HTMLInputElement>("[data-bookmark-url]");
+            const rawUrl = urlInput?.value.trim() ?? "";
+            let pendingUrl: string | undefined;
+            if (rawUrl) {
+                const parsedUrl = webUrl(rawUrl);
+                if (!parsedUrl) {
+                    this.status(jpSave ? "有効なhttp(s) URLを入力してください。" : "Enter a valid http(s) URL for this bookmark.");
+                    return;
+                }
+                if (parsedUrl !== entry.url && this.data.bookmarks.some((page) => page !== entry && page.url === parsedUrl)) {
+                    this.status(jpSave ? "そのURLはすでにブックマークされています。" : "That URL is already bookmarked.");
+                    return;
+                }
+                pendingUrl = parsedUrl;
+            }
             const input = this.querySelector<HTMLInputElement>("[data-bookmark-name]");
             const name = input?.value.trim() ?? "";
             if (name) entry.title = name;
@@ -7367,12 +7515,13 @@ export function defineBrowserWorkspace(): void {
             if (readingCheckbox) {
                 readingChanged = this.setReadingListEntry(this.bookmarkPopUrl, entry.title, readingCheckbox.checked);
             }
+            if (pendingUrl) entry.url = pendingUrl;
             this.persist();
             this.updateBookmark();
             this.renderSavedPages();
             this.renderLibrary();
             this.closeBookmarkPopover(true);
-            if (!readingChanged) this.status("Bookmark updated.");
+            if (!readingChanged) this.status2("Bookmark updated.", "ブックマークを更新しました。");
         }
 
         private removeBookmarkPopover(): void {
@@ -7384,7 +7533,7 @@ export function defineBrowserWorkspace(): void {
             this.renderSavedPages();
             this.renderLibrary();
             this.closeBookmarkPopover(true);
-            this.status("Bookmark removed.");
+            this.status2("Bookmark removed.", "ブックマークを削除しました。");
         }
 
         private applyTabZoom(tab: BrowserTab): void {
@@ -8387,7 +8536,7 @@ export function defineBrowserWorkspace(): void {
                 link.download = filename;
                 link.click();
                 this.recordDownload(filename, tab.url || filename);
-                this.status(`Saving ${filename}.`);
+                this.status2(`Saving ${filename}.`, `保存中: ${filename}`);
             } catch {
                 this.status("Could not save this page.");
             } finally {
@@ -8432,6 +8581,66 @@ export function defineBrowserWorkspace(): void {
             } catch {
                 return undefined;
             }
+        }
+
+        private detectLanguageFromText(text: string): { isReliable: boolean; languages: Array<{ language: string; percentage: number }> } {
+            const fallback = this.isJapanese() ? "ja" : "en";
+            const result = { isReliable: false, languages: [{ language: fallback, percentage: 100 }] };
+            const sample = String(text || "").slice(0, 6000);
+            if (!sample.trim()) return result;
+            const counts: Record<string, number> = { ja: 0, ko: 0, zh: 0, ru: 0, ar: 0, he: 0, hi: 0, th: 0, en: 0 };
+            let han = 0;
+            for (let i = 0; i < sample.length; i++) {
+                const code = sample.charCodeAt(i);
+                if ((code >= 0x3040 && code <= 0x30ff) || (code >= 0x31f0 && code <= 0x31ff)) counts.ja += 2;
+                else if (code >= 0xac00 && code <= 0xd7af) counts.ko += 1;
+                else if (code >= 0x0400 && code <= 0x04ff) counts.ru += 1;
+                else if (code >= 0x0600 && code <= 0x06ff) counts.ar += 1;
+                else if (code >= 0x0590 && code <= 0x05ff) counts.he += 1;
+                else if (code >= 0x0900 && code <= 0x097f) counts.hi += 1;
+                else if (code >= 0x0e00 && code <= 0x0e7f) counts.th += 1;
+                else if (code >= 0x4e00 && code <= 0x9fff) han += 1;
+                else if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) counts.en += 1;
+            }
+            if (han > 0) {
+                if (counts.ja > 0) counts.ja += han;
+                else counts.zh += han;
+            }
+            const total = Object.values(counts).reduce((sum, value) => sum + value, 0);
+            if (!total) return result;
+            const ranked = Object.entries(counts)
+                .filter(([, value]) => value > 0)
+                .sort((a, b) => b[1] - a[1])
+                .slice(0, 3)
+                .map(([language, value]) => ({ language, percentage: Math.max(1, Math.round((value / total) * 100)) }));
+            return {
+                isReliable: ranked.length > 0 && ranked[0].percentage >= 60,
+                languages: ranked,
+            };
+        }
+
+        private detectLanguageInTab(tabId?: number): { isReliable: boolean; languages: Array<{ language: string; percentage: number }> } {
+            let tab: BrowserTab | undefined;
+            if (tabId !== undefined) {
+                const found = this.extensionTabById(tabId);
+                if (!found) throw new Error(`No tab with id: ${tabId}.`);
+                tab = found.tab;
+            } else {
+                tab = this.active();
+            }
+            if (!tab?.iframe) throw new Error("No tab available to detect language.");
+            let doc: Document | null = null;
+            try { doc = tab.iframe.contentDocument; } catch {}
+            if (!doc) throw new Error("Cannot read this tab.");
+            const texts: string[] = [];
+            try {
+                for (const el of Array.from(doc.querySelectorAll("p, h1, h2, h3, li"))) {
+                    const text = (el.textContent ?? "").trim();
+                    if (text) texts.push(text);
+                }
+            } catch {}
+            const sample = texts.length ? texts.join("\n") : String(doc.body?.textContent ?? "");
+            return this.detectLanguageFromText(sample);
         }
 
         private readerHeuristic(doc: Document | null | undefined): boolean {
@@ -8624,7 +8833,7 @@ export function defineBrowserWorkspace(): void {
                     await document.documentElement.requestFullscreen();
                 }
             } catch {
-                this.status("Fullscreen mode is not available in this browser.");
+                this.status2("Fullscreen mode is not available in this browser.", "このブラウザでは全画面表示を利用できません。");
             }
         }
 
@@ -8678,7 +8887,7 @@ export function defineBrowserWorkspace(): void {
             if (this.lastProxiedDownload?.key === key && now - this.lastProxiedDownload.at < 3000) return;
             this.lastProxiedDownload = { key, at: now };
             this.recordDownload(filename, decodedUrl);
-            this.status(`Saving ${filename}.`);
+            this.status2(`Saving ${filename}.`, `保存中: ${filename}`);
         }
 
         private recordDownload(filename: string, url: string): void {
@@ -8756,6 +8965,38 @@ export function defineBrowserWorkspace(): void {
                 folderSelect.value = this.libraryFolder;
                 folderSelect.hidden = this.library !== "bookmarks";
             }
+            const folderActions = this.querySelector<HTMLElement>("[data-folder-actions]");
+            const folderForm = this.querySelector<HTMLElement>("[data-folder-form]");
+            const customFolder = this.library === "bookmarks" && !!this.libraryFolder
+                && this.libraryFolder !== BOOKMARKS_BAR_FOLDER && this.libraryFolder !== OTHER_BOOKMARKS_FOLDER;
+            if (folderActions) folderActions.hidden = !customFolder;
+            if (folderForm && !customFolder) folderForm.hidden = true;
+            const renameLabel = this.querySelector<HTMLElement>("[data-folder-rename-label]");
+            if (renameLabel) renameLabel.textContent = jpTitles ? "フォルダ名を変更" : "Rename folder";
+            const deleteLabel = this.querySelector<HTMLElement>("[data-folder-delete-label]");
+            if (deleteLabel) deleteLabel.textContent = jpTitles ? "フォルダを削除" : "Delete folder";
+            const folderSaveLabel = this.querySelector<HTMLElement>("[data-folder-save-label]");
+            if (folderSaveLabel) folderSaveLabel.textContent = jpTitles ? "保存" : "Save";
+            const folderCancelLabel = this.querySelector<HTMLElement>("[data-folder-cancel-label]");
+            if (folderCancelLabel) folderCancelLabel.textContent = jpTitles ? "キャンセル" : "Cancel";
+            const rangeSelect = this.querySelector<HTMLSelectElement>("[data-history-range]");
+            if (rangeSelect) {
+                rangeSelect.disabled = this.library !== "history";
+                const optionLabels: Record<string, [string, string]> = {
+                    hour: ["Last hour", "過去1時間"],
+                    day: ["Last day", "過去1日"],
+                    week: ["Last week", "過去1週間"],
+                    all: ["All time", "すべての期間"],
+                };
+                for (const option of Array.from(rangeSelect.options)) {
+                    const labels = optionLabels[option.value];
+                    if (labels) option.textContent = jpTitles ? labels[1] : labels[0];
+                }
+            }
+            const rangeLabel = this.querySelector<HTMLElement>("[data-history-range-label]");
+            if (rangeLabel) rangeLabel.textContent = jpTitles ? "履歴の削除範囲" : "Delete history from";
+            const rangeDeleteLabel = this.querySelector<HTMLElement>("[data-history-range-delete-label]");
+            if (rangeDeleteLabel) rangeDeleteLabel.textContent = jpTitles ? "該当する履歴を削除" : "Delete matching history";
             const root = this.element("[data-library-items]");
             const focusInList = root.contains(document.activeElement);
             const fragment = document.createDocumentFragment();
@@ -9080,6 +9321,8 @@ export function defineBrowserWorkspace(): void {
                 else if (action === "tab-ctx-close") this.closeTabById(ctxId);
                 else if (action === "tab-ctx-close-others") this.closeOtherTabs(ctxId);
                 else if (action === "tab-ctx-close-right") this.closeTabsAfter(ctxId);
+                else if (action === "tab-ctx-close-duplicates") this.closeDuplicateTabs(ctxId);
+                else if (action === "tab-ctx-ephemeral") this.toggleEphemeralTab(ctxId);
                 return;
             }
             if (action?.startsWith("page-ctx-")) {
@@ -9329,11 +9572,45 @@ export function defineBrowserWorkspace(): void {
                     this.renderSavedPages();
                     this.renderLibrary();
                 }
+            } else if (action === "folder-rename-open") {
+                const form = this.querySelector<HTMLElement>("[data-folder-form]");
+                const input = this.querySelector<HTMLInputElement>("[data-folder-rename-input]");
+                if (form) form.hidden = false;
+                if (input) {
+                    input.value = this.libraryFolder;
+                    input.focus();
+                    try { input.select(); } catch {}
+                }
+            } else if (action === "folder-rename-cancel") {
+                const form = this.querySelector<HTMLElement>("[data-folder-form]");
+                if (form) form.hidden = true;
+            } else if (action === "folder-delete") {
+                this.deleteActiveFolder();
+            } else if (action === "clear-history-range") {
+                const jp = this.isJapanese();
+                const range = this.querySelector<HTMLSelectElement>("[data-history-range]")?.value ?? "day";
+                if (range === "all") {
+                    this.data.history = [];
+                    this.persist();
+                    this.renderLibrary();
+                    this.status(jp ? "保存された履歴を消去しました。開いているタブとブックマークは保持されます。" : "Saved history cleared. Open tabs and bookmarks were kept.");
+                } else {
+                    const span = range === "hour" ? 3_600_000 : range === "week" ? 7 * 86_400_000 : 86_400_000;
+                    const cutoff = Date.now() - span;
+                    const before = this.data.history.length;
+                    this.data.history = this.data.history.filter((entry) => entry.visitedAt < cutoff);
+                    const removed = before - this.data.history.length;
+                    this.persist();
+                    this.renderLibrary();
+                    this.status(jp
+                        ? `${removed}件の履歴を削除しました。`
+                        : `Deleted ${removed} history ${removed === 1 ? "entry" : "entries"}.`);
+                }
             } else if (action === "clear-history") {
                 this.data.history = [];
                 this.persist();
                 this.renderLibrary();
-                this.status("Saved history cleared. Open tabs and bookmarks were kept.");
+                this.status2("Saved history cleared. Open tabs and bookmarks were kept.", "保存された履歴を消去しました。開いているタブとブックマークは保持されます。");
             } else if (action === "restore") {
                 const pages = this.restorable;
                 this.restorable = [];

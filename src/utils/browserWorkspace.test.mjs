@@ -1568,6 +1568,11 @@ test("Japanese build localizes browser-menu and library chrome strings", async (
         await jp.click("show-bookmarks");
         assert.equal(jp.query("[data-library-title]").textContent, "ブックマーク");
         assert.equal(jp.query('[data-auto-discard-label]').textContent, "30分操作のないタブを破棄");
+        await jp.go("https://example.com/");
+        jp.root.querySelector(".workspace-tab")
+            .dispatchEvent(new jp.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 20 }));
+        await jp.click("tab-ctx-pin");
+        assert.match(jp.query("[data-status]").textContent, /固定しました/);
     } finally { jp.close(); }
     const en = await fixture();
     try {
@@ -1575,6 +1580,159 @@ test("Japanese build localizes browser-menu and library chrome strings", async (
         await en.click("show-bookmarks");
         assert.equal(en.query("[data-library-title]").textContent, "Bookmarks");
     } finally { en.close(); }
+});
+
+test("close duplicate tabs keeps the clicked tab; ephemeral tabs skip history, session, and closed storage", async () => {
+    const app = await fixture(JSON.stringify({ version: 1, saveVisits: true, bookmarks: [], history: [], session: [] }));
+    try {
+        await app.go("https://one.example/");
+        await app.click("new-tab");
+        await app.go("https://two.example/");
+        await app.click("new-tab");
+        await app.go("https://one.example/");
+        const wrappers = () => Array.from(app.root.querySelectorAll(".workspace-tab"));
+        const openCtxFor = (index) => wrappers()[index]
+            .dispatchEvent(new app.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 20 }));
+
+        openCtxFor(2);
+        assert.equal(app.query('[data-action="tab-ctx-close-duplicates"]').disabled, false);
+        await app.click("tab-ctx-close-duplicates");
+        assert.equal(wrappers().length, 2, "earlier duplicate closed, clicked tab kept");
+        assert.match(wrappers()[0].querySelector('[role="tab"]').getAttribute("aria-label"), /^two\.example/);
+
+        // Mark the remaining one.example tab ephemeral, then navigate it.
+        openCtxFor(1);
+        assert.match(app.query("[data-ctx-ephemeral-label]").textContent, /Ephemeral tab/);
+        await app.click("tab-ctx-ephemeral");
+        assert.equal(wrappers()[1].dataset.ephemeral, "true");
+        assert.match(wrappers()[1].querySelector('[role="tab"]').getAttribute("aria-label"), /ephemeral/);
+        await app.go("https://three.example/");
+        // Control tab records normally.
+        wrappers()[0].querySelector('[role="tab"]').click();
+        await app.go("https://four.example/");
+        await new Promise((resolve) => setTimeout(resolve, 1700));
+        await settle();
+        const saved = JSON.parse(app.state.raw ?? "{}");
+        const historyUrls = (saved.history ?? []).map((h) => h.url);
+        assert.ok(historyUrls.includes("https://four.example/"), "control tab visit recorded");
+        assert.equal(historyUrls.includes("https://three.example/"), false, "ephemeral visit not recorded");
+        const sessionUrls = (saved.session ?? []).map((s) => s.url);
+        assert.equal(sessionUrls.includes("https://three.example/"), false, "ephemeral tab absent from session");
+
+        // Closing the ephemeral tab leaves no recently-closed entry.
+        const ephId = wrappers().find((w) => w.dataset.ephemeral === "true").dataset.id;
+        app.root.querySelector(`[data-action="close-tab"][data-id="${ephId}"]`).click();
+        await settle();
+        const closedStored = app.window.localStorage.getItem("superfission-closed-tabs") ?? "[]";
+        assert.doesNotMatch(closedStored, /three\.example/);
+    } finally { app.close(); }
+});
+
+test("background tabs.detectLanguage samples the target tab document via the host callback", async () => {
+    const hosts = [];
+    class FakeHost {
+        constructor(callbacks) { this.callbacks = callbacks; hosts.push(this); }
+        async start() {}
+        dispose() {}
+        async listExtensions() { return []; }
+        broadcastTabsEvent() {}
+        broadcastTabGroupsEvent() {}
+        async applyContentScripts() {}
+    }
+    const app = await fixture(null, { dependencies: { "./extensions/host": { ExtensionHost: FakeHost } } });
+    try {
+        await settle(); await settle(); await settle();
+        const host = hosts[0];
+        assert.ok(host);
+        await app.go("https://one.example/");
+        const iframe = app.query("iframe");
+        const jaParagraphs = Array.from({ length: 4 }, () => ({ textContent: "これは日本語の文章です。日本語のテキストがここにあります。" }));
+        Object.defineProperty(iframe, "contentDocument", {
+            configurable: true,
+            value: { querySelectorAll: () => jaParagraphs, body: { textContent: "" } },
+        });
+        const tabsNow = await host.callbacks.queryTabs({});
+        const detected = await host.callbacks.detectLanguageInTab(tabsNow[0].id);
+        assert.equal(detected.languages[0].language, "ja");
+        assert.equal(detected.isReliable, true);
+        const detectedActive = await host.callbacks.detectLanguageInTab();
+        assert.equal(detectedActive.languages[0].language, "ja", "no tabId falls back to the active tab");
+        await assert.rejects(() => host.callbacks.detectLanguageInTab(9999), /No tab with id: 9999/);
+    } finally { app.close(); }
+});
+
+test("bookmark URL editing, folder rename/delete, and history delete-by-range", async () => {
+    const now = Date.now();
+    const bookmarks = [
+        { url: "https://bar1.example/", title: "Bar One", visitedAt: 1 },
+        { url: "https://work1.example/", title: "Work One", visitedAt: 1, folder: "Work" },
+        { url: "https://work2.example/", title: "Work Two", visitedAt: 1, folder: "Work" },
+    ];
+    const history = [
+        { url: "https://recent.example/", title: "Recent", visitedAt: now },
+        { url: "https://two-days.example/", title: "Two Days", visitedAt: now - 2 * 86_400_000 },
+        { url: "https://old.example/", title: "Old", visitedAt: now - 30 * 86_400_000 },
+    ];
+    const app = await fixture(JSON.stringify({ version: 1, saveVisits: true, bookmarks, history, session: [] }));
+    try {
+        // Folder rename: Work -> Research, bar bookmark untouched.
+        await app.click("show-bookmarks");
+        const folderSelect = app.query("[data-library-folder]");
+        folderSelect.value = "Work";
+        folderSelect.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+        await settle();
+        assert.equal(app.query("[data-library-items]").children.length, 2);
+        assert.equal(app.query("[data-folder-actions]").hidden, false);
+        await app.click("folder-rename-open");
+        assert.equal(app.query("[data-folder-form]").hidden, false);
+        app.query("[data-folder-rename-input]").value = " Research ";
+        app.query("[data-folder-form]").dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+        await settle();
+        let saved = JSON.parse(app.state.raw);
+        assert.deepEqual(
+            saved.bookmarks.filter((b) => b.title.startsWith("Work")).map((b) => b.folder),
+            ["Research", "Research"],
+        );
+        assert.equal("folder" in saved.bookmarks[0], false, "bar bookmark untouched");
+
+        // Folder delete unassigns (bookmarks kept in the bar).
+        await app.click("folder-delete");
+        await settle();
+        saved = JSON.parse(app.state.raw);
+        assert.equal(saved.bookmarks.every((b) => !("folder" in b)), true);
+        assert.equal(saved.bookmarks.length, 3);
+
+        // URL editing through the bookmark popover.
+        await app.go("https://bar1.example/");
+        await app.click("bookmark");
+        const urlInput = app.query("[data-bookmark-url]");
+        assert.equal(urlInput.value, "https://bar1.example/");
+        urlInput.value = "https://bar1.example/new";
+        app.query("[data-bookmark-form]").dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+        await settle();
+        saved = JSON.parse(app.state.raw);
+        assert.ok(saved.bookmarks.some((b) => b.url === "https://bar1.example/new"));
+        assert.equal(saved.bookmarks.some((b) => b.url === "https://bar1.example/"), false);
+
+        // Invalid URL keeps the popover open and the stored bookmark intact.
+        await app.click("new-tab");
+        await app.go("https://bar1.example/new");
+        await app.click("bookmark");
+        app.query("[data-bookmark-url]").value = "javascript:alert(1)";
+        app.query("[data-bookmark-form]").dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+        await settle();
+        assert.equal(app.query("[data-bookmark-pop]").hidden, false, "invalid URL keeps editor open");
+        app.query("[data-bookmark-pop]").hidden = true;
+
+        // Delete-by-range: Last day removes only the recent entry.
+        await app.click("show-history");
+        const range = app.query("[data-history-range]");
+        assert.equal(range.disabled, false);
+        range.value = "day";
+        await app.click("clear-history-range");
+        saved = JSON.parse(app.state.raw);
+        assert.deepEqual(saved.history.map((h) => h.url), ["https://two-days.example/", "https://old.example/"]);
+    } finally { app.close(); }
 });
 
 test("persistent closed tabs: storage, History section reopen, and chrome.sessions callbacks", async () => {

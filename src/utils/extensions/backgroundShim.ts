@@ -1281,6 +1281,12 @@ export function backgroundShimSource(
       var promise = request('tabs', { op: 'discard', tabId: split.args[0] });
       return invoke(promise, split.callback);
     },
+    detectLanguage: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var tabId = typeof split.args[0] === 'number' ? split.args[0] : undefined;
+      var promise = request('tabs', { op: 'detectLanguage', tabId: tabId });
+      return invoke(promise, split.callback);
+    },
     highlight: function () {
       var split = takeCallback(Array.prototype.slice.call(arguments));
       var highlightInfo = isObject(split.args[0]) ? split.args[0] : {};

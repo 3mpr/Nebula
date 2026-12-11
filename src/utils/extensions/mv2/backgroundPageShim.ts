@@ -1673,7 +1673,12 @@ export function backgroundPageShimSource(
       var split = takeCallback(Array.prototype.slice.call(arguments));
       return dualReject(new Error('unsupported-api: tabs.captureVisibleTab'), split.callback);
     },
-    detectLanguage: dualMethod(''),
+    detectLanguage: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var tabId = typeof split.args[0] === 'number' ? split.args[0] : undefined;
+      var promise = request('tabs', { op: 'detectLanguage', tabId: tabId });
+      return invoke(promise, split.callback);
+    },
     getZoom: dualMethod(1),
     getZoomSettings: dualMethod(function () {
       return { scope: 'per-origin', defaultZoomFactor: 1 };

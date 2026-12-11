@@ -1595,6 +1595,13 @@ test("fixture7 sidePanel: per-tab options, open validation, openPanelOnActionCli
 				"chrome.action.onClicked.addListener(function () {",
 				"  globalThis.__spClicks = (globalThis.__spClicks || 0) + 1;",
 				"});",
+				"chrome.runtime.onMessage.addListener(async function (msg) {",
+				"  if (msg && msg.op === 'lang-probe') {",
+				"    var byId = await chrome.tabs.detectLanguage(4);",
+				"    var active = await chrome.tabs.detectLanguage();",
+				"    return { byId: byId, active: active };",
+				"  }",
+				"});",
 				""
 			].join("\n"),
 			"panel.html": "<!DOCTYPE html><html><head><title>Panel</title></head><body>panel</body></html>"
@@ -1606,6 +1613,11 @@ test("fixture7 sidePanel: per-tab options, open validation, openPanelOnActionCli
 		]);
 		const opened = [];
 		host.callbacks.openSidePanel = (id, tabId) => opened.push({ id, tabId });
+		const langCalls = [];
+		host.callbacks.detectLanguageInTab = async (tabId) => {
+			langCalls.push(tabId);
+			return { isReliable: true, languages: [{ language: "ja", percentage: 92 }] };
+		};
 		await host.start();
 		const worker = world.workerInstances[0];
 		assert.equal(worker.bootError, null, `worker boot failed: ${worker.bootError?.stack ?? worker.bootError}`);
@@ -1653,6 +1665,12 @@ test("fixture7 sidePanel: per-tab options, open validation, openPanelOnActionCli
 		const delivered = await host.dispatchActionClicked(extKey, { id: 4, url: "https://example.com/b", active: false });
 		assert.equal(delivered, true);
 		await waitFor(() => worker.vmSandbox.__spClicks === 1, "onClicked fires when the gate is off");
+
+		const langResp = await world.callHost(host, makeExtMessage(extKey, "runtime-message", { op: "lang-probe" }));
+		assert.equal(langResp.ok, true, JSON.stringify(langResp));
+		assert.deepEqual(langCalls, [4, undefined]);
+		assert.equal(langResp.payload.byId.languages[0].language, "ja");
+		assert.equal(langResp.payload.active.languages[0].language, "ja");
 	} finally {
 		world.dispose();
 	}
