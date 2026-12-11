@@ -56,6 +56,7 @@ interface BrowserTab {
     muteObserver?: MutationObserver;
     loadTimeout?: number;
     discarded?: boolean;
+    lastActivatedAt?: number;
     blobUrl?: string;
     sfRoute?: string;
     swRetries?: number;
@@ -74,11 +75,23 @@ const TAB_GROUP_COLORS = new Set<TabGroupColor>(["blue", "cyan", "purple", "gree
 const MEDIA_PREV_MUTED = new WeakMap<HTMLMediaElement, boolean>();
 
 interface OmniboxSuggestion {
-    kind: "tab" | "bookmark" | "history" | "sf" | "shortcut";
+    kind: "tab" | "bookmark" | "history" | "sf" | "shortcut" | "search";
     label: string;
     sub: string;
     value: string;
     tabId?: string;
+}
+
+interface ClosedTabEntry {
+    id: string;
+    url: string;
+    title: string;
+    pinned?: boolean;
+    muted?: boolean;
+    groupColor?: TabGroupColor;
+    groupName?: string;
+    zoom?: number;
+    closedAt?: number;
 }
 
 interface DownloadItem {
@@ -285,6 +298,8 @@ const STORAGE_KEY = "browserWorkspace";
 const HOST_ZOOM_KEY = "browserWorkspaceZoom";
 const CUSTOM_SHORTCUTS_KEY = "superfission-custom-shortcuts";
 const READING_LIST_KEY = "superfission-reading-list";
+const AUTO_DISCARD_KEY = "superfission-auto-discard";
+const CLOSED_TABS_KEY = "superfission-closed-tabs";
 const SPLIT_RATIO_KEY = "superfission-split-ratio";
 const SPLIT_MIN_RATIO = 0.2;
 const SPLIT_MAX_RATIO = 0.8;
@@ -347,6 +362,8 @@ export function defineBrowserWorkspace(): void {
         private findDoc?: Document;
         private omniboxItems: OmniboxSuggestion[] = [];
         private omniboxIndex = -1;
+        private omniboxRemoteTimer?: ReturnType<typeof setTimeout>;
+        private omniboxRemoteGeneration = 0;
         private tabSearchOpen = false;
         private tabSearchIndex = -1;
         private bookmarkPopUrl = "";
@@ -380,11 +397,12 @@ export function defineBrowserWorkspace(): void {
         private lensSelection?: { rect: LensRect; capture: LensCaptureResult };
         private verticalTabs = false;
         private verticalRailCollapsed = false;
-        private closedTabs: Array<{ url: string; title: string; pinned?: boolean; muted?: boolean; groupColor?: TabGroupColor; groupName?: string; zoom?: number }> = [];
+        private closedTabs: ClosedTabEntry[] = [];
         private cloakActive = false;
         private cloakSavedTitle = "";
         private cloakSavedIconHref: string | null = null;
         private cloakCreatedIcon = false;
+        private autoDiscardMinutes: number | null = null;
         private splitSecondaryId = "";
         private splitRatio = 0.5;
         private splitDragging = false;
@@ -533,8 +551,18 @@ export function defineBrowserWorkspace(): void {
             this.data = data;
             if (storageUnavailable) this.status("Device storage is unavailable. This workspace can still browse without saving.");
             this.restorable = [...this.data.session];
+            if (this.data.saveVisits) this.loadClosedTabs();
             this.element("[data-restore]").hidden = this.restorable.length === 0;
             this.element<HTMLInputElement>("[data-save-visits]").checked = this.data.saveVisits;
+            try {
+                const rawAutoDiscard = localStorage.getItem(AUTO_DISCARD_KEY);
+                if (rawAutoDiscard !== null) {
+                    const parsedMinutes = Number(rawAutoDiscard);
+                    this.autoDiscardMinutes = Number.isFinite(parsedMinutes) && parsedMinutes >= 0 ? parsedMinutes : 30;
+                }
+            } catch {}
+            const autoDiscardInput = this.querySelector<HTMLInputElement>("[data-auto-discard]");
+            if (autoDiscardInput) autoDiscardInput.checked = this.autoDiscardMinutes !== null;
             try {
                 this.verticalTabs = localStorage.getItem(VERTICAL_TABS_KEY) === "1";
             } catch {
@@ -639,6 +667,10 @@ export function defineBrowserWorkspace(): void {
                         return;
                     }
                     if (data.type === "superfission-download") {
+                        // Genuine broadcasts come from the service worker, never
+                        // from a tab frame window (page scripts are same-origin
+                        // through the proxy and could otherwise spoof entries).
+                        if (this.tabBySourceWindow(event.source as Window | null)) return;
                         const proxiedUrl = (data as { proxiedUrl?: unknown }).proxiedUrl;
                         if (typeof proxiedUrl !== "string" || proxiedUrl.length > 8192) return;
                         const filenameHint = (data as { filename?: unknown }).filename;
@@ -871,11 +903,27 @@ export function defineBrowserWorkspace(): void {
                     this.data.history = [];
                     this.data.session = [];
                     this.restorable = [];
+                    this.closedTabs = [];
+                    try { localStorage.removeItem(CLOSED_TABS_KEY); } catch {}
                     this.element("[data-restore]").hidden = true;
                 }
                 this.persist();
                 this.renderLibrary();
                 this.status(this.data.saveVisits ? "History and session saving enabled on this device." : "Saved history and sessions removed. New visits will not be saved.");
+            }, { signal });
+            this.querySelector<HTMLInputElement>("[data-auto-discard]")?.addEventListener("change", (event) => {
+                const enabled = (event.target as HTMLInputElement).checked;
+                const jp = this.isJapanese();
+                if (enabled) {
+                    if (this.autoDiscardMinutes === null) this.autoDiscardMinutes = 30;
+                    try { localStorage.setItem(AUTO_DISCARD_KEY, String(this.autoDiscardMinutes)); } catch {}
+                    this.status(jp ? "操作のないタブを自動で破棄します。" : "Inactive tabs will be discarded automatically.");
+                    this.sweepAutoDiscard();
+                } else {
+                    this.autoDiscardMinutes = null;
+                    try { localStorage.removeItem(AUTO_DISCARD_KEY); } catch {}
+                    this.status(jp ? "タブの自動破棄をオフにしました。" : "Automatic tab discarding is off.");
+                }
             }, { signal });
             this.element<HTMLInputElement>("[data-import]").addEventListener("change", (event) => {
                 void this.importBookmarks(event.target as HTMLInputElement);
@@ -1083,6 +1131,7 @@ export function defineBrowserWorkspace(): void {
                     audibleChanged = this.syncTabAudible(tab) || audibleChanged;
                 }
                 if (audibleChanged) this.renderTabs();
+                this.sweepAutoDiscard();
             }, 1500);
             // Extensions are optional: load their host lazily, after all
             // listeners are bound, and never let it break the workspace.
@@ -1342,6 +1391,7 @@ export function defineBrowserWorkspace(): void {
             }
             this.activeId = id;
             const active = this.active();
+            if (active) active.lastActivatedAt = Date.now();
             // Activating a member of a collapsed group expands it (Chrome).
             if (active) {
                 const key = this.tabGroupKey(active);
@@ -1856,7 +1906,7 @@ export function defineBrowserWorkspace(): void {
             }
             if (!bar.childNodes.length) {
                 const hint = document.createElement("p");
-                hint.textContent = "Bookmark a page to keep it here.";
+                hint.textContent = this.isJapanese() ? "ページをブックマークするとここに表示されます。" : "Bookmark a page to keep it here.";
                 bar.append(hint);
             }
             this.element("[data-bookmarks-bar]").replaceChildren(bar);
@@ -1979,6 +2029,32 @@ export function defineBrowserWorkspace(): void {
             if (translateLabel) translateLabel.textContent = jp ? "ページを翻訳" : "Translate page";
             const cloakLabel = this.querySelector<HTMLElement>("[data-cloak-label]");
             if (cloakLabel) cloakLabel.textContent = jp ? "タブをクローク" : "Cloak tab";
+            const autoDiscardLabel = this.querySelector<HTMLElement>("[data-auto-discard-label]");
+            if (autoDiscardLabel) autoDiscardLabel.textContent = jp ? "30分操作のないタブを破棄" : "Discard inactive tabs after 30 minutes";
+            const chromeLabels: Record<string, [string, string]> = {
+                newTab: ["New tab", "新しいタブ"],
+                reopenTab: ["Reopen closed tab", "閉じたタブを再度開く"],
+                searchTabs: ["Search tabs", "タブを検索"],
+                findInPage: ["Find in page…", "ページ内を検索…"],
+                history: ["History", "履歴"],
+                bookmarks: ["Bookmarks", "ブックマーク"],
+                downloads: ["Downloads", "ダウンロード"],
+                savePage: ["Save page as…", "ページを保存…"],
+                print: ["Print…", "印刷…"],
+                viewSource: ["View page source", "ページのソースを表示"],
+                shareTab: ["Share external tab", "外部タブを共有"],
+                aiChat: ["AI chat", "AIチャット"],
+                games: ["Games", "ゲーム"],
+                catalog: ["Catalog", "カタログ"],
+                extensions: ["Extensions", "拡張機能"],
+                connection: ["Connection settings", "接続設定"],
+                appearance: ["Appearance", "外観"],
+                tabCloak: ["Tab cloak", "タブクローク"],
+            };
+            for (const el of Array.from(this.querySelectorAll<HTMLElement>("[data-i18n]"))) {
+                const entry = chromeLabels[el.dataset.i18n ?? ""];
+                if (entry) el.textContent = jp ? entry[1] : entry[0];
+            }
             const collapseBtn = this.querySelector<HTMLButtonElement>('[data-action="toggle-rail-collapse"]');
             if (collapseBtn) collapseBtn.setAttribute("aria-pressed", String(this.verticalRailCollapsed));
             if (save) {
@@ -2106,7 +2182,18 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
-        private discardTab(id: string): boolean {
+        private sweepAutoDiscard(): void {
+            if (this.autoDiscardMinutes === null) return;
+            const threshold = this.autoDiscardMinutes * 60_000;
+            const now = Date.now();
+            for (const tab of [...this.tabs]) {
+                if (tab.id === this.activeId || tab.pinned || tab.audible || tab.loading || !tab.lastActivatedAt) continue;
+                if (now - tab.lastActivatedAt < threshold) continue;
+                this.discardTab(tab.id, { silent: true });
+            }
+        }
+
+        private discardTab(id: string, opts?: { silent?: boolean }): boolean {
             const tab = this.tabs.find((item) => item.id === id);
             if (!tab || tab.discarded || tab.id === this.activeId || tab.id === this.splitSecondaryId || tab.panelKind || tab.blobUrl
                 || !tab.iframe || tab.url === "about:blank" || tab.url.startsWith("view-source:")) return false;
@@ -2142,7 +2229,7 @@ export function defineBrowserWorkspace(): void {
                     tab: this.extensionTabInfo(tab, index),
                 });
             }
-            this.status(`Discarded ${tab.title}. It will reload when selected.`);
+            if (!opts?.silent) this.status(`Discarded ${tab.title}. It will reload when selected.`);
             return true;
         }
 
@@ -2434,6 +2521,7 @@ export function defineBrowserWorkspace(): void {
             const destination = this.sfDisplay(tab) ?? tab.url;
             if (!destination) return;
             this.closedTabs.push({
+                id: crypto.randomUUID(),
                 url: destination,
                 title: tab.title,
                 pinned: tab.pinned,
@@ -2441,10 +2529,63 @@ export function defineBrowserWorkspace(): void {
                 groupColor: tab.groupColor,
                 groupName: tab.groupName,
                 zoom: tab.zoom,
+                closedAt: Date.now(),
             });
             if (this.closedTabs.length > MAX_CLOSED_TABS) {
                 this.closedTabs.splice(0, this.closedTabs.length - MAX_CLOSED_TABS);
             }
+            this.persistClosedTabs();
+        }
+
+        private persistClosedTabs(): void {
+            if (!this.data.saveVisits) return;
+            try {
+                localStorage.setItem(CLOSED_TABS_KEY, JSON.stringify(this.closedTabs.slice(-MAX_CLOSED_TABS)));
+            } catch {}
+        }
+
+        private loadClosedTabs(): void {
+            try {
+                const raw = localStorage.getItem(CLOSED_TABS_KEY);
+                const parsed: unknown = raw ? JSON.parse(raw) : [];
+                if (!Array.isArray(parsed)) return;
+                const loaded: ClosedTabEntry[] = [];
+                for (const item of parsed) {
+                    if (!item || typeof item !== "object") continue;
+                    const record = item as Record<string, unknown>;
+                    const url = typeof record.url === "string" ? webUrl(record.url) : null;
+                    if (!url) continue;
+                    loaded.push({
+                        id: typeof record.id === "string" && record.id ? record.id : crypto.randomUUID(),
+                        url,
+                        title: typeof record.title === "string" ? record.title.slice(0, 200) : new URL(url).hostname,
+                        pinned: record.pinned === true,
+                        muted: record.muted === true,
+                        groupColor: typeof record.groupColor === "string" && TAB_GROUP_COLORS.has(record.groupColor as TabGroupColor)
+                            ? (record.groupColor as TabGroupColor)
+                            : undefined,
+                        groupName: typeof record.groupName === "string" ? record.groupName.slice(0, 32) : undefined,
+                        zoom: typeof record.zoom === "number" && Number.isFinite(record.zoom) ? record.zoom : undefined,
+                        closedAt: typeof record.closedAt === "number" && Number.isFinite(record.closedAt) ? record.closedAt : undefined,
+                    });
+                }
+                this.closedTabs = loaded.slice(-MAX_CLOSED_TABS);
+            } catch {
+                this.closedTabs = [];
+            }
+        }
+
+        private reopenClosedEntry(entry: ClosedTabEntry): BrowserTab | undefined {
+            const created = this.newTab(undefined, {
+                pinned: entry.pinned,
+                muted: entry.muted,
+                groupColor: entry.groupColor,
+                groupName: entry.groupName,
+                zoom: entry.zoom,
+            });
+            if (!created) return undefined;
+            void this.navigate(entry.url, created);
+            return created;
         }
 
         private closeTabById(id: string): void {
@@ -2501,18 +2642,13 @@ export function defineBrowserWorkspace(): void {
                 this.status("No recently closed tabs to reopen.");
                 return;
             }
-            const created = this.newTab(undefined, {
-                pinned: entry.pinned,
-                muted: entry.muted,
-                groupColor: entry.groupColor,
-                groupName: entry.groupName,
-                zoom: entry.zoom,
-            });
+            const created = this.reopenClosedEntry(entry);
             if (!created) {
                 this.closedTabs.push(entry);
+                this.persistClosedTabs();
                 return;
             }
-            void this.navigate(entry.url, created);
+            this.persistClosedTabs();
             this.status(`Reopened ${entry.title || entry.url}.`);
         }
 
@@ -4828,6 +4964,8 @@ export function defineBrowserWorkspace(): void {
                     getTabGroup: async (id: number): Promise<ChromeTabGroupLike> => this.extensionGetTabGroup(id),
                     updateTabGroup: async (id: number, props: ExtensionTabGroupUpdateProps): Promise<ChromeTabGroupLike> => this.extensionUpdateTabGroup(id, props ?? {}),
                     moveTabGroup: async (id: number, props: ExtensionTabGroupMoveProps): Promise<ChromeTabGroupLike> => this.extensionMoveTabGroup(id, props ?? {}),
+                    getRecentlyClosedTabs: async (maxResults?: number): Promise<Array<{ lastModified: number; tab: ChromeTabLike }>> => this.extensionRecentlyClosed(maxResults),
+                    restoreClosedTab: async (sessionId: string): Promise<ChromeTabLike> => this.extensionRestoreClosed(sessionId),
                     removeTab: async (id: number): Promise<void> => { this.extensionRemoveTab(id); },
                     openPopup: (extId: string): void => { void this.extensionOpenPopup(extId); },
                     openOptionsPage: (extId: string): void => { void this.openExtensionOptions(extId); },
@@ -5158,6 +5296,40 @@ export function defineBrowserWorkspace(): void {
                 if (group) this.broadcastTabGroupsEvent({ name: "moved", group: { ...group } });
             }
             return this.extensionGetTabGroup(id);
+        }
+
+        private extensionRecentlyClosed(maxResults?: number): Array<{ lastModified: number; tab: ChromeTabLike }> {
+            const limit = typeof maxResults === "number" && Number.isFinite(maxResults)
+                ? Math.max(1, Math.min(25, Math.trunc(maxResults)))
+                : 25;
+            return [...this.closedTabs].reverse().slice(0, limit).map((entry, index) => {
+                const fakeTab = {
+                    id: entry.id,
+                    url: entry.url,
+                    title: entry.title,
+                    pinned: entry.pinned,
+                    muted: entry.muted,
+                    groupColor: entry.groupColor,
+                    groupName: entry.groupName,
+                    zoom: entry.zoom,
+                    attempt: 0,
+                } as BrowserTab;
+                return { lastModified: entry.closedAt ?? 0, tab: this.extensionTabInfo(fakeTab, index) };
+            });
+        }
+
+        private extensionRestoreClosed(sessionId: string): ChromeTabLike {
+            const entry = this.closedTabs.find((item) => item.id === String(sessionId));
+            if (!entry) throw new Error(`No session with id: ${sessionId}`);
+            this.closedTabs = this.closedTabs.filter((item) => item.id !== entry.id);
+            const created = this.reopenClosedEntry(entry);
+            if (!created) {
+                this.closedTabs.push(entry);
+                this.persistClosedTabs();
+                throw new Error("Maximum tabs exceeded.");
+            }
+            this.persistClosedTabs();
+            return this.extensionTabInfo(created, this.tabs.indexOf(created));
         }
 
         private extensionTabById(id: number | string): { tab: BrowserTab; index: number } | undefined {
@@ -6965,7 +7137,21 @@ export function defineBrowserWorkspace(): void {
         }
 
         private persist(): void {
-            this.data.session = this.data.saveVisits ? this.tabs.filter((tab) => tab.url).map((tab) => ({ url: tab.url, title: tab.title, visitedAt: Date.now() })) : [];
+            this.data.session = this.data.saveVisits ? this.tabs.filter((tab) => tab.url).map((tab) => {
+                const key = this.tabGroupKey(tab);
+                return {
+                    url: tab.url,
+                    title: tab.title,
+                    visitedAt: Date.now(),
+                    ...(tab.pinned ? { pinned: true } : {}),
+                    ...(tab.groupColor ? { groupColor: tab.groupColor } : {}),
+                    ...(tab.groupName ? { groupName: tab.groupName } : {}),
+                    ...(tab.zoom && tab.zoom !== 100 ? { zoom: tab.zoom } : {}),
+                    ...(tab.discarded ? { discarded: true } : {}),
+                    ...(tab.id === this.activeId ? { active: true } : {}),
+                    ...(key && this.collapsedTabGroups.has(key) ? { collapsed: true } : {}),
+                };
+            }) : [];
             this.pendingPersist = JSON.stringify(this.data);
             if (!this.persisting) void this.flushPersistence();
         }
@@ -7476,6 +7662,11 @@ export function defineBrowserWorkspace(): void {
         }
 
         private hideOmniboxSuggestions(): void {
+            this.omniboxRemoteGeneration++;
+            if (this.omniboxRemoteTimer) {
+                clearTimeout(this.omniboxRemoteTimer);
+                this.omniboxRemoteTimer = undefined;
+            }
             this.omniboxItems = [];
             this.omniboxIndex = -1;
             const list = this.querySelector<HTMLElement>("[data-omnibox-list]");
@@ -7570,17 +7761,26 @@ export function defineBrowserWorkspace(): void {
             this.omniboxIndex = -1;
             if (!items.length) {
                 this.hideOmniboxSuggestions();
+                if (q) this.scheduleRemoteOmniboxSuggestions(rawInput.trim());
                 return;
             }
+            this.renderOmniboxList();
+            if (q) this.scheduleRemoteOmniboxSuggestions(rawInput.trim());
+        }
+
+        private renderOmniboxList(): void {
+            const list = this.querySelector<HTMLElement>("[data-omnibox-list]");
+            if (!list) return;
             const badges: Record<OmniboxSuggestion["kind"], string> = {
                 tab: "Switch to tab",
                 sf: "Superfission",
                 bookmark: "Bookmark",
                 history: "History",
                 shortcut: "Site",
+                search: "Search",
             };
             const fragment = document.createDocumentFragment();
-            items.forEach((item, index) => {
+            this.omniboxItems.forEach((item, index) => {
                 const li = document.createElement("li");
                 li.setAttribute("role", "option");
                 const btn = document.createElement("button");
@@ -7602,6 +7802,57 @@ export function defineBrowserWorkspace(): void {
             });
             list.replaceChildren(fragment);
             list.hidden = false;
+        }
+
+        private scheduleRemoteOmniboxSuggestions(query: string): void {
+            const generation = ++this.omniboxRemoteGeneration;
+            if (this.omniboxRemoteTimer) clearTimeout(this.omniboxRemoteTimer);
+            this.omniboxRemoteTimer = undefined;
+            if (query.length < 2 || webUrl(query) || this.isDirectHostAddress(query)) return;
+            const signal = this.events?.signal;
+            if (!signal || !this.current(signal)) return;
+            this.omniboxRemoteTimer = setTimeout(() => {
+                void this.fetchRemoteOmniboxSuggestions(query, generation);
+            }, 300);
+        }
+
+        private async fetchRemoteOmniboxSuggestions(query: string, generation: number): Promise<void> {
+            const signal = this.events?.signal;
+            if (!signal || !this.current(signal) || generation !== this.omniboxRemoteGeneration) return;
+            const client = (window as unknown as { client?: { fetch?: (u: string) => Promise<Response> } }).client;
+            if (!client || typeof client.fetch !== "function") return;
+            try {
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                const response = await Promise.race([
+                    client.fetch(`https://duckduckgo.com/ac/?q=${encodeURIComponent(query)}&type=list`),
+                    new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 3000); }),
+                ]).finally(() => clearTimeout(timer));
+                if (!this.current(signal) || generation !== this.omniboxRemoteGeneration) return;
+                if (!response?.ok) return;
+                const data = await response.json().catch(() => null) as unknown;
+                if (!this.current(signal) || generation !== this.omniboxRemoteGeneration) return;
+                const suggestions = Array.isArray((data as { 1?: unknown } | null)?.[1])
+                    ? ((data as { 1: unknown[] })[1] as unknown[])
+                    : [];
+                if (!suggestions.length) return;
+                const seen = new Set(this.omniboxItems.map((item) => item.value.toLocaleLowerCase()));
+                let added = false;
+                for (const suggestion of suggestions) {
+                    if (typeof suggestion !== "string" || !suggestion.trim()) continue;
+                    if (this.omniboxItems.length >= 10) break;
+                    const key = suggestion.toLocaleLowerCase();
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    this.omniboxItems.push({
+                        kind: "search",
+                        label: suggestion,
+                        sub: this.isJapanese() ? "検索" : "Search",
+                        value: suggestion,
+                    });
+                    added = true;
+                }
+                if (added) this.renderOmniboxList();
+            } catch {}
         }
 
         private toggleTabSearch(): void {
@@ -8473,9 +8724,12 @@ export function defineBrowserWorkspace(): void {
 
         private renderLibrary(): void {
             const jpTitles = this.isJapanese();
-            const titles = {
+            const titles = jpTitles ? {
+                bookmarks: "ブックマーク", history: "履歴", downloads: "ダウンロード",
+                reading: "あとで読むリスト",
+            } : {
                 bookmarks: "Bookmarks", history: "History", downloads: "Downloads",
-                reading: jpTitles ? "あとで読むリスト" : "Reading list",
+                reading: "Reading list",
             };
             this.element("[data-library-title]").textContent = titles[this.library];
             for (const btn of Array.from(this.querySelectorAll<HTMLElement>("[data-library-tab]"))) {
@@ -8511,7 +8765,9 @@ export function defineBrowserWorkspace(): void {
                     : this.downloads;
                 if (!items.length) {
                     const empty = document.createElement("li");
-                    empty.textContent = query ? "No matching downloads." : "No downloads in this session yet.";
+                    empty.textContent = query
+                        ? (jpTitles ? "一致するダウンロードがありません。" : "No matching downloads.")
+                        : (jpTitles ? "このセッションではまだダウンロードがありません。" : "No downloads in this session yet.");
                     fragment.append(empty);
                 }
                 for (const dl of items) {
@@ -8554,7 +8810,9 @@ export function defineBrowserWorkspace(): void {
                     ? (jpTitles ? "一致するページがありません。" : "No matching saved pages.")
                     : this.library === "reading"
                         ? (jpTitles ? "あとで読むページはまだありません。" : "No pages saved for reading yet.")
-                        : this.library === "history" && !this.data.saveVisits ? "History saving is off." : "No saved pages yet.";
+                        : this.library === "history" && !this.data.saveVisits
+                            ? (jpTitles ? "履歴の保存はオフです。" : "History saving is off.")
+                            : (jpTitles ? "保存されたページはまだありません。" : "No saved pages yet.");
                 fragment.append(empty);
             }
             for (const page of pages) {
@@ -8586,6 +8844,44 @@ export function defineBrowserWorkspace(): void {
                 remove.setAttribute("aria-label", `Remove ${page.title || page.url}`);
                 item.append(remove);
                 fragment.append(item);
+            }
+            if (this.library === "history" && this.closedTabs.length) {
+                const closedMatches = [...this.closedTabs].reverse()
+                    .filter((entry) => !query || `${entry.title} ${entry.url}`.toLocaleLowerCase().includes(query));
+                if (closedMatches.length) {
+                    const section = document.createElement("li");
+                    section.className = "workspace-library-section";
+                    const sectionLabel = document.createElement("span");
+                    sectionLabel.textContent = jpTitles ? "最近閉じたタブ" : "Recently closed";
+                    const clearBtn = document.createElement("button");
+                    clearBtn.type = "button";
+                    clearBtn.className = "workspace-library-section-clear";
+                    clearBtn.dataset.action = "closed-clear";
+                    clearBtn.textContent = jpTitles ? "消去" : "Clear";
+                    section.append(sectionLabel, clearBtn);
+                    fragment.append(section);
+                    for (const entry of closedMatches) {
+                        const item = document.createElement("li");
+                        const open = document.createElement("button");
+                        open.type = "button";
+                        open.dataset.action = "closed-reopen";
+                        open.dataset.closedId = entry.id;
+                        const title = document.createElement("span");
+                        title.textContent = entry.title || entry.url;
+                        const url = document.createElement("small");
+                        url.textContent = entry.url;
+                        open.append(title, url);
+                        item.append(open);
+                        const remove = document.createElement("button");
+                        remove.type = "button";
+                        remove.dataset.action = "closed-remove";
+                        remove.dataset.closedId = entry.id;
+                        remove.append(this.icon("m6 6 12 12M6 18 18 6"));
+                        remove.setAttribute("aria-label", jpTitles ? `${entry.title} を削除` : `Remove ${entry.title || entry.url}`);
+                        item.append(remove);
+                        fragment.append(item);
+                    }
+                }
             }
             root.replaceChildren(fragment);
             if (focusInList && !root.contains(document.activeElement)) {
@@ -8923,16 +9219,30 @@ export function defineBrowserWorkspace(): void {
                 const idx = Number(target.dataset.index);
                 if (Number.isInteger(idx) && idx >= 0 && idx < this.closedTabs.length) {
                     const [entry] = this.closedTabs.splice(idx, 1);
-                    const created = this.newTab(undefined, {
-                        pinned: entry.pinned,
-                        muted: entry.muted,
-                        groupColor: entry.groupColor,
-                groupName: entry.groupName,
-                        zoom: entry.zoom,
-                    });
-                    if (created) void this.navigate(entry.url, created);
+                    const created = this.reopenClosedEntry(entry);
+                    if (!created) this.closedTabs.splice(idx, 0, entry);
+                    this.persistClosedTabs();
                 }
                 this.closeTabSearch();
+            } else if (action === "closed-reopen" && target.dataset.closedId) {
+                const entry = this.closedTabs.find((item) => item.id === target.dataset.closedId);
+                if (entry) {
+                    this.closedTabs = this.closedTabs.filter((item) => item.id !== entry.id);
+                    const created = this.reopenClosedEntry(entry);
+                    if (!created) this.closedTabs.push(entry);
+                    this.persistClosedTabs();
+                    this.renderLibrary();
+                }
+            } else if (action === "closed-remove" && target.dataset.closedId) {
+                this.closedTabs = this.closedTabs.filter((item) => item.id !== target.dataset.closedId);
+                this.persistClosedTabs();
+                this.renderLibrary();
+            } else if (action === "closed-clear") {
+                this.closedTabs = [];
+                this.persistClosedTabs();
+                try { localStorage.removeItem(CLOSED_TABS_KEY); } catch {}
+                this.renderLibrary();
+                this.status(this.isJapanese() ? "最近閉じたタブを消去しました。" : "Recently closed tabs cleared.");
             } else if (action === "toggle-media-sessions") this.toggleMediaSessions();
             else if (action === "close-media-sessions") this.closeMediaSessions();
             else if (action === "media-select" && target.dataset.id) {
@@ -9028,14 +9338,58 @@ export function defineBrowserWorkspace(): void {
                 const pages = this.restorable;
                 this.restorable = [];
                 this.element("[data-restore]").hidden = true;
-                for (const page of pages) {
-                    const destination = this.tabs.length === 1 && !this.active()?.url ? this.active() : this.newTab();
-                    if (destination) {
-                        // Set the destination immediately so subsequent restores use distinct tabs.
-                        destination.url = page.url;
-                        void this.navigate(page.url, destination);
+                const activeIndex = Math.max(0, pages.findIndex((page) => page.active));
+                let activeDest: BrowserTab | undefined;
+                const reuseEmpty = this.tabs.length === 1 && !this.active()?.url;
+                pages.forEach((page, pageIndex) => {
+                    const isActivePage = pageIndex === activeIndex;
+                    const discarded = !isActivePage || page.discarded === true;
+                    const groupColor = page.groupColor && TAB_GROUP_COLORS.has(page.groupColor as TabGroupColor)
+                        ? (page.groupColor as TabGroupColor)
+                        : undefined;
+                    let created: BrowserTab | undefined;
+                    if (pageIndex === 0 && reuseEmpty) {
+                        created = this.active();
+                        if (created) {
+                            created.url = page.url;
+                            created.title = page.title || created.title;
+                            created.pinned = page.pinned === true;
+                            created.groupColor = groupColor;
+                            created.groupName = groupColor ? page.groupName : undefined;
+                            created.zoom = page.zoom;
+                            created.zoomSeeded = page.zoom !== undefined;
+                            created.discarded = discarded;
+                        }
+                    } else {
+                        created = this.newTab(undefined, {
+                            pinned: page.pinned === true,
+                            groupColor,
+                            groupName: groupColor ? page.groupName : undefined,
+                            zoom: page.zoom,
+                            discarded,
+                            url: page.url,
+                        });
+                        if (created) created.title = page.title || created.title;
                     }
+                    if (!created) return;
+                    if (page.collapsed && groupColor) {
+                        const key = this.tabGroupKey(created);
+                        if (key) this.collapsedTabGroups.add(key);
+                    }
+                    if (isActivePage) {
+                        activeDest = created;
+                        if (!discarded) void this.navigate(page.url, created);
+                    }
+                });
+                if (pages.length > 0) this.saveCollapsedTabGroups();
+                if (activeDest) this.select(activeDest.id);
+                if (activeDest?.discarded && this.active() === activeDest) {
+                    // Single-page session: select() was a reaffirm, so load it now.
+                    activeDest.discarded = false;
+                    const dest = this.sfDisplay(activeDest) ?? activeDest.url;
+                    if (dest) void this.navigate(dest, activeDest, { skipOmnibox: true });
                 }
+                this.renderTabs();
             } else if (action === "dismiss-restore") {
                 this.restorable = [];
                 this.element("[data-restore]").hidden = true;

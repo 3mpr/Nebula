@@ -982,6 +982,56 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
     else if (name === 'replaced' || name === 'replace') fireListeners(tabsReplacedListeners, [payload.addedTabId !== undefined ? payload.addedTabId : tabId, payload.removedTabId]);
     else if (name === 'zoomchange' || name === 'zoom-change') fireListeners(tabsZoomChangeListeners, [payload.zoomChangeInfo && typeof payload.zoomChangeInfo === 'object' ? payload.zoomChangeInfo : payload.zoomInfo && typeof payload.zoomInfo === 'object' ? payload.zoomInfo : payload]);
   }
+  function detectLanguageFromText(text) {
+    var result = { isReliable: false, languages: [{ language: UI_LANGUAGE, percentage: 100 }] };
+    try {
+      var sample = String(text || '').slice(0, 6000);
+      if (!sample.trim()) return result;
+      var counts = { ja: 0, ko: 0, zh: 0, ru: 0, ar: 0, he: 0, hi: 0, th: 0, en: 0 };
+      var han = 0;
+      for (var i = 0; i < sample.length; i++) {
+        var code = sample.charCodeAt(i);
+        if ((code >= 0x3040 && code <= 0x30ff) || (code >= 0x31f0 && code <= 0x31ff)) counts.ja += 2;
+        else if (code >= 0xac00 && code <= 0xd7af) counts.ko += 1;
+        else if (code >= 0x0400 && code <= 0x04ff) counts.ru += 1;
+        else if (code >= 0x0600 && code <= 0x06ff) counts.ar += 1;
+        else if (code >= 0x0590 && code <= 0x05ff) counts.he += 1;
+        else if (code >= 0x0900 && code <= 0x097f) counts.hi += 1;
+        else if (code >= 0x0e00 && code <= 0x0e7f) counts.th += 1;
+        else if (code >= 0x4e00 && code <= 0x9fff) han += 1;
+        else if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) counts.en += 1;
+      }
+      if (han > 0) {
+        if (counts.ja > 0) counts.ja += han;
+        else counts.zh += han;
+      }
+      var total = 0;
+      for (var key in counts) total += counts[key];
+      if (total > 0) {
+        var ranked = Object.keys(counts)
+          .filter(function (language) { return counts[language] > 0; })
+          .sort(function (a, b) { return counts[b] - counts[a]; })
+          .slice(0, 3)
+          .map(function (language) {
+            return { language: language, percentage: Math.max(1, Math.round((counts[language] / total) * 100)) };
+          });
+        result = { isReliable: ranked.length > 0 && ranked[0].percentage >= 60, languages: ranked };
+      }
+    } catch (e) {}
+    return result;
+  }
+  function documentBodyText() {
+    try {
+      var body = document.body;
+      if (!body) return '';
+      var clone = body.cloneNode(true);
+      var junk = clone.querySelectorAll('script, style, noscript');
+      for (var i = 0; i < junk.length; i++) junk[i].remove();
+      return String(clone.innerText || clone.textContent || '');
+    } catch (e) {
+      return '';
+    }
+  }
   function dispatchTabGroupsEvent(data) {
     var payload = data && data.payload && typeof data.payload === 'object' ? data.payload : data;
     if (!payload || typeof payload !== 'object') payload = {};
@@ -1665,7 +1715,11 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
       onAttached: listenerRegistry(tabsAttachedListeners),
       onDetached: listenerRegistry(tabsDetachedListeners),
       onReplaced: listenerRegistry(tabsReplacedListeners),
-      onZoomChange: listenerRegistry(tabsZoomChangeListeners)
+      onZoomChange: listenerRegistry(tabsZoomChangeListeners),
+      detectLanguage: function () {
+        var split = takeCallback(arguments);
+        return withCallback(Promise.resolve(detectLanguageFromText(documentBodyText())), split.callback);
+      }
     };
     ['captureVisibleTab', 'connect', 'detectLanguage', 'discard', 'duplicate', 'executeScript', 'getAll', 'getZoom', 'getZoomSettings', 'goBack', 'goForward', 'highlight', 'insertCSS', 'move', 'reload', 'removeCSS', 'setZoom', 'setZoomSettings'].forEach(function (method) {
       if (!(method in tabs)) {
@@ -2359,10 +2413,8 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
       },
       detectLanguage: function () {
         var split = takeCallback(arguments);
-        return withCallback(
-          Promise.resolve({ isReliable: false, languages: [{ language: UI_LANGUAGE, percentage: 100 }] }),
-          split.callback
-        );
+        var text = typeof split.args[0] === 'string' ? split.args[0] : documentBodyText();
+        return withCallback(Promise.resolve(detectLanguageFromText(text)), split.callback);
       }
     },
     action: actionNs,
@@ -2512,7 +2564,16 @@ export function contentScriptShimSource(extId: string, opts?: ContentShimOptions
     };
     chromeObject.sessions = {
       MAX_SESSION_RESULTS: 25,
-      getRecentlyClosed: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve([]), s.callback); },
+      getRecentlyClosed: function () {
+        var s = takeCallback(arguments);
+        var filter = s.args[0] && typeof s.args[0] === 'object' ? s.args[0] : {};
+        return withCallback(request('sessions', { op: 'getRecentlyClosed', maxResults: filter.maxResults }), s.callback);
+      },
+      restore: function () {
+        var s = takeCallback(arguments);
+        return withCallback(request('sessions', { op: 'restore', sessionId: s.args[0] }), s.callback);
+      },
+      getDevices: function () { var s = takeCallback(arguments); return withCallback(Promise.resolve([]), s.callback); },
       onChanged: listenerRegistry([])
     };
     chromeObject.identity = {

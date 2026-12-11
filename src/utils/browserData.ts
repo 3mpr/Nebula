@@ -3,6 +3,14 @@ export interface SavedPage {
     title: string;
     visitedAt: number;
     folder?: string;
+    // Session-restore metadata (only preserved for session entries).
+    pinned?: boolean;
+    groupColor?: string;
+    groupName?: string;
+    zoom?: number;
+    discarded?: boolean;
+    active?: boolean;
+    collapsed?: boolean;
 }
 
 // Reading List entries: saved-for-later pages, distinct from bookmarks
@@ -98,7 +106,9 @@ export function resolveAddress(input: string, template: string): string {
     return result;
 }
 
-export function savedPages(value: unknown, limit: number, includeFolder = false): SavedPage[] {
+const SESSION_GROUP_COLORS = new Set(["blue", "cyan", "purple", "green", "yellow", "red"]);
+
+export function savedPages(value: unknown, limit: number, includeFolder = false, includeSessionMeta = false): SavedPage[] {
     if (!Array.isArray(value)) return [];
     const seen = new Set<string>();
     const pages: SavedPage[] = [];
@@ -108,13 +118,36 @@ export function savedPages(value: unknown, limit: number, includeFolder = false)
         if (!url || seen.has(url)) continue;
         seen.add(url);
         const folder = includeFolder ? sanitizeBookmarkFolder(entry.folder) : undefined;
-        pages.push({
+        const page: SavedPage = {
             url,
             title: typeof entry.title === "string" ? entry.title.slice(0, 200) : new URL(url).hostname,
             visitedAt: typeof entry.visitedAt === "number" && Number.isFinite(entry.visitedAt)
                 ? Math.max(0, entry.visitedAt) : 0,
             ...(folder && folder !== BOOKMARKS_BAR_FOLDER ? { folder } : {}),
-        });
+        };
+        if (includeSessionMeta) {
+            const record = entry as Record<string, unknown>;
+            if (record.pinned === true) page.pinned = true;
+            if (typeof record.groupColor === "string" && SESSION_GROUP_COLORS.has(record.groupColor)) {
+                page.groupColor = record.groupColor;
+            }
+            if (typeof record.groupName === "string") {
+                const groupName = record.groupName
+                    .replace(/[\u0000-\u001f\u007f-\u009f"\\]/g, " ")
+                    .replace(/\s+/g, " ")
+                    .trim()
+                    .slice(0, 32)
+                    .trimEnd();
+                if (groupName) page.groupName = groupName;
+            }
+            if (typeof record.zoom === "number" && Number.isFinite(record.zoom)) {
+                page.zoom = Math.max(50, Math.min(200, Math.round(record.zoom)));
+            }
+            if (record.discarded === true) page.discarded = true;
+            if (record.active === true) page.active = true;
+            if (record.collapsed === true) page.collapsed = true;
+        }
+        pages.push(page);
         if (pages.length >= limit) break;
     }
     return pages;
@@ -151,7 +184,7 @@ export function readBrowserData(raw: string | null): BrowserData {
             saveVisits: value.saveVisits === true,
             bookmarks: savedPages(value.bookmarks, MAX_BOOKMARKS, true),
             history: value.saveVisits === true ? savedPages(value.history, MAX_HISTORY) : [],
-            session: value.saveVisits === true ? savedPages(value.session, MAX_TABS) : [],
+            session: value.saveVisits === true ? savedPages(value.session, MAX_TABS, false, true) : [],
         };
     } catch {
         return empty;

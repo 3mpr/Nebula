@@ -70,6 +70,8 @@ export interface ExtensionHostCallbacks {
     getTabGroup?(id: number): Promise<any>;
     updateTabGroup?(id: number, props: any): Promise<any>;
     moveTabGroup?(id: number, props: any): Promise<any>;
+    getRecentlyClosedTabs?(maxResults?: number): Promise<any[]>;
+    restoreClosedTab?(sessionId: string): Promise<any>;
     showNotification?(
         extId: string,
         details: { id: string; title: string; message: string; iconUrl?: string }
@@ -2145,6 +2147,9 @@ export class ExtensionHost {
                 case "tab-groups":
                     await this.routeTabGroups(extId, subAction, m, payload, payloadRaw, reply);
                     return;
+                case "sessions":
+                    await this.routeSessions(extId, subAction, payload, reply);
+                    return;
                 case "action":
                     await this.routeAction(extId, subAction, payload, payloadRaw, reply);
                     return;
@@ -2256,6 +2261,7 @@ export class ExtensionHost {
             if (compact.includes("webnavigation") || dashed.includes("web-navigation")) return "webnavigation";
             if (compact.includes("sidepanel") || dashed.includes("side-panel")) return "side-panel";
             if (compact === "tabgroups" || dashed === "tab-groups") return "tab-groups";
+            if (normalized === "sessions") return "sessions";
             if (normalized.includes("tabs") || normalized === "tab") return "tabs";
             // MV2 chrome.browserAction.* / chrome.pageAction.* route exactly
             // like MV3 chrome.action.*.
@@ -3327,6 +3333,61 @@ export class ExtensionHost {
                 }
                 default:
                     reply({ error: `Unknown tabGroups operation: ${subAction}` });
+                    return;
+            }
+        } catch (error) {
+            reply({ error: errorText(error) });
+        }
+    }
+
+    private async routeSessions(
+        extId: string,
+        subAction: string,
+        payload: AnyRecord,
+        reply: (r: any) => void
+    ): Promise<void> {
+        const ext = extId ? this.extensions.get(extId) : undefined;
+        if (!extId || !ext?.enabled) {
+            reply({ error: "Extension is not installed or not enabled" });
+            return;
+        }
+        const op = String(subAction || payload.op || "").toLowerCase().replace(/[-_]/g, "");
+        try {
+            switch (op) {
+                case "getrecentlyclosed": {
+                    const rawMax = payload.maxResults ?? payload.query?.maxResults;
+                    const maxResults = Number.isFinite(Number(rawMax)) ? Number(rawMax) : undefined;
+                    if (typeof this.callbacks.getRecentlyClosedTabs !== "function") {
+                        reply([]);
+                        return;
+                    }
+                    const result = await this.callbacks.getRecentlyClosedTabs(maxResults);
+                    reply(Array.isArray(result) ? result : []);
+                    return;
+                }
+                case "restore": {
+                    const sessionId = payload.sessionId ?? payload.id;
+                    if (typeof sessionId !== "string" || !sessionId) {
+                        reply({ error: "Missing session id for sessions.restore" });
+                        return;
+                    }
+                    if (typeof this.callbacks.restoreClosedTab !== "function") {
+                        reply({ error: `No session with id: ${sessionId}` });
+                        return;
+                    }
+                    const result = await this.callbacks.restoreClosedTab(sessionId);
+                    if (!result) {
+                        reply({ error: `No session with id: ${sessionId}` });
+                        return;
+                    }
+                    reply(result);
+                    return;
+                }
+                case "getdevices":
+                    reply([]);
+                    return;
+                default:
+                    reply({ error: `Unknown sessions operation: ${subAction}` });
                     return;
             }
         } catch (error) {

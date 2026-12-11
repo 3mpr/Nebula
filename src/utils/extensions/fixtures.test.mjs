@@ -1657,3 +1657,58 @@ test("fixture7 sidePanel: per-tab options, open validation, openPanelOnActionCli
 		world.dispose();
 	}
 });
+
+test("fixture8 detectLanguage: content-script sampling detects Japanese from page text and i18n argument text", async () => {
+	const world = createWorld({ workerMode: "loaded" });
+	try {
+		const extId = "ext-detect-language";
+		await world.installFixture(extId, "detect-language", {
+			"manifest.json": json({
+				manifest_version: 3,
+				name: "Lang Detector",
+				version: "1.0.0",
+				permissions: ["tabs"],
+				content_scripts: [
+					{
+						matches: ["https://example.com/*"],
+						js: ["./content.js"],
+						run_at: "document_idle"
+					}
+				]
+			}),
+			"content.js": [
+				"chrome.i18n.detectLanguage().then(function (r) { document.body.setAttribute('data-detect-tabs', JSON.stringify(r)); });",
+				"chrome.i18n.detectLanguage('これは日本語のテキストです。これは日本語の文章です。日本語を検出します。').then(function (r) { document.body.setAttribute('data-detect-i18n', JSON.stringify(r)); });",
+				""
+			].join("\n")
+		});
+		const { host } = world.makeHost([{ id: 1, url: "https://example.com/page", active: true }]);
+		await host.start();
+		const jaText = "これは日本語のページです。日本語の文章がここにあります。".repeat(4);
+		const dom = new JSDOM(`<!DOCTYPE html><html><head></head><body><p>${jaText}</p></body></html>`, {
+			url: "https://example.com/page",
+			runScripts: "dangerously"
+		});
+		await host.applyContentScripts({
+			url: "https://example.com/page",
+			frameWindow: dom.window,
+			frameDocument: dom.window.document
+		});
+		await waitFor(
+			() => dom.window.document.body.getAttribute("data-detect-tabs"),
+			"tabs.detectLanguage result stamped on body"
+		);
+		const tabsResult = JSON.parse(dom.window.document.body.getAttribute("data-detect-tabs"));
+		assert.equal(tabsResult.languages[0].language, "ja");
+		assert.equal(tabsResult.isReliable, true);
+		await waitFor(
+			() => dom.window.document.body.getAttribute("data-detect-i18n"),
+			"i18n.detectLanguage result stamped on body"
+		);
+		const i18nResult = JSON.parse(dom.window.document.body.getAttribute("data-detect-i18n"));
+		assert.equal(i18nResult.languages[0].language, "ja");
+		dom.window.close();
+	} finally {
+		world.dispose();
+	}
+});

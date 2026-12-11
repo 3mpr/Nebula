@@ -79,6 +79,28 @@ test("reading pages sanitize like saved pages and keep only literal read flags",
     ], 1).length, 1, "limit respected");
 });
 
+test("session entries preserve whitelisted restore metadata only", () => {
+    const data = readBrowserData(JSON.stringify({
+        version: 1, saveVisits: true, bookmarks: [], history: [],
+        session: [
+            { url: "https://a.example/", title: "A", visitedAt: 1, pinned: true, groupColor: "cyan", groupName: " Work ", zoom: 999, active: true, collapsed: true, evil: "<x>" },
+            { url: "https://b.example/", title: "B", visitedAt: 1, groupColor: "plaid", zoom: "loud", discarded: 1 },
+        ],
+    }));
+    assert.deepEqual(data.session[0], {
+        url: "https://a.example/", title: "A", visitedAt: 1,
+        pinned: true, groupColor: "cyan", groupName: "Work", zoom: 200, active: true, collapsed: true,
+    });
+    assert.deepEqual(data.session[1], { url: "https://b.example/", title: "B", visitedAt: 1 });
+    const history = readBrowserData(JSON.stringify({
+        version: 1, saveVisits: true, bookmarks: [],
+        history: [{ url: "https://a.example/", title: "A", visitedAt: 1, pinned: true, groupColor: "cyan" }],
+        session: [],
+    }));
+    assert.equal("pinned" in history.history[0], false, "history strips session metadata");
+    assert.equal("groupColor" in history.history[0], false);
+});
+
 test("visit persistence is opt-in and malformed/unknown formats are ignored", () => {
     for (const raw of ["bad JSON", "null", '{"version":2}']) {
         assert.deepEqual(readBrowserData(raw), { version: 1, saveVisits: false, bookmarks: [], history: [], session: [] });

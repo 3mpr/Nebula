@@ -22,6 +22,9 @@ const settle = async () => { for (let index = 0; index < 30; index++) await Prom
 async function fixture(initial = null, options = {}) {
     const dom = new JSDOM(markup, { url: options.url ?? "https://nebula.example/en_US/browser/", runScripts: "outside-only" });
     const { window } = dom;
+    for (const [key, value] of Object.entries(options.localStorage ?? {})) {
+        window.localStorage.setItem(key, value);
+    }
     if (options.clientFetch) {
         window.client = { fetch: options.clientFetch };
         window.URL.createObjectURL = () => "blob:favicon-test";
@@ -1293,6 +1296,17 @@ test("proxied attachment downloads are recorded in the Downloads library", async
         rows = app.root.querySelectorAll('[data-library-items] [data-action="open-page"]');
         assert.equal(rows.length, 2);
         assert.match(rows[0].textContent, /b\.zip/, "filename falls back to the decoded URL segment");
+        // A forged broadcast from a tab frame window is rejected (genuine
+        // broadcasts originate from the service worker).
+        const frameWindow = app.query("iframe")?.contentWindow;
+        app.window.dispatchEvent(new app.window.MessageEvent("message", {
+            data: { type: "superfission-download", proxiedUrl: `https://nebula.example${prefix}${encodeURIComponent("https://files.example.com/evil.zip")}`, filename: "evil.zip" },
+            origin: "https://nebula.example",
+            source: frameWindow,
+        }));
+        await settle();
+        rows = app.root.querySelectorAll('[data-library-items] [data-action="open-page"]');
+        assert.equal(rows.length, 2, "tab-frame spoofed download broadcast ignored");
     } finally { app.close(); }
 });
 
@@ -1504,9 +1518,197 @@ test("saved sessions never auto-connect; explicit restore creates distinct tabs"
         assert.equal(app.query("[data-restore]").hidden, false);
         assert.deepEqual(app.state.navigations, []);
         await app.click("restore");
-        assert.deepEqual(app.state.navigations, pages.map((page) => page.url));
-        assert.equal(app.state.frames.length, 2);
+        // Lazy restore: only the active (first, unmarked) page loads now;
+        // the other tab is recreated discarded and loads when selected.
+        assert.deepEqual(app.state.navigations, [pages[0].url]);
+        assert.equal(app.state.frames.length, 1);
+        assert.equal(app.root.querySelectorAll(".workspace-tab").length, 2);
         assert.equal(app.query("[data-restore]").hidden, true);
+    } finally { app.close(); }
+});
+
+test("omnibox remote suggestions: DuckDuckGo suggestions append after local hits via the proxy client", async () => {
+    const fetched = [];
+    const app = await fixture(null, {
+        clientFetch: async (url) => {
+            fetched.push(url);
+            return new Response(JSON.stringify(["one ex", ["one example", "one exercise", "oneex"]]), {
+                status: 200, headers: { "content-type": "application/json" },
+            });
+        },
+    });
+    try {
+        await app.go("https://start.example/");
+        const input = app.query("[data-address]");
+        input.focus();
+        input.value = "one ex";
+        input.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        await settle();
+        assert.ok(fetched.some((u) => u.includes("duckduckgo.com/ac/")), "suggest endpoint fetched through proxy client");
+        const buttons = [...app.root.querySelectorAll("[data-omnibox-index]")];
+        const match = buttons.find((b) => b.textContent.includes("one example"));
+        assert.ok(match, "remote suggestion rendered");
+        assert.match(match.textContent, /Search/);
+        match.dispatchEvent(new app.window.MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+        await settle(); await settle();
+        assert.ok(
+            app.state.navigations.some((n) => n.includes("duckduckgo.com/?q=one%20example")),
+            "activating a remote suggestion searches for it",
+        );
+    } finally { app.close(); }
+});
+
+test("Japanese build localizes browser-menu and library chrome strings", async () => {
+    const jp = await fixture(null, { url: "https://nebula.example/jp/browser/" });
+    try {
+        await settle();
+        assert.equal(jp.query('[data-i18n="newTab"]').textContent, "新しいタブ");
+        assert.equal(jp.query('[data-i18n="downloads"]').textContent, "ダウンロード");
+        await jp.click("show-bookmarks");
+        assert.equal(jp.query("[data-library-title]").textContent, "ブックマーク");
+        assert.equal(jp.query('[data-auto-discard-label]').textContent, "30分操作のないタブを破棄");
+    } finally { jp.close(); }
+    const en = await fixture();
+    try {
+        assert.equal(en.query('[data-i18n="newTab"]').textContent, "New tab");
+        await en.click("show-bookmarks");
+        assert.equal(en.query("[data-library-title]").textContent, "Bookmarks");
+    } finally { en.close(); }
+});
+
+test("persistent closed tabs: storage, History section reopen, and chrome.sessions callbacks", async () => {
+    const hosts = [];
+    class FakeHost {
+        constructor(callbacks) { this.callbacks = callbacks; hosts.push(this); }
+        async start() {}
+        dispose() {}
+        async listExtensions() { return []; }
+        broadcastTabsEvent() {}
+        broadcastTabGroupsEvent() {}
+        async applyContentScripts() {}
+    }
+    const app = await fixture(
+        JSON.stringify({ version: 1, saveVisits: true, bookmarks: [], history: [], session: [] }),
+        { dependencies: { "./extensions/host": { ExtensionHost: FakeHost } } },
+    );
+    try {
+        await settle(); await settle(); await settle();
+        const host = hosts[0];
+        assert.ok(host);
+        await app.go("https://one.example/");
+        await app.click("new-tab");
+        await app.go("https://two.example/");
+        const twoId = app.query('[role="tab"][aria-selected="true"]').dataset.id;
+        app.root.querySelector(`[data-action="close-tab"][data-id="${twoId}"]`).click();
+        await settle();
+
+        const storedClosed = JSON.parse(app.window.localStorage.getItem("superfission-closed-tabs") ?? "[]");
+        assert.equal(storedClosed.length, 1);
+        assert.equal(storedClosed[0].url, "https://two.example/");
+        assert.ok(storedClosed[0].id && storedClosed[0].closedAt > 0);
+
+        const recent = await host.callbacks.getRecentlyClosedTabs(25);
+        assert.equal(recent.length, 1);
+        assert.equal(recent[0].tab.url, "https://two.example/");
+        assert.ok(recent[0].lastModified > 0);
+
+        // History library shows the recently-closed section with a reopen row.
+        await app.click("show-history");
+        assert.match(app.query("[data-library-items]").textContent, /Recently closed/);
+        assert.ok(app.query('[data-action="closed-reopen"]'));
+
+        // chrome.sessions.restore reopens it and clears the stored entry.
+        const restoredTab = await host.callbacks.restoreClosedTab(storedClosed[0].id);
+        assert.equal(restoredTab.url, "https://two.example/");
+        await settle();
+        assert.ok(app.state.navigations.includes("https://two.example/"));
+        assert.equal(JSON.parse(app.window.localStorage.getItem("superfission-closed-tabs") ?? "[]").length, 0);
+
+        // Closing again + library reopen row round-trips through the UI.
+        const againId = app.query('[role="tab"][aria-selected="true"]').dataset.id;
+        app.root.querySelector(`[data-action="close-tab"][data-id="${againId}"]`).click();
+        await settle();
+        await app.click("show-bookmarks");
+        await app.click("show-history");
+        await app.click("closed-reopen");
+        await settle();
+        assert.ok(app.state.navigations.filter((n) => n === "https://two.example/").length >= 2);
+    } finally { app.close(); }
+});
+
+test("auto-discard: idle tabs are discarded by the sweep when enabled (0-minute test threshold)", async () => {
+    const app = await fixture(null, { localStorage: { "superfission-auto-discard": "0" } });
+    try {
+        assert.equal(app.query("[data-auto-discard]").checked, true, "stored setting enables the checkbox");
+        await app.go("https://one.example/");
+        // Simulate the first tab finishing loading (fake frames never fire load).
+        const firstIframe = app.query("iframe");
+        const firstPrefix = app.state.frames[app.state.frames.length - 1].prefix;
+        Object.defineProperty(firstIframe, "contentWindow", {
+            configurable: true,
+            value: {
+                location: {
+                    origin: "https://nebula.example",
+                    pathname: `${firstPrefix}${encodeURIComponent("https://one.example/")}`,
+                    href: `https://nebula.example${firstPrefix}${encodeURIComponent("https://one.example/")}`,
+                },
+            },
+        });
+        Object.defineProperty(firstIframe, "contentDocument", {
+            configurable: true,
+            value: { title: "One", body: { textContent: "one" }, querySelectorAll: () => [] },
+        });
+        firstIframe.dispatchEvent(new app.window.Event("load"));
+        await settle();
+        await app.click("new-tab");
+        await app.go("https://two.example/");
+        const first = () => app.root.querySelectorAll(".workspace-tab")[0];
+        await new Promise((resolve) => setTimeout(resolve, 1700));
+        await settle();
+        assert.equal(first().classList.contains("is-discarded"), true, "idle tab auto-discarded");
+        assert.equal(app.root.querySelectorAll(".workspace-tab")[1].classList.contains("is-discarded"), false, "active tab never auto-discarded");
+
+        // Turning it off stops future sweeps and clears the stored key.
+        const toggle = app.query("[data-auto-discard]");
+        toggle.checked = false;
+        toggle.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+        await settle();
+        assert.equal(app.window.localStorage.getItem("superfission-auto-discard"), null);
+        await app.click("new-tab");
+        await app.go("https://three.example/");
+        await new Promise((resolve) => setTimeout(resolve, 1700));
+        await settle();
+        const second = [...app.root.querySelectorAll(".workspace-tab")].find((w) => w.querySelector('[role="tab"]')?.getAttribute("aria-label")?.startsWith("two.example"));
+        assert.equal(second.classList.contains("is-discarded"), false, "no sweep while disabled");
+    } finally { app.close(); }
+});
+
+test("session restore fidelity: pinned/group/zoom/active/discarded metadata survives, inactive tabs stay lazy", async () => {
+    const session = [
+        { url: "https://pinned.example/", title: "Pinned", visitedAt: 1, pinned: true },
+        { url: "https://work-a.example/", title: "Work A", visitedAt: 1, groupColor: "cyan", groupName: "Work", zoom: 125 },
+        { url: "https://work-b.example/", title: "Work B", visitedAt: 1, groupColor: "cyan", groupName: "Work", active: true },
+        { url: "https://dead.example/", title: "Dead", visitedAt: 1, discarded: true, active: false },
+    ];
+    const app = await fixture(JSON.stringify({ version: 1, saveVisits: true, bookmarks: [], history: [], session }));
+    try {
+        await app.click("restore");
+        const wrappers = Array.from(app.root.querySelectorAll(".workspace-tab"));
+        assert.equal(wrappers.length, 4);
+        assert.equal(wrappers[0].classList.contains("is-pinned"), true, "pinned tab restored first");
+        assert.equal(wrappers[1].dataset.groupColor, "cyan");
+        assert.equal(wrappers[1].dataset.groupName, "Work");
+        assert.equal(wrappers[2].dataset.groupName, "Work");
+        assert.equal(wrappers[3].classList.contains("is-discarded"), true);
+        // Only the marked-active page navigated; the rest stayed lazy.
+        assert.deepEqual(app.state.navigations, ["https://work-b.example/"]);
+        assert.equal(app.query("[data-address]").value, "https://work-b.example/");
+        assert.equal(app.query('[role="tab"][aria-selected="true"]').dataset.id, wrappers[2].dataset.id);
+        // Selecting a lazy tab loads it on demand.
+        wrappers[1].querySelector('[role="tab"]').click();
+        await settle();
+        assert.ok(app.state.navigations.includes("https://work-a.example/"), "inactive tab loads when selected");
     } finally { app.close(); }
 });
 
