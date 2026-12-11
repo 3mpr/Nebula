@@ -77,6 +77,107 @@ function canCacheStaticResponse(response) {
 	);
 }
 
+// Some CDNs serve error bodies and occasionally even real assets with a
+// generic text/plain type; browsers refuse stylesheets under strict MIME
+// checking. Correct only clearly-wrong types on known asset extensions.
+function withCorrectedMime(response, url) {
+	if (!response || response.status !== 200 || response.type === 'opaque' || response.redirected)
+		return response;
+	const pathname = url.pathname.toLowerCase();
+	let type = null;
+	if (pathname.endsWith('.css')) type = 'text/css; charset=utf-8';
+	else if (/\.(?:m?js)$/.test(pathname)) type = 'text/javascript; charset=utf-8';
+	if (!type) return response;
+	const current = (response.headers.get('content-type') || '').toLowerCase();
+	if (
+		current.includes(type.split(';')[0]) ||
+		(type.startsWith('text/javascript') && current.includes('javascript'))
+	)
+		return response;
+	// Only rescue missing/generic types. HTML/XHTML fallbacks and other real
+	// types must pass through untouched (they also stay uncacheable).
+	if (
+		current &&
+		!current.startsWith('text/plain') &&
+		!current.startsWith('application/octet-stream')
+	)
+		return response;
+	const headers = new Headers(response.headers);
+	headers.set('content-type', type);
+	return new Response(response.body, {
+		status: response.status,
+		statusText: response.statusText,
+		headers
+	});
+}
+
+function logicalAssetKey(pathname) {
+	const base = pathname.split('/').pop() || '';
+	const match = base.match(
+		/^(.+?)\.[\w-]{8,}\.(css|m?js|woff2?|ttf|otf|png|jpe?g|gif|webp|avif|svg|ico)$/i
+	);
+	return match ? `${match[1]}.${match[2].toLowerCase()}` : null;
+}
+
+const inflightIndexFetches = new Map();
+
+function fetchIndexText(docUrl) {
+	let pending = inflightIndexFetches.get(docUrl);
+	if (pending) return pending;
+	pending = (async () => {
+		try {
+			const response = await fetch(docUrl, { cache: 'no-cache' });
+			if (!response.ok) return '';
+			return await response.text();
+		} catch {
+			return '';
+		} finally {
+			inflightIndexFetches.delete(docUrl);
+		}
+	})();
+	inflightIndexFetches.set(docUrl, pending);
+	return pending;
+}
+
+// Entry documents at mutable revisions (@latest) are cached by browsers and
+// CDNs far longer than the hashed assets they reference survive: after the
+// next publish, a cached index.html/index.xml points at dead hashes and the
+// CDN answers text/plain 404s. When a fingerprinted asset 404s under such a
+// revision, re-read a fresh entry document and serve the current build of
+// the same logical asset instead.
+async function remapStaleAsset(request) {
+	try {
+		const requestUrl = new URL(request.url);
+		if (!/@latest(?:\/|$)/.test(requestUrl.pathname)) return null;
+		const logical = logicalAssetKey(requestUrl.pathname);
+		if (!logical || !workerScope) return null;
+		const docUrls = [];
+		if (request.referrer) {
+			try {
+				const referrer = new URL(request.referrer);
+				if (referrer.origin === workerScope.origin) docUrls.push(referrer.href);
+			} catch {}
+		}
+		docUrls.push(new URL('index.html', workerScope.href).href);
+		for (const docUrl of docUrls) {
+			const text = await fetchIndexText(docUrl);
+			if (!text) continue;
+			for (const match of text.matchAll(
+				/_astro\/([A-Za-z0-9._-]+\.(?:css|m?js|woff2?|ttf|otf|png|jpe?g|gif|webp|avif|svg|ico))/gi
+			)) {
+				if (logicalAssetKey(`/${match[1]}`) !== logical) continue;
+				const candidate = new URL(`_astro/${match[1]}`, workerScope.href);
+				try {
+					const response = await fetch(candidate.href, { cache: 'no-cache' });
+					if (response.ok) return withCorrectedMime(response, candidate);
+				} catch {}
+				return null;
+			}
+		}
+	} catch {}
+	return null;
+}
+
 function staticAssetResponse(event) {
 	const result = (async () => {
 		let cache;
@@ -87,7 +188,12 @@ function staticAssetResponse(event) {
 		} catch {
 			// Private browsing, eviction or quota errors fall back to the network.
 		}
-		return { response: await fetch(event.request), cache };
+		let response = await fetch(event.request);
+		if (response.status === 404) {
+			const remapped = await remapStaleAsset(event.request);
+			if (remapped) response = remapped;
+		}
+		return { response: withCorrectedMime(response, new URL(event.request.url)), cache };
 	})();
 	// Register lifetime work synchronously; cache writes never delay the response.
 	event.waitUntil(
@@ -125,8 +231,28 @@ function isPackageHtml(request, url = new URL(request.url)) {
 	);
 }
 
+function isPackageEntryDocument(request, url = new URL(request.url)) {
+	if (
+		request.method !== 'GET' ||
+		request.headers.has('range') ||
+		!workerScope
+	)
+		return false;
+	if (
+		url.origin !== workerScope.origin ||
+		!url.pathname.startsWith(workerScope.pathname)
+	)
+		return false;
+	const path = url.pathname.slice(workerScope.pathname.length);
+	return /^(?:index\.(?:xml|svg|xhtml|xsl)|(?:loading|en_US|jp)\/(?:[\w-]+\/)*index\.(?:xml|svg|xhtml|xsl))$/.test(
+		path
+	);
+}
+
 async function packageHtmlResponse(request) {
-	const response = await fetch(request);
+	// Entry documents must revalidate: at mutable revisions a cached entry
+	// document outlives the hashed assets it references by days.
+	const response = await fetch(request.url, { cache: 'no-cache' });
 	if (
 		response.status !== 200 ||
 		response.type === 'opaque' ||
@@ -460,4 +586,6 @@ self.addEventListener('fetch', function (event) {
 	}
 	if (isPackageHtml(event.request, url))
 		event.respondWith(packageHtmlResponse(event.request));
+	else if (isPackageEntryDocument(event.request, url))
+		event.respondWith(fetch(url.href, { cache: 'no-cache' }));
 });

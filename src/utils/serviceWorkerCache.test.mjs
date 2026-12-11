@@ -156,6 +156,46 @@ test('fingerprinted styles, fonts and images are cacheable', async () => {
 	assert.equal(worker.fetched.length, 3);
 });
 
+test('stale hashed assets under @latest are remapped to the current build', async () => {
+	const latestScope = 'https://cdn.jsdelivr.net/gh/3mpr/Superfission@latest/dist/';
+	const worker = createWorker({
+		scope: latestScope,
+		network: (req) => {
+			const url = typeof req === 'string' ? req : req.url;
+			if (url.endsWith('/index.html')) {
+				return new Response('<link href="./_astro/Layout.NewHash12.css"><script src="./_astro/app.NewHash12.js"></script>', {
+					headers: { 'content-type': 'text/html; charset=utf-8' }
+				});
+			}
+			if (url.includes('Layout.NewHash12.css')) {
+				return new Response('body{color:red}', { headers: { 'content-type': 'text/plain' } });
+			}
+			return new Response('Couldn\'t find the requested file', {
+				status: 404,
+				headers: { 'content-type': 'text/plain; charset=utf-8' }
+			});
+		}
+	});
+	const response = await worker.load('_astro/Layout.OldHash12.css');
+	assert.equal(response.status, 200, 'dead hashed asset is remapped instead of the CDN text/plain 404');
+	assert.equal(response.headers.get('content-type'), 'text/css; charset=utf-8', 'stylesheet MIME is corrected');
+	assert.equal(await response.text(), 'body{color:red}');
+	const fetchedAfterRemap = worker.fetched.length;
+	const cached = await worker.load('_astro/Layout.OldHash12.css');
+	assert.equal(await cached.text(), 'body{color:red}');
+	assert.equal(worker.fetched.length, fetchedAfterRemap, 'remapped asset is cached under the stale request URL');
+});
+
+test('package entry documents are revalidated passthroughs', async () => {
+	const worker = createWorker({
+		network: () => new Response('<svg>app</svg>', { headers: { 'content-type': 'application/xml' } })
+	});
+	const response = await worker.load('index.xml');
+	assert.equal(response.status, 200);
+	assert.equal(await response.text(), '<svg>app</svg>');
+	assert.equal(worker.fetched.length, 1);
+});
+
 test('mutable, queried, cross-origin and out-of-scope assets are untouched', async () => {
 	const worker = createWorker({ scope: packageRoot });
 	for (const path of [
