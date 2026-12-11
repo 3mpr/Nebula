@@ -7,7 +7,7 @@ const lang = getLangFromUrl(Astro.url);
 
 <Layout title="Catalog">
   <div
-    class="catalog-page sf-fission-surface fixed inset-0 z-0 mt-16 flex h-[calc(100%-4rem)] w-full flex-col items-center overflow-y-auto bg-primary px-4 pb-12 font-roboto text-text-color sm:px-6"
+    class="catalog-page sf-page-shell sf-fission-surface fixed inset-0 z-0 mt-16 flex h-[calc(100%-4rem)] w-full flex-col items-center overflow-y-auto bg-primary px-4 pb-12 font-roboto text-text-color sm:px-6"
   >
     <div class="sf-fission-orbits" aria-hidden="true">
       <svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" focusable="false">
@@ -48,7 +48,7 @@ const lang = getLangFromUrl(Astro.url);
       <fieldset
         id="catalog-filters"
         disabled=""
-        class="grid gap-4 rounded-2xl border border-border-color bg-navbar-color/80 p-4 shadow-xl shadow-black/10 sm:grid-cols-[minmax(0,1fr)_13rem_auto] sm:items-end sm:p-5"
+        class="sf-panel grid gap-4 p-4 sm:grid-cols-[minmax(0,1fr)_13rem_auto] sm:items-end sm:p-5"
       >
         <legend class="sr-only">Search and filter packages on this page</legend>
         <div class="flex-1">
@@ -62,7 +62,7 @@ const lang = getLangFromUrl(Astro.url);
             placeholder="Title, author, description, or tag"
             aria-controls="catalog-cards"
             aria-describedby="catalog-filter-help"
-            class="w-full rounded-xl border border-input-border-color/70 bg-input px-4 py-3 text-input-text placeholder:text-input-text/55 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+            class="sf-input"
           />
         </div>
         <div>
@@ -74,7 +74,7 @@ const lang = getLangFromUrl(Astro.url);
             name="type"
             aria-controls="catalog-cards"
             aria-describedby="catalog-filter-help"
-            class="w-full rounded-xl border border-input-border-color/70 bg-input px-4 py-3 text-input-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+            class="sf-input"
           >
             <option value="all">All types</option>
             <option value="theme">Themes</option>
@@ -85,7 +85,7 @@ const lang = getLangFromUrl(Astro.url);
           id="catalog-clear"
           type="button"
           disabled=""
-          class="min-h-[3rem] rounded-xl border border-border-color bg-input px-4 py-3 font-semibold transition-colors hover:bg-lighter disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+          class="sf-btn min-h-[3rem]"
         >Clear filters</button>
       </fieldset>
       <p id="catalog-filter-help" class="mt-3 px-1 text-xs leading-5 text-text-color/60">
@@ -103,7 +103,7 @@ const lang = getLangFromUrl(Astro.url);
       id="catalog-retry"
       type="button"
       hidden=""
-      class="mt-4 rounded-xl border border-border-color bg-navbar-color px-4 py-3 font-semibold text-text-color transition-colors hover:bg-lighter focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color"
+      class="sf-btn mt-4"
     >Retry loading</button>
     <div
       id="catalog-cards"
@@ -114,8 +114,8 @@ const lang = getLangFromUrl(Astro.url);
       data-lang={lang}
     >
     </div>
-    <div id="catalog-empty" hidden="" class="w-full max-w-xl rounded-2xl border border-dashed border-border-color bg-navbar-color/60 px-6 py-10 text-center text-text-color">
-      <div class="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-input text-2xl text-navbar-text-color" aria-hidden="true">⌕</div>
+    <div id="catalog-empty" hidden="" class="sf-empty w-full max-w-xl px-6 py-10 text-center text-text-color">
+      <div class="sf-empty-icon mb-4" aria-hidden="true">⌕</div>
       <h2 id="catalog-empty-title" class="text-xl font-semibold">
         No matches on this page
       </h2>
@@ -176,14 +176,14 @@ const lang = getLangFromUrl(Astro.url);
         const tags = (Array.isArray(a.tags) ? a.tags : [])
           .map(
             (t) =>
-              `<span class="rounded-full bg-navbar-text-color/15 px-2.5 py-1 text-xs font-semibold text-navbar-text-color">${esc(t)}</span>`,
+              `<span class="sf-chip sf-chip-accent">${esc(t)}</span>`,
           )
           .join("");
-        return `<a data-catalog-card="" href="/${esc(lang)}/catalog/package/?pkg=${esc(encodeURIComponent(pName))}" class="group block min-w-0 rounded-2xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-text-color">
-          <article class="flex h-full min-h-[23rem] flex-col overflow-hidden rounded-2xl border border-border-color bg-navbar-color shadow-lg shadow-black/10 transition duration-200 group-hover:-translate-y-1 group-hover:border-navbar-text-color/60 group-hover:shadow-xl group-hover:shadow-black/20">
-            <div class="relative overflow-hidden bg-input">
-              <img loading="lazy" decoding="async" data-catalog-src="${esc(`/packages/${pName}/${a.image}`)}" alt="${esc(a.title)}" class="h-44 w-full object-cover transition duration-500 group-hover:scale-105 bg-navbar-text-color/10" />
-              <span class="absolute left-3 top-3 rounded-full border border-white/10 bg-primary/80 px-2.5 py-1 text-xs font-semibold capitalize text-text-color backdrop-blur-sm">${esc(type)}</span>
+        return `<a data-catalog-card="" href="package/?pkg=${esc(encodeURIComponent(pName))}" class="sf-catalog-card-link group block min-w-0 rounded-2xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-text-color">
+          <article class="sf-card sf-catalog-card flex h-full flex-col overflow-hidden">
+            <div class="sf-catalog-media relative overflow-hidden bg-input">
+              <img loading="lazy" decoding="async" data-catalog-src="${esc(`../../packages/${pName}/${a.image}`)}" alt="${esc(a.title)}" class="sf-catalog-thumb bg-navbar-text-color/10" />
+              <span class="sf-chip absolute left-3 top-3 capitalize backdrop-blur-sm">${esc(type)}</span>
             </div>
             <div class="flex flex-1 flex-col p-5 text-sm break-words">
               <h2 class="line-clamp-2 text-xl font-semibold leading-tight">${esc(a.title)}</h2>
@@ -214,7 +214,7 @@ const lang = getLangFromUrl(Astro.url);
       if (query) params.set("q", query);
       if (type !== "all") params.set("type", type);
       const accessibleLabel = label === String(n) ? `Page ${n}` : `${label} page (${n})`;
-      return `<a href="/${esc(lang)}/catalog/?${esc(params.toString())}" aria-label="${esc(accessibleLabel)}" ${active ? 'aria-current="page"' : ""} class="inline-flex min-w-10 items-center justify-center rounded-xl border px-3 py-2 text-sm font-semibold ${active ? "border-navbar-text-color bg-navbar-text-color text-primary" : "border-border-color bg-navbar-color text-text-color hover:bg-lighter"} focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-color">${esc(label)}</a>`;
+      return `<a href="?${esc(params.toString())}" aria-label="${esc(accessibleLabel)}" ${active ? 'aria-current="page"' : ""} class="sf-pagination-link sf-btn inline-flex min-w-10 ${active ? "is-active" : ""}">${esc(label)}</a>`;
     };
     const parts: string[] = [];
     if (page > 1) parts.push(link(Math.min(page - 1, pages), "Previous"));

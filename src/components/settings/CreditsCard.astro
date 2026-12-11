@@ -15,7 +15,7 @@ interface Props {
 const { image, name, link, subtitle } = Astro.props;
 const hasIconSlot = Astro.slots.has("icon");
 ---
-<a class="group flex min-w-0 flex-col items-center rounded-2xl border border-border-color bg-navbar-color p-5 shadow-lg shadow-black/10 transition duration-200 hover:-translate-y-0.5 hover:border-navbar-text-color focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-text-color" href={link} target="_blank" rel="noopener noreferrer">
+<a class="sf-card group flex min-w-0 flex-col items-center p-5 transition duration-200 hover:-translate-y-0.5 hover:border-navbar-text-color focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-text-color" href={link} target="_blank" rel="noopener noreferrer">
     {image ? (
         <Image loading="lazy" decoding="async" class="h-20 w-20 rounded-2xl object-cover shadow-md" src={images[image]()} alt="" />
     ) : hasIconSlot ? (

@@ -2342,18 +2342,28 @@ export function defineBrowserWorkspace(): void {
 
         private firstPartySrc(url: string): string {
             const parsed = new URL(url);
-            const extensionless = !/\.[a-z0-9]+$/i.test(parsed.pathname.replace(/\/$/, ""));
-            if (extensionless && document.documentElement.namespaceURI === "http://www.w3.org/2000/svg") {
-                // Derive the sibling document name from this document's own
-                // format instead of hardcoding an extension literal.
-                const ext = window.location.pathname.match(/\.(xml|svgz|svg|xhtml|xsl)$/)?.[1] ?? "xml";
-                parsed.pathname = `${parsed.pathname.replace(/\/?$/, "/")}index.${ext}`;
-            } else if (extensionless && window.location.pathname.endsWith(".html")) {
-                parsed.pathname = `${parsed.pathname.replace(/\/?$/, "/")}index.html`;
+            // Derive the sibling document format from this document's own URL
+            // (svg.gz first), regardless of how the host parsed our namespace.
+            // A directory-only URL 404s on directory-less static hosts, so in
+            // static/package mode always name the concrete index document and
+            // normalize any existing index.<ext> on the target.
+            const hostExt = window.location.pathname.match(/\.(svg\.gz|svgz|xml|xhtml|xsl|html?|svg)$/i)?.[1].toLowerCase();
+            const ddx = (globalThis as { __ddxBase?: unknown }).__ddxBase;
+            let ext = hostExt ?? (typeof ddx === "string" && ddx ? "html" : undefined);
+            if (!ext && document.documentElement.namespaceURI === "http://www.w3.org/2000/svg") {
+                ext = "xml";
+            }
+            if (ext) {
+                const clean = parsed.pathname.replace(/\/index\.(?:html?|svgz|svg\.gz|svg|xml|xhtml|xsl)$/i, "");
+                parsed.pathname = `${clean.replace(/\/?$/, "/")}index.${ext}`;
             }
             // The hash marks the framed page as embedded so its layout can
-            // drop the top bar; it is never sent to the server.
-            parsed.hash = "nebula-embed";
+            // drop the top bar; it is never sent to the server. Preserve any
+            // real anchor the destination carried.
+            const existingHash = parsed.hash.replace(/^#/, "");
+            parsed.hash = existingHash
+                ? (existingHash.includes("nebula-embed") ? existingHash : `${existingHash}&nebula-embed`)
+                : "nebula-embed";
             return parsed.href;
         }
 
@@ -2549,10 +2559,36 @@ export function defineBrowserWorkspace(): void {
             const internalAttempt = target.attempt;
             const onInternalLoad: EventListener = () => {
                 if (!this.current(signal) || !this.tabs.includes(target) || target.attempt !== internalAttempt || target.frame) return;
+                let frameUrl: string | undefined;
                 try {
-                    const frameUrl = target.iframe?.contentWindow?.location.href;
+                    frameUrl = target.iframe?.contentWindow?.location.href;
                     if (!frameUrl || frameUrl === "about:blank" || new URL(frameUrl).origin !== window.location.origin) return;
                 } catch { return; }
+                // Validate the loaded document really is the internal page we
+                // asked for. A host 404 / SPA fallback / directory listing also
+                // fires load; certifying it as success is what made sf:// pages
+                // appear blank with no error and no way to retry.
+                try {
+                    const stripIndex = (value: string) => value.replace(/\/index\.(?:html?|svgz|svg\.gz|svg|xml|xhtml|xsl)$/i, "").replace(/\/$/, "");
+                    const expectedPath = stripIndex(new URL(url).pathname);
+                    const actualPath = stripIndex(new URL(frameUrl).pathname);
+                    const doc = target.iframe?.contentDocument;
+                    const bodyText = (doc?.body?.textContent ?? "").trim();
+                    const looksLikeHostError = bodyText.startsWith("Couldn't find the requested file")
+                        || (bodyText.length > 0 && bodyText.length <= 512 && /^(404|not found|page not found)/i.test(bodyText));
+                    const hasAppContent = !!doc?.querySelector("#stylesheet, nebula-browser, sf-connection-settings, main, [class~='sf-fission-surface']");
+                    if (actualPath !== expectedPath || looksLikeHostError || !hasAppContent) {
+                        this.clearProxyLoadTimeout(target);
+                        target.loading = false;
+                        target.failed = true;
+                        this.renderTabs();
+                        this.syncLoadError();
+                        if (this.active() === target) this.status(this.isJapanese()
+                            ? "内部ページを読み込めませんでした。接続を確認して再試行してください。"
+                            : "This internal page could not be loaded. Check your connection and retry.");
+                        return;
+                    }
+                } catch {}
                 this.clearProxyLoadTimeout(target);
                 target.loading = false;
                 target.failed = false;
@@ -2608,7 +2644,7 @@ export function defineBrowserWorkspace(): void {
                         }
                     }
                     const title = tab.iframe.contentDocument?.title?.trim().slice(0, 200);
-                    if (title && title !== tab.title) {
+                    if (title && title !== tab.title && !tab.failed) {
                         tab.title = title;
                         tab.iframe.title = `${title} — Superfission`;
                         changed = true;

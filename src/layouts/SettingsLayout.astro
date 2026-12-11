@@ -37,7 +37,7 @@ const settingsLinks = [
 
 <div class="flex flex-row font-roboto">
   <div
-    class="sf-fission-surface fixed inset-x-0 top-16 bottom-0 z-0 flex min-h-0 flex-col bg-primary text-text-color md:flex-row"
+    class="sf-settings sf-fission-surface fixed inset-x-0 top-16 bottom-0 z-0 flex min-h-0 flex-col bg-primary text-text-color md:flex-row"
   >
     <div class="sf-fission-orbits" aria-hidden="true">
       <svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" focusable="false">
@@ -84,7 +84,7 @@ const settingsLinks = [
               ]}
             >
                <Icon name={icon} class="h-5 w-5 shrink-0 opacity-80 transition-opacity group-hover:opacity-100" aria-hidden="true" />
-              <span class="min-w-0 whitespace-nowrap text-center font-bold md:whitespace-normal md:break-words md:text-left xl:text-xl">
+              <span class="min-w-0 whitespace-nowrap text-center text-[15px] font-semibold md:whitespace-normal md:break-words md:text-left">
                 {linkTitle}
               </span>
             </a>
@@ -98,14 +98,16 @@ const settingsLinks = [
       tabindex="-1"
       class="relative z-10 min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-8 lg:p-10 lg:pt-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-text-hover-color"
     >
-      <div class="mb-8 border-b border-border-color pb-6">
-        <p class="mb-2 text-xs font-semibold uppercase tracking-[0.16em] text-navbar-text-color">Superfission preferences</p>
-        <h1 id="settings-title" class="text-3xl font-bold tracking-tight md:text-4xl">
+      <div class="mb-6 border-b border-border-color pb-4">
+        <p class="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.16em] text-navbar-text-color">Superfission preferences</p>
+        <h1 id="settings-title" class="text-2xl font-bold tracking-tight md:text-3xl">
         {t("settings.settings")}
         </h1>
-        <h2 id="settings-page-title" class="mt-2 text-base text-text-color/65">{title}</h2>
+        <h2 id="settings-page-title" class="mt-1 text-xl font-semibold tracking-tight text-text-color">{title}</h2>
       </div>
-      <slot />
+      <div class="sf-settings__content">
+        <slot />
+      </div>
     </main>
   </div>
 </div>

@@ -1,5 +1,5 @@
 <div id="parent" class="grid w-full grid-cols-[repeat(auto-fill,minmax(min(100%,15rem),1fr))] gap-5 font-roboto">
-    <div id="main-theme" class="group flex min-h-56 cursor-pointer flex-col overflow-hidden rounded-2xl border border-border-color bg-navbar-color shadow-lg shadow-black/10 transition duration-200 hover:-translate-y-0.5 hover:border-navbar-text-color focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-text-color" role="button" tabindex="0" aria-label="Use Classic Superfission theme">
+    <div id="main-theme" class="sf-card group flex min-h-56 cursor-pointer flex-col overflow-hidden transition duration-200 hover:-translate-y-0.5 hover:border-navbar-text-color focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-text-color" role="button" tabindex="0" aria-label="Use Classic Superfission theme">
         <div class="w-full">
             <img src="/classic_theme.png" alt="Classic Superfission" class="aspect-[16/9] w-full object-cover" loading="eager" />
         </div>
@@ -45,7 +45,7 @@
 
     const constructElements = async (item: Item, mainTheme: HTMLDivElement, parent: HTMLDivElement, marketplace: Marketplace) => {
         const main = document.createElement("article");
-        main.classList.add("group", "flex", "min-h-56", "min-w-0", "flex-col", "overflow-hidden", "rounded-2xl", "border", "border-border-color", "bg-navbar-color", "shadow-lg", "shadow-black/10", "transition", "duration-200", "hover:-translate-y-0.5", "hover:border-navbar-text-color");
+        main.classList.add("sf-card", "group", "flex", "min-h-56", "min-w-0", "flex-col", "overflow-hidden", "transition", "duration-200", "hover:-translate-y-0.5", "hover:border-navbar-text-color");
         main.dataset.name = item.package_name
 
         const click = document.createElement("button");

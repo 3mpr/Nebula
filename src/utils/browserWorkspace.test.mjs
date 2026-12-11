@@ -318,12 +318,12 @@ test("internal destinations keep the package prefix on CDN-hosted builds", async
     try {
         assert.deepEqual(app.state.navigations, []);
         assert.equal(app.state.frames.length, 0);
-        assert.equal(app.query("iframe").getAttribute("src"), "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/en_US/catalog/#nebula-embed");
+        assert.equal(app.query("iframe").getAttribute("src"), "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/en_US/catalog/index.xml#nebula-embed");
     } finally { app.close(); }
     const jpCatalog = "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/jp/catalog/";
     const crossLocale = await fixture(null, { url: `https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/en_US/browser/index.xml?url=${encodeURIComponent(jpCatalog)}` });
     try {
-        assert.equal(crossLocale.query("iframe").getAttribute("src"), "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/jp/catalog/#nebula-embed");
+        assert.equal(crossLocale.query("iframe").getAttribute("src"), "https://cdn.jsdelivr.net/gh/3mpr/Nebula@abc/dist/jp/catalog/index.xml#nebula-embed");
     } finally { crossLocale.close(); }
 });
 
@@ -640,6 +640,36 @@ test("page context menu resolves proxied links and images inside the frame", asy
         // Editable fields keep the native menu.
         trustedContext(doc.getElementById("field"));
         assert.equal(menu.hidden, true, "no page menu inside form fields");
+    } finally { app.close(); }
+});
+
+test("internal load validation rejects host error pages instead of showing a blank page", async () => {
+    const app = await fixture();
+    try {
+        await app.go("sf://catalog");
+        const iframe = app.query("iframe");
+        const doc = app.window.document.implementation.createHTMLDocument("Catalog");
+        doc.body.innerHTML = "<main>Catalog content</main>";
+        const fakeWindow = (pathname) => ({
+            location: { origin: "https://nebula.example", pathname, href: `https://nebula.example${pathname}` },
+        });
+        Object.defineProperty(iframe, "contentWindow", { configurable: true, value: fakeWindow("/en_US/catalog/index.html") });
+        Object.defineProperty(iframe, "contentDocument", { configurable: true, value: doc });
+        iframe.dispatchEvent(new app.window.Event("load"));
+        await settle();
+        assert.equal(app.query("[data-load-error]").hidden, true, "a real internal document loads cleanly");
+
+        // Host error page at a mismatched path must fail visibly, not certify as success.
+        doc.body.innerHTML = "Couldn't find the requested file /en_US/catalog/ in 3mpr/Superfission.";
+        Object.defineProperty(iframe, "contentWindow", { configurable: true, value: fakeWindow("/404.html") });
+        iframe.dispatchEvent(new app.window.Event("load"));
+        await settle();
+        assert.equal(app.query("[data-load-error]").hidden, false, "host error page surfaces the retry panel instead of a blank tab");
+
+        // Retry through the address bar reloads the internal route.
+        await app.go("sf://catalog");
+        assert.equal(app.query("[data-load-error]").hidden, true);
+        assert.match(app.query("iframe").getAttribute("src"), /catalog/);
     } finally { app.close(); }
 });
 
@@ -1387,17 +1417,17 @@ test("Chrome Find in Page, per-tab Zoom, Omnibox autocomplete, Tab Search, Site 
 });
 
 test("internal destinations preserve CDN package prefix even when hosted at root or locale root", async () => {
-    for (const hostUrl of [
-        "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/index.svg",
-        "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/en_US/",
-        "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/en_US/browser/",
+    for (const [hostUrl, expectedSrc] of [
+        ["https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/index.svg", "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/en_US/catalog/index.svg?page=1#nebula-embed"],
+        ["https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/en_US/", "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/en_US/catalog/?page=1#nebula-embed"],
+        ["https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/en_US/browser/", "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/en_US/catalog/?page=1#nebula-embed"],
     ]) {
         const app = await fixture(null, { url: hostUrl });
         try {
             await app.go("sf://catalog");
             assert.equal(
                 app.query("iframe").getAttribute("src"),
-                "https://cdn.jsdelivr.net/gh/3mpr/Superfission@abc/dist/en_US/catalog/?page=1#nebula-embed",
+                expectedSrc,
                 `package prefix preserved from ${hostUrl}`,
             );
         } finally { app.close(); }
