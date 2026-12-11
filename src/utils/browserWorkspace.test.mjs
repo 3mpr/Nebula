@@ -26,7 +26,7 @@ async function fixture(initial = null, options = {}) {
         window.client = { fetch: options.clientFetch };
         window.URL.createObjectURL = () => "blob:favicon-test";
     }
-    const state = { raw: initial, navigations: [], reads: [], writes: [], frames: [], proxyLoadTimers: [], pageNormalizationCandidates: 0 };
+    const state = { raw: initial, navigations: [], reads: [], writes: [], zoomWrites: [], frames: [], proxyLoadTimers: [], pageNormalizationCandidates: 0 };
     const nativeSetTimeout = window.setTimeout.bind(window);
     window.setTimeout = (callback, delay, ...args) => {
         const id = nativeSetTimeout(callback, delay, ...args);
@@ -53,8 +53,17 @@ async function fixture(initial = null, options = {}) {
     };
     const dependencies = {
         "./storage": { defaultStore: {
-            async getVal(key) { state.reads.push(key); return key === "browserWorkspace" ? state.raw : options.engine ?? null; },
-            async setVal(_key, value) {
+            async getVal(key) {
+                state.reads.push(key);
+                if (key === "browserWorkspaceZoom") return options.hostZoom ?? null;
+                return key === "browserWorkspace" ? state.raw : options.engine ?? null;
+            },
+            async setVal(key, value) {
+                if (key === "browserWorkspaceZoom") {
+                    state.zoomWrites.push(value);
+                    options.hostZoom = value;
+                    return;
+                }
                 state.writes.push(value);
                 if (options.write) await options.write(value, state.writes.length);
                 state.raw = value;
@@ -218,7 +227,12 @@ test("navigation controls and selected tab styling follow the active tab", async
     try {
         for (const action of ["back", "forward", "reload"]) assert.equal(app.query(`[data-action="${action}"]`).disabled, true);
         await app.go("one.example");
-        for (const action of ["back", "forward", "reload"]) assert.equal(app.query(`[data-action="${action}"]`).disabled, false);
+        assert.equal(app.query('[data-action="back"]').disabled, true, "single-entry history: nothing to go back to");
+        assert.equal(app.query('[data-action="forward"]').disabled, true);
+        assert.equal(app.query('[data-action="reload"]').disabled, false);
+        await app.go("https://one.example/other");
+        assert.equal(app.query('[data-action="back"]').disabled, false, "second entry enables Back");
+        assert.equal(app.query('[data-action="forward"]').disabled, true);
         await app.click("new-tab");
         assert.equal(app.query('[data-action="reload"]').disabled, true);
         assert.equal(app.root.querySelectorAll(".workspace-tab.is-active").length, 1);
@@ -758,6 +772,175 @@ test("tabs keep glyph icons when no favicon can be fetched", async () => {
     } finally { app.close(); }
 });
 
+test("omnibox shows recents on empty focus and stays hidden on a loaded tab", async () => {
+    const app = await fixture();
+    try {
+        const address = app.query("[data-address]");
+        address.value = "";
+        address.dispatchEvent(new app.window.Event("focus"));
+        assert.equal(app.query("[data-omnibox-list]").hidden, false, "empty focus lists suggestions");
+        assert.match(app.query("[data-omnibox-list]").textContent, /Google/);
+        assert.match(app.query("[data-omnibox-list]").textContent, /AI chat/);
+        assert.doesNotMatch(app.query("[data-omnibox-list]").textContent, /Switch to tab/);
+
+        address.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        assert.equal(app.query("[data-omnibox-list]").hidden, true);
+
+        await app.go("https://alpha.example/");
+        address.focus?.();
+        address.dispatchEvent(new app.window.Event("focus"));
+        assert.equal(app.query("[data-omnibox-list]").hidden, true, "loaded tab focus does not pop suggestions for its URL");
+    } finally { app.close(); }
+});
+
+test("tab search supports ArrowDown/ArrowUp selection with Enter", async () => {
+    const app = await fixture();
+    try {
+        await app.go("one.example");
+        await app.click("new-tab");
+        await app.go("two.example");
+        await app.click("new-tab");
+        await app.go("three.example");
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "A", ctrlKey: true, shiftKey: true, bubbles: true }));
+        assert.equal(app.query("[data-tab-search]").hidden, false);
+        const input = app.query("[data-tab-search-input]");
+        input.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+        input.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+        assert.ok(app.query("[data-tab-search-list] .is-selected"), "second row highlighted");
+        input.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+        await settle();
+        assert.equal(app.query("[data-address]").value, "https://two.example/", "Enter opens the highlighted tab");
+    } finally { app.close(); }
+});
+
+test("Ctrl+S saves the active page as a download", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://alpha.example/article");
+        const iframe = app.query("iframe");
+        const doc = app.window.document.implementation.createHTMLDocument("Alpha Article");
+        doc.body.innerHTML = "<p>Save me</p>";
+        Object.defineProperty(iframe, "contentDocument", { configurable: true, value: doc });
+        let savedBlob = null;
+        let clickedDownload = null;
+        app.window.URL.createObjectURL = (blob) => { savedBlob = blob; return "blob:save-test"; };
+        app.window.URL.revokeObjectURL = () => {};
+        app.window.HTMLAnchorElement.prototype.click = function () { clickedDownload = this.download; };
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "s", ctrlKey: true, bubbles: true }));
+        await settle();
+        assert.ok(savedBlob, "page blob created");
+        assert.equal(savedBlob.type, "text/html;charset=utf-8");
+        const savedText = await new Promise((resolve, reject) => {
+            const reader = new app.window.FileReader();
+            reader.onload = () => resolve(String(reader.result));
+            reader.onerror = () => reject(reader.error);
+            reader.readAsText(savedBlob);
+        });
+        assert.match(savedText, /^<!doctype html>/);
+        assert.match(clickedDownload ?? "", /\.html$/);
+        await app.go("sf://downloads");
+        assert.match(app.query("[data-library-items]").textContent, /Alpha Article\.html|alpha.*\.html/);
+    } finally { app.close(); }
+});
+
+test("a playing tab shows the audible speaker indicator and click mutes it", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://alpha.example/watch");
+        const iframe = app.query("iframe");
+        const fakeMedia = { paused: false, muted: false, volume: 1 };
+        Object.defineProperty(iframe, "contentDocument", {
+            configurable: true,
+            value: {
+                title: "Alpha",
+                body: { textContent: "watch" },
+                documentElement: {},
+                querySelectorAll: (selector) => selector.includes("audio") ? [fakeMedia] : [],
+            },
+        });
+        // Wait for the 1500ms audible poll tick.
+        await new Promise((resolve) => setTimeout(resolve, 1900));
+        await settle();
+        const speaker = app.query(".workspace-tab-mute.is-audible");
+        assert.ok(speaker, "audible speaker button rendered");
+        assert.match(app.query('[role="tab"]').getAttribute("aria-label"), /playing sound/);
+        speaker.click();
+        await settle();
+        assert.equal(fakeMedia.muted, true, "clicking the speaker mutes the media");
+        assert.equal(app.query(".workspace-tab-mute.is-audible"), null);
+        assert.ok(app.query(".workspace-tab-mute"), "mute badge replaces the speaker");
+    } finally { app.close(); }
+});
+
+test("zoom persists per host across navigations", async () => {
+    const options = { hostZoom: JSON.stringify({ version: 1, zooms: { "alpha.example": 125, "beta.example": 75 } }) };
+    const app = await fixture(null, options);
+    try {
+        await app.go("https://alpha.example/article");
+        assert.equal(app.query("[data-zoom-badge]").hidden, false);
+        assert.equal(app.query("[data-zoom-badge]").textContent, "125%");
+        // Zoom in once: 125 -> 150, persisted for alpha only.
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "=", ctrlKey: true, bubbles: true }));
+        await settle();
+        await settle();
+        assert.equal(app.query("[data-zoom-badge]").textContent, "150%");
+        const persisted = JSON.parse(app.state.zoomWrites[app.state.zoomWrites.length - 1]);
+        assert.equal(persisted.zooms["alpha.example"], 150);
+        assert.equal(persisted.zooms["beta.example"], 75);
+        // Other host uses its own stored zoom; unseeded host resets to 100%.
+        await app.go("https://beta.example/");
+        assert.equal(app.query("[data-zoom-badge]").textContent, "75%");
+        await app.go("https://gamma.example/");
+        assert.equal(app.query("[data-zoom-badge]").hidden, true);
+        // Reset deletes the stored entry.
+        await app.go("https://alpha.example/article");
+        assert.equal(app.query("[data-zoom-badge]").textContent, "150%");
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "0", ctrlKey: true, bubbles: true }));
+        await settle();
+        await settle();
+        const afterReset = JSON.parse(app.state.zoomWrites[app.state.zoomWrites.length - 1]);
+        assert.equal(afterReset.zooms["alpha.example"], undefined);
+    } finally { app.close(); }
+});
+
+test("the reload button becomes Stop while loading and stops the stuck load", async () => {
+    const app = await fixture();
+    try {
+        await app.go("slow.example/path");
+        const reloadBtn = app.query('[data-action="reload"]');
+        assert.equal(reloadBtn.classList.contains("is-stopping"), true, "stop state shown while loading");
+        assert.equal(reloadBtn.getAttribute("aria-label"), "Stop loading");
+        await app.click("reload");
+        assert.equal(app.query("iframe").getAttribute("src"), "about:blank");
+        assert.match(app.query("[data-status]").textContent, /stopped/);
+        assert.equal(app.query("[data-load-error]").hidden, true);
+        assert.equal(reloadBtn.classList.contains("is-stopping"), false, "stop state clears after stopping");
+        // The armed load timer must not resurrect an error panel after stop.
+        await app.expireProxyLoad();
+        assert.equal(app.query("[data-load-error]").hidden, true);
+        // Reload again restarts the navigation.
+        await app.click("reload");
+        assert.equal(app.state.navigations[app.state.navigations.length - 1], "https://slow.example/path");
+        assert.equal(reloadBtn.classList.contains("is-stopping"), true);
+    } finally { app.close(); }
+});
+
+test("hovering a tab shows its preview card and leaving hides it", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://alpha.example/article");
+        const tabBtn = app.query('[role="tab"]');
+        tabBtn.dispatchEvent(new app.window.MouseEvent("pointerover", { bubbles: true, clientX: 10, clientY: 10 }));
+        assert.equal(app.query("[data-tab-preview]").hidden, true, "preview waits for the hover delay");
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        assert.equal(app.query("[data-tab-preview]").hidden, false);
+        assert.equal(app.query("[data-tab-preview-title]").textContent, "alpha.example");
+        assert.match(app.query("[data-tab-preview-sub]").textContent, /alpha\.example/);
+        tabBtn.dispatchEvent(new app.window.MouseEvent("pointerout", { bubbles: true, relatedTarget: null }));
+        assert.equal(app.query("[data-tab-preview]").hidden, true);
+    } finally { app.close(); }
+});
+
 test("tabs isolate frames, switch visibility, support arrows, and release closed frames", async () => {
     const app = await fixture();
     try {
@@ -774,10 +957,39 @@ test("tabs isolate frames, switch visibility, support arrows, and release closed
         await app.click("close-tab");
         assert.equal(app.state.frames.length, 1);
         assert.equal(app.query("[data-address]").value, "https://two.example/");
+        await app.go("https://three.example/");
+        // Simulate the proxied frame finishing loading (fake go() never does).
+        const threeIframe = app.query("iframe");
+        const threePrefix = app.state.frames[0].prefix;
+        Object.defineProperty(threeIframe, "contentWindow", {
+            configurable: true,
+            value: {
+                location: {
+                    origin: "https://nebula.example",
+                    pathname: `${threePrefix}${encodeURIComponent("https://three.example/")}`,
+                    href: `https://nebula.example${threePrefix}${encodeURIComponent("https://three.example/")}`,
+                },
+            },
+        });
+        Object.defineProperty(threeIframe, "contentDocument", {
+            configurable: true,
+            value: { title: "Three", body: { textContent: "three" } },
+        });
+        for (let attempt = 0; attempt < 25; attempt++) {
+            threeIframe.dispatchEvent(new app.window.Event("load"));
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            await settle();
+            if (app.query('[data-action="reload"]').getAttribute("aria-label") !== "Stop loading") break;
+        }
+        assert.equal(app.query('[data-action="back"]').disabled, false);
+        assert.equal(app.query('[data-action="forward"]').disabled, true);
         await app.click("back");
+        assert.equal(app.query('[data-action="forward"]').disabled, false);
+        assert.equal(app.query('[data-action="back"]').disabled, true);
         await app.click("forward");
+        assert.equal(app.query('[data-action="back"]').disabled, false);
         await app.click("reload");
-        assert.deepEqual(app.state.navigations.slice(-3), ["back", "forward", "https://two.example/"]);
+        assert.deepEqual(app.state.navigations.slice(-3), ["back", "forward", "https://three.example/"]);
     } finally { app.close(); }
 });
 
@@ -1268,7 +1480,8 @@ test("mobile bottom navigation bar stays synchronized with desktop toolbar contr
         for (const btn of backButtons) assert.equal(btn.disabled, true, "back disabled on empty tab");
 
         await app.go("https://example.com/");
-        for (const btn of backButtons) assert.equal(btn.disabled, false, "all back buttons enable once a page loads");
+        for (const btn of backButtons) assert.equal(btn.disabled, true, "single-entry history keeps Back disabled on every bar");
+        assert.equal(app.query('[data-action="reload"]').disabled, false, "reload enables once a page loads");
 
         // Trigger Lens from the mobile bottom bar button and verify all Lens buttons sync aria-pressed.
         const mobileLens = app.query('.workspace-mobile-bar [data-action="lens-start"]');

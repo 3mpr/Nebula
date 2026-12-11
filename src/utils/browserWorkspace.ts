@@ -39,7 +39,11 @@ interface BrowserTab {
     failed?: boolean;
     pinned?: boolean;
     muted?: boolean;
+    audible?: boolean;
     zoom?: number;
+    zoomSeeded?: boolean;
+    navStack?: string[];
+    navIndex?: number;
     groupColor?: TabGroupColor;
     muteObserver?: MutationObserver;
     loadTimeout?: number;
@@ -224,6 +228,7 @@ const LOCK_PATH = "M7 11V8a5 5 0 0 1 10 0v3M5 11h14v10H5zM12 15.5v2";
 const RELOAD_PATH = "M20 7v5h-5M19 12a7 7 0 1 0-2 5M20 12l-3-5";
 const ALERT_PATH = "M12 4 2.5 20h19ZM12 10v4m0 3h.01";
 const MUTE_PATH = "M11 5 6 9H2v6h4l5 4V5Zm4.5 4.5 5 5m0-5-5 5";
+const SPEAKER_PATH = "M11 5 6 9H2v6h4l5 4V5ZM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9.5 9.5 0 0 1 0 13";
 const SITE_GLYPHS: Array<[string, string]> = [
     ["youtube.com", "M4 6.8A1.8 1.8 0 0 1 5.8 5h12.4A1.8 1.8 0 0 1 20 6.8v10.4a1.8 1.8 0 0 1-1.8 1.8H5.8A1.8 1.8 0 0 1 4 17.2Zm6 3v4.4L14.5 12z"],
     ["google.", "M11 4.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm4.9 12.3L21 21"],
@@ -234,6 +239,8 @@ const SITE_GLYPHS: Array<[string, string]> = [
 ];
 
 const STORAGE_KEY = "browserWorkspace";
+const HOST_ZOOM_KEY = "browserWorkspaceZoom";
+const MAX_HOST_ZOOM = 100;
 const DEFAULT_SHORTCUTS = [
     { title: "Google", url: "https://www.google.com/" },
     { title: "YouTube", url: "https://www.youtube.com/" },
@@ -291,10 +298,17 @@ export function defineBrowserWorkspace(): void {
         private omniboxItems: OmniboxSuggestion[] = [];
         private omniboxIndex = -1;
         private tabSearchOpen = false;
+        private tabSearchIndex = -1;
+        private tabPreviewTimer?: ReturnType<typeof setTimeout>;
+        private tabPreviewTabId = "";
         private siteInfoOpen = false;
         private events?: AbortController;
         private interval?: ReturnType<typeof setInterval>;
         private pendingPersist?: string;
+        private hostZoom?: Map<string, number>;
+        private hostZoomLoad?: Promise<Map<string, number>>;
+        private pendingHostZoom?: string;
+        private persistingHostZoom = false;
         private persisting = false;
         private aiSourceMoved = false;
         private aiPanelElement?: HTMLElement;
@@ -376,6 +390,7 @@ export function defineBrowserWorkspace(): void {
             this.cancelLens();
             this.closeTabContextMenu();
             this.closePageContextMenu();
+            this.hideTabPreview();
             this.closeFindBar();
             this.closeTabSearch();
             this.closeSiteInfo();
@@ -519,9 +534,14 @@ export function defineBrowserWorkspace(): void {
                     return;
                 }
                 this.hideOmniboxSuggestions();
-                void this.navigate(this.element<HTMLInputElement>("[data-address]").value);
+                const rawAddress = this.element<HTMLInputElement>("[data-address]").value;
+                if (!rawAddress.trim()) return;
+                void this.navigate(rawAddress);
             }, { signal });
             const addressInput = this.element<HTMLInputElement>("[data-address]");
+            addressInput.addEventListener("focus", () => {
+                if (!addressInput.value.trim()) this.renderOmniboxSuggestions(addressInput.value);
+            }, { signal });
             addressInput.addEventListener("input", () => this.renderOmniboxSuggestions(addressInput.value), { signal });
             addressInput.addEventListener("keydown", (event) => {
                 if (!this.omniboxItems.length) return;
@@ -531,7 +551,9 @@ export function defineBrowserWorkspace(): void {
                     this.highlightOmniboxSelection();
                 } else if (event.key === "ArrowUp") {
                     event.preventDefault();
-                    this.omniboxIndex = (this.omniboxIndex - 1 + this.omniboxItems.length) % this.omniboxItems.length;
+                    this.omniboxIndex = this.omniboxIndex <= 0
+                        ? this.omniboxItems.length - 1
+                        : this.omniboxIndex - 1;
                     this.highlightOmniboxSelection();
                 } else if (event.key === "Escape") {
                     event.preventDefault();
@@ -540,7 +562,9 @@ export function defineBrowserWorkspace(): void {
                 }
             }, { signal });
             addressInput.addEventListener("blur", () => {
-                setTimeout(() => this.hideOmniboxSuggestions(), 120);
+                setTimeout(() => {
+                    if (document.activeElement !== addressInput) this.hideOmniboxSuggestions();
+                }, 120);
             }, { signal });
             this.querySelector<HTMLElement>("[data-omnibox-list]")?.addEventListener("mousedown", (event) => {
                 const btn = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-omnibox-index]");
@@ -566,10 +590,20 @@ export function defineBrowserWorkspace(): void {
             const tabSearchInput = this.querySelector<HTMLInputElement>("[data-tab-search-input]");
             tabSearchInput?.addEventListener("input", () => this.renderTabSearch(), { signal });
             tabSearchInput?.addEventListener("keydown", (event) => {
-                if (event.key === "Enter") {
+                const rows = Array.from(this.querySelectorAll<HTMLButtonElement>("[data-tab-search-list] [data-tab-search-index]"));
+                if (event.key === "ArrowDown" && rows.length) {
                     event.preventDefault();
-                    const first = this.querySelector<HTMLButtonElement>("[data-tab-search-list] button[data-action]");
-                    first?.click();
+                    this.tabSearchIndex = (this.tabSearchIndex + 1) % rows.length;
+                    this.highlightTabSearchSelection();
+                } else if (event.key === "ArrowUp" && rows.length) {
+                    event.preventDefault();
+                    this.tabSearchIndex = this.tabSearchIndex <= 0 ? rows.length - 1 : this.tabSearchIndex - 1;
+                    this.highlightTabSearchSelection();
+                } else if (event.key === "Enter") {
+                    event.preventDefault();
+                    const target = rows[Math.max(0, this.tabSearchIndex)]
+                        ?? this.querySelector<HTMLButtonElement>("[data-tab-search-list] button[data-action]");
+                    target?.click();
                 } else if (event.key === "Escape") {
                     event.preventDefault();
                     event.stopPropagation();
@@ -614,8 +648,25 @@ export function defineBrowserWorkspace(): void {
             }, { signal });
             const tabsContainer = this.element("[data-tabs]");
             tabsContainer.addEventListener("keydown", (event) => this.tabKeys(event as KeyboardEvent), { signal });
+            tabsContainer.addEventListener("pointerover", (event) => {
+                const pointer = event as PointerEvent;
+                if (pointer.pointerType && pointer.pointerType !== "mouse") return;
+                const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
+                const tabId = tabEl?.dataset.id;
+                if (!tabId || tabId === this.tabPreviewTabId) return;
+                this.scheduleTabPreview(tabId);
+            }, { signal });
+            tabsContainer.addEventListener("pointerout", (event) => {
+                const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
+                if (!tabEl || tabEl.dataset.id !== this.tabPreviewTabId) return;
+                const related = (event as PointerEvent).relatedTarget as HTMLElement | null;
+                if (related && tabEl.contains(related)) return;
+                this.hideTabPreview();
+            }, { signal });
+            tabsContainer.addEventListener("scroll", () => this.hideTabPreview(), { signal });
             tabsContainer.addEventListener("wheel", (event) => {
                 const wheel = event as WheelEvent;
+                this.hideTabPreview();
                 if (this.verticalTabs && window.matchMedia?.("(min-width: 641px)").matches) return;
                 if (Math.abs(wheel.deltaY) <= Math.abs(wheel.deltaX)) return;
                 if (tabsContainer.scrollWidth <= tabsContainer.clientWidth) return;
@@ -627,6 +678,7 @@ export function defineBrowserWorkspace(): void {
                 const tabId = tabEl?.dataset.id;
                 if (!tabId) return;
                 event.preventDefault();
+                this.hideTabPreview();
                 this.openTabContextMenu(tabId, (event as MouseEvent).clientX, (event as MouseEvent).clientY);
             }, { signal });
             tabsContainer.addEventListener("auxclick", (event) => {
@@ -640,6 +692,7 @@ export function defineBrowserWorkspace(): void {
                 this.closeTabById(tabId);
             }, { signal });
             tabsContainer.addEventListener("dragstart", (event) => {
+                this.hideTabPreview();
                 const tabEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(".workspace-tab");
                 const tabId = tabEl?.dataset.id;
                 if (!tabId) return;
@@ -683,12 +736,17 @@ export function defineBrowserWorkspace(): void {
                 this.newTab();
                 this.element<HTMLInputElement>("[data-address]").focus();
             }, { signal });
-            window.addEventListener("blur", () => { this.closeTabContextMenu(); this.closePageContextMenu(); }, { signal });
+            window.addEventListener("blur", () => { this.closeTabContextMenu(); this.closePageContextMenu(); this.hideTabPreview(); }, { signal });
             window.addEventListener("online", () => this.network(), { signal });
             window.addEventListener("offline", () => this.network(), { signal });
             this.network();
             this.interval = setInterval(() => {
-                for (const tab of this.tabs) this.syncFrame(tab);
+                let audibleChanged = false;
+                for (const tab of this.tabs) {
+                    this.syncFrame(tab);
+                    audibleChanged = this.syncTabAudible(tab) || audibleChanged;
+                }
+                if (audibleChanged) this.renderTabs();
             }, 1500);
             // Extensions are optional: load their host lazily, after all
             // listeners are bound, and never let it break the workspace.
@@ -754,6 +812,7 @@ export function defineBrowserWorkspace(): void {
                 muted: opts?.muted === true,
                 groupColor: opts?.groupColor,
                 zoom: opts?.zoom,
+                zoomSeeded: opts?.zoom !== undefined,
                 discarded: opts?.discarded ?? false,
             };
             const pinnedBoundary = this.pinnedCount();
@@ -801,6 +860,7 @@ export function defineBrowserWorkspace(): void {
         }
 
         private select(id: string): void {
+            this.hideTabPreview();
             const previousId = this.activeId;
             if (previousId && previousId !== id) {
                 if (this.lensActive) this.cancelLens();
@@ -824,11 +884,7 @@ export function defineBrowserWorkspace(): void {
             this.element("[data-empty]").hidden = !!active?.iframe || !!active?.panel;
             this.element<HTMLInputElement>("[data-address]").value = active ? (this.sfDisplay(active) ?? active.url) : "";
             this.syncLoadError();
-            for (const action of ["back", "forward", "reload"]) {
-                for (const btn of Array.from(this.querySelectorAll<HTMLButtonElement>(`[data-action="${action}"]`))) {
-                    btn.disabled = !active?.iframe;
-                }
-            }
+            this.syncToolbarNav();
             this.syncZoomIndicator(active);
             this.updateSiteIcon(active);
             const stage = this.element("[data-stage]");
@@ -866,7 +922,7 @@ export function defineBrowserWorkspace(): void {
                     fragment.append(divider);
                 }
                 const wrapper = document.createElement("div");
-                wrapper.className = `workspace-tab${tab.id === this.activeId ? " is-active" : ""}${tab.pinned ? " is-pinned" : ""}${tab.muted ? " is-muted" : ""}`;
+                wrapper.className = `workspace-tab${tab.id === this.activeId ? " is-active" : ""}${tab.pinned ? " is-pinned" : ""}${tab.muted ? " is-muted" : ""}${tab.audible && !tab.muted ? " is-audible" : ""}`;
                 wrapper.dataset.id = tab.id;
                 wrapper.draggable = true;
                 if (tab.groupColor) wrapper.dataset.groupColor = tab.groupColor;
@@ -880,11 +936,11 @@ export function defineBrowserWorkspace(): void {
                 select.dataset.id = tab.id;
                 select.id = `workspace-tab-${tab.id}`;
                 select.setAttribute("aria-label", jp
-                    ? `${tab.title}${tab.pinned ? "、固定済み" : ""}${tab.muted ? "、ミュート中" : ""}${tab.loading ? "、読み込み中" : ""}${tab.failed ? "、読み込み失敗" : ""}`
-                    : `${tab.title}${tab.pinned ? ", pinned" : ""}${tab.muted ? ", muted" : ""}${tab.loading ? ", loading" : ""}${tab.failed ? ", failed to load" : ""}`);
+                    ? `${tab.title}${tab.pinned ? "、固定済み" : ""}${tab.muted ? "、ミュート中" : ""}${tab.audible && !tab.muted ? "、音声再生中" : ""}${tab.loading ? "、読み込み中" : ""}${tab.failed ? "、読み込み失敗" : ""}`
+                    : `${tab.title}${tab.pinned ? ", pinned" : ""}${tab.muted ? ", muted" : ""}${tab.audible && !tab.muted ? ", playing sound" : ""}${tab.loading ? ", loading" : ""}${tab.failed ? ", failed to load" : ""}`);
                 const faviconOrigin = tab.frame ? this.faviconOriginFor(tab.url) : null;
                 const faviconUrl = tab.faviconUrl ?? (faviconOrigin ? this.faviconCache.get(faviconOrigin) : undefined);
-                let icon: HTMLElement;
+                let icon: SVGSVGElement | HTMLImageElement;
                 if (faviconUrl && !tab.loading && !tab.failed) {
                     const img = document.createElement("img");
                     img.className = "workspace-tab-icon workspace-tab-favicon";
@@ -904,11 +960,8 @@ export function defineBrowserWorkspace(): void {
                 title.className = "workspace-tab-title";
                 title.textContent = tab.title;
                 select.append(icon, title);
-                const tags: string[] = [];
-                if (tab.pinned) tags.push(jp ? "固定済み" : "Pinned");
-                if (tab.muted) tags.push(jp ? "ミュート中" : "Muted");
-                const baseTip = tab.url || tab.title;
-                select.title = tags.length ? `${baseTip} (${tags.join(", ")})` : baseTip;
+                // No native title tooltip: the custom hover preview card
+                // replaces it (aria-label above carries the same state).
                 wrapper.append(select);
                 if (tab.pinned) {
                     const dot = document.createElement("span");
@@ -916,17 +969,19 @@ export function defineBrowserWorkspace(): void {
                     dot.setAttribute("aria-hidden", "true");
                     wrapper.append(dot);
                 }
-                if (tab.muted) {
+                if (tab.muted || tab.audible) {
                     const muteBtn = document.createElement("button");
                     muteBtn.type = "button";
                     muteBtn.tabIndex = -1;
-                    muteBtn.className = "workspace-tab-mute";
+                    muteBtn.className = `workspace-tab-mute${tab.muted ? "" : " is-audible"}`;
                     muteBtn.dataset.action = "toggle-mute-tab";
                     muteBtn.dataset.id = tab.id;
-                    const unmuteLabel = jp ? `${tab.title} のミュートを解除` : `Unmute ${tab.title}`;
-                    muteBtn.setAttribute("aria-label", unmuteLabel);
-                    muteBtn.title = unmuteLabel;
-                    muteBtn.append(this.icon(MUTE_PATH));
+                    const stateLabel = tab.muted
+                        ? (jp ? `${tab.title} のミュートを解除` : `Unmute ${tab.title}`)
+                        : (jp ? `${tab.title} をミュート` : `Mute ${tab.title}`);
+                    muteBtn.setAttribute("aria-label", stateLabel);
+                    muteBtn.title = stateLabel;
+                    muteBtn.append(this.icon(tab.muted ? MUTE_PATH : SPEAKER_PATH));
                     wrapper.append(muteBtn);
                 }
                 const close = document.createElement("button");
@@ -955,6 +1010,11 @@ export function defineBrowserWorkspace(): void {
                 || (focusedTabId && focusTarget(`[data-id="${focusedTabId}"][role="tab"]`));
             if (!restored && focusInTabs) {
                 focusTarget('[role="tab"][aria-selected="true"]');
+            }
+            this.syncToolbarNav();
+            const previewBox = this.querySelector<HTMLElement>("[data-tab-preview]");
+            if (this.tabPreviewTabId && previewBox && !previewBox.hidden) {
+                this.showTabPreview(this.tabPreviewTabId);
             }
         }
 
@@ -1270,6 +1330,25 @@ export function defineBrowserWorkspace(): void {
             this.status(nextPinned ? `Pinned ${tab.title}.` : `Unpinned ${tab.title}.`);
         }
 
+        private tabIsAudible(tab: BrowserTab): boolean {
+            if (tab.muted || !tab.iframe) return false;
+            try {
+                const doc = tab.iframe.contentDocument;
+                if (!doc) return false;
+                return Array.from(doc.querySelectorAll<HTMLMediaElement>("audio, video"))
+                    .some((media) => !media.paused && !media.muted && media.volume > 0);
+            } catch {
+                return false;
+            }
+        }
+
+        private syncTabAudible(tab: BrowserTab): boolean {
+            const next = this.tabIsAudible(tab);
+            if (!!tab.audible === next) return false;
+            tab.audible = next;
+            return true;
+        }
+
         private applyTabMute(tab: BrowserTab): void {
             try {
                 tab.muteObserver?.disconnect();
@@ -1321,6 +1400,7 @@ export function defineBrowserWorkspace(): void {
             if (index < 0) return;
             const tab = this.tabs[index];
             tab.muted = !tab.muted;
+            if (tab.muted) tab.audible = false;
             this.applyTabMute(tab);
             this.renderTabs();
             if (tab.extId !== undefined) {
@@ -1537,6 +1617,61 @@ export function defineBrowserWorkspace(): void {
             if (menu) menu.hidden = true;
         }
 
+        private hideTabPreview(): void {
+            if (this.tabPreviewTimer) {
+                clearTimeout(this.tabPreviewTimer);
+                this.tabPreviewTimer = undefined;
+            }
+            this.tabPreviewTabId = "";
+            const box = this.querySelector<HTMLElement>("[data-tab-preview]");
+            if (box) box.hidden = true;
+        }
+
+        private showTabPreview(tabId: string): void {
+            const box = this.querySelector<HTMLElement>("[data-tab-preview]");
+            const tab = this.tabs.find((item) => item.id === tabId);
+            if (!box || !tab) return;
+            const titleEl = box.querySelector<HTMLElement>("[data-tab-preview-title]");
+            const subEl = box.querySelector<HTMLElement>("[data-tab-preview-sub]");
+            const metaEl = box.querySelector<HTMLElement>("[data-tab-preview-meta]");
+            if (titleEl) titleEl.textContent = tab.title;
+            if (subEl) subEl.textContent = this.sfDisplay(tab) ?? (tab.url || "New tab");
+            const jp = this.isJapanese();
+            const parts: string[] = [];
+            if (tab.pinned) parts.push(jp ? "固定済み" : "Pinned");
+            if (tab.muted) parts.push(jp ? "ミュート中" : "Muted");
+            else if (tab.audible) parts.push(jp ? "音声再生中" : "Playing sound");
+            if (tab.groupColor) parts.push(tab.groupColor[0].toUpperCase() + tab.groupColor.slice(1));
+            if (metaEl) metaEl.textContent = parts.join(" · ");
+            box.hidden = false;
+            this.tabPreviewTabId = tabId;
+            const wrapper = this.querySelector<HTMLElement>(`[data-tabs] .workspace-tab[data-id="${tabId}"]`);
+            if (!wrapper) return;
+            const rect = wrapper.getBoundingClientRect();
+            const vw = window.innerWidth || 1024;
+            const vh = window.innerHeight || 768;
+            const mw = box.offsetWidth || 280;
+            const mh = box.offsetHeight || 64;
+            if (this.verticalTabs && window.matchMedia?.("(min-width: 641px)").matches) {
+                box.style.left = `${Math.round(Math.min(vw - mw - 8, rect.right + 8))}px`;
+                box.style.top = `${Math.round(Math.max(8, Math.min(vh - mh - 8, rect.top)))}px`;
+            } else {
+                box.style.left = `${Math.round(Math.max(8, Math.min(vw - mw - 8, rect.left)))}px`;
+                box.style.top = `${Math.round(Math.min(vh - mh - 8, rect.bottom + 8))}px`;
+            }
+        }
+
+        private scheduleTabPreview(tabId: string): void {
+            if (this.tabPreviewTimer) clearTimeout(this.tabPreviewTimer);
+            this.tabPreviewTabId = tabId;
+            const box = this.querySelector<HTMLElement>("[data-tab-preview]");
+            if (box) box.hidden = true;
+            this.tabPreviewTimer = setTimeout(() => {
+                this.tabPreviewTimer = undefined;
+                this.showTabPreview(tabId);
+            }, 400);
+        }
+
         private openPageContextMenu(
             tab: BrowserTab,
             clientX: number,
@@ -1702,6 +1837,9 @@ export function defineBrowserWorkspace(): void {
                 event.preventDefault();
                 if (this.findOpen) this.stepFind(event.shiftKey ? -1 : 1);
                 else this.openFindBar();
+            } else if (mod && !event.shiftKey && key === "s" && this.active()?.iframe) {
+                event.preventDefault();
+                this.saveActivePage();
             } else if (mod && !event.shiftKey && key === "p" && this.active()?.iframe) {
                 event.preventDefault();
                 this.printActiveTab();
@@ -1744,18 +1882,10 @@ export function defineBrowserWorkspace(): void {
                 if (targetTab) this.select(targetTab.id);
             } else if (!inEditable && ((event.altKey && event.key === "ArrowLeft") || (event.metaKey && event.key === "["))) {
                 event.preventDefault();
-                const active = this.active();
-                try {
-                    if (active?.frame) active.frame.back();
-                    else active?.iframe?.contentWindow?.history.back();
-                } catch {}
+                this.traverseNav(this.active(), "back");
             } else if (!inEditable && ((event.altKey && event.key === "ArrowRight") || (event.metaKey && event.key === "]"))) {
                 event.preventDefault();
-                const active = this.active();
-                try {
-                    if (active?.frame) active.frame.forward();
-                    else active?.iframe?.contentWindow?.history.forward();
-                } catch {}
+                this.traverseNav(this.active(), "forward");
             } else if (event.key === "Escape") {
                 if (this.tabMenuTargetId) {
                     event.preventDefault();
@@ -1849,6 +1979,110 @@ export function defineBrowserWorkspace(): void {
             }, PROXY_FRAME_LOAD_TIMEOUT_MS);
         }
 
+        private navKey(url: string): string {
+            return url.split("#")[0];
+        }
+
+        private pushNav(tab: BrowserTab, url: string): void {
+            const key = this.navKey(url);
+            if (!key || key === "about:blank") return;
+            tab.navStack ??= [];
+            tab.navIndex ??= -1;
+            if (tab.navStack[tab.navIndex] === key) return;
+            tab.navStack.length = tab.navIndex + 1;
+            tab.navStack.push(key);
+            tab.navIndex = tab.navStack.length - 1;
+            while (tab.navStack.length > 50) {
+                tab.navStack.shift();
+                tab.navIndex--;
+            }
+        }
+
+        private reconcileNav(tab: BrowserTab, url: string): void {
+            const key = this.navKey(url);
+            if (!key || key === "about:blank") return;
+            if (!tab.navStack || tab.navIndex === undefined) {
+                this.pushNav(tab, url);
+                return;
+            }
+            if (tab.navStack[tab.navIndex] === key) return;
+            if (tab.navStack[tab.navIndex - 1] === key) {
+                tab.navIndex--;
+                return;
+            }
+            if (tab.navStack[tab.navIndex + 1] === key) {
+                tab.navIndex++;
+                return;
+            }
+            this.pushNav(tab, url);
+        }
+
+        private traverseNav(tab: BrowserTab | undefined, direction: "back" | "forward"): void {
+            if (!tab) return;
+            const tracked = !!tab.navStack && tab.navIndex !== undefined;
+            if (tracked) {
+                if (direction === "back" && tab.navIndex! <= 0) return;
+                if (direction === "forward" && tab.navIndex! >= tab.navStack!.length - 1) return;
+                tab.navIndex! += direction === "back" ? -1 : 1;
+            }
+            try {
+                if (tab.frame) tab.frame[direction]();
+                else tab.iframe?.contentWindow?.history[direction]();
+            } catch {
+                this.status("This page could not be navigated. Try entering its address again.");
+            }
+            if (this.active() === tab) this.syncToolbarNav();
+        }
+
+        private syncToolbarNav(): void {
+            const active = this.active();
+            const hasIframe = !!active?.iframe;
+            const stopping = !!active?.loading && !active?.blobUrl;
+            const tracked = !!active?.navStack && active.navIndex !== undefined;
+            const backDisabled = !hasIframe || (tracked && active!.navIndex! <= 0);
+            const forwardDisabled = !hasIframe || (tracked && active!.navIndex! >= active!.navStack!.length - 1);
+            for (const btn of Array.from(this.querySelectorAll<HTMLButtonElement>('[data-action="back"]'))) {
+                btn.disabled = backDisabled;
+            }
+            for (const btn of Array.from(this.querySelectorAll<HTMLButtonElement>('[data-action="forward"]'))) {
+                btn.disabled = forwardDisabled;
+            }
+            const jp = this.isJapanese();
+            const reloadLabel = jp ? "ページを再読み込み" : "Reload page";
+            const stopLabel = jp ? "読み込みを中止" : "Stop loading";
+            for (const btn of Array.from(this.querySelectorAll<HTMLButtonElement>('[data-action="reload"]'))) {
+                btn.disabled = !hasIframe;
+                const label = stopping ? stopLabel : reloadLabel;
+                btn.setAttribute("aria-label", label);
+                btn.title = label;
+                btn.classList.toggle("is-stopping", stopping);
+            }
+        }
+
+        private stopTab(tab = this.active()): void {
+            if (!tab?.loading || tab.blobUrl || !tab.iframe) return;
+            tab.attempt++;
+            this.clearProxyLoadTimeout(tab);
+            this.detachFrameLoadHandler(tab);
+            try { tab.iframe.src = "about:blank"; } catch {}
+            tab.loading = false;
+            tab.failed = false;
+            this.renderTabs();
+            this.syncLoadError();
+            this.syncToolbarNav();
+            if (this.active() === tab) {
+                this.status(this.isJapanese() ? "読み込みを中止しました。" : "Loading stopped.");
+            }
+            if (tab.extId !== undefined) {
+                this.broadcastTabsEvent({
+                    name: "updated",
+                    tabId: tab.extId,
+                    changeInfo: { status: "complete", url: tab.url, title: tab.title },
+                    tab: this.extensionTabInfo(tab, this.tabs.indexOf(tab)),
+                });
+            }
+        }
+
         private reloadTab(tab = this.active()): void {
             if (!tab?.iframe) return;
             if (tab.frame && tab.url) {
@@ -1857,17 +2091,39 @@ export function defineBrowserWorkspace(): void {
             }
             if (!tab.frame) {
                 const signal = this.events?.signal;
+                if (!signal) return;
+                this.detachFrameLoadHandler(tab);
+                const attempt = ++tab.attempt;
+                this.clearProxyLoadTimeout(tab);
                 tab.loading = true;
                 tab.failed = false;
                 this.renderTabs();
                 this.syncLoadError();
-                if (signal) this.armProxyLoadTimeout(tab, tab.attempt, signal);
+                this.syncToolbarNav();
+                const onReloadLoad: EventListener = () => {
+                    if (!this.current(signal) || !this.tabs.includes(tab) || tab.attempt !== attempt || tab.frame) return;
+                    try {
+                        const href = tab.iframe?.contentWindow?.location.href;
+                        if (!href || href === "about:blank" || new URL(href).origin !== window.location.origin) return;
+                    } catch { return; }
+                    this.clearProxyLoadTimeout(tab);
+                    tab.loading = false;
+                    tab.failed = false;
+                    this.syncLoadError();
+                    this.syncFrame(tab);
+                    this.renderTabs();
+                    this.syncToolbarNav();
+                };
+                tab.frameLoadHandler = onReloadLoad;
+                tab.iframe.addEventListener("load", onReloadLoad, { signal });
+                this.armProxyLoadTimeout(tab, attempt, signal);
                 try { tab.iframe.contentWindow?.location.reload(); } catch {
                     this.clearProxyLoadTimeout(tab);
                     tab.loading = false;
                     tab.failed = true;
                     this.renderTabs();
                     this.syncLoadError();
+                    this.syncToolbarNav();
                     this.status("This page could not be reloaded. Try entering its address again.");
                 }
                 return;
@@ -2194,6 +2450,23 @@ export function defineBrowserWorkspace(): void {
                 target.iframe.addEventListener("load", onProxyLoad, { signal });
                 target.url = url;
                 target.title = new URL(url).hostname;
+                // Per-host zoom: stored host zoom wins; a seeded tab zoom
+                // (duplicate/reopen) survives when nothing is stored;
+                // otherwise reset instead of carrying zoom across hosts.
+                const hostKey = this.hostZoomKey(url);
+                if (hostKey) {
+                    const zooms = await Promise.race([
+                        this.ensureHostZoom(),
+                        new Promise<null>((resolve) => { setTimeout(() => resolve(null), 600); }),
+                    ]);
+                    if (!current()) return;
+                    if (zooms) {
+                        const stored = zooms.get(hostKey);
+                        if (stored !== undefined) target.zoom = stored;
+                        else if (!target.zoomSeeded) target.zoom = undefined;
+                        target.zoomSeeded = false;
+                    }
+                }
                 if (target.extId !== undefined) {
                     this.broadcastTabsEvent({
                         name: "updated",
@@ -2212,6 +2485,7 @@ export function defineBrowserWorkspace(): void {
                 }
                 this.armProxyLoadTimeout(target, attempt, signal);
                 target.frame!.go(url);
+                this.pushNav(target, url);
                 if (target.extId !== undefined) {
                     try {
                         (this.extensionHost as any)?.broadcastWebNavigationEvent?.({
@@ -2776,6 +3050,7 @@ export function defineBrowserWorkspace(): void {
             this.armProxyLoadTimeout(target, internalAttempt, signal);
             try { sessionStorage.setItem("superfission-embed", "1"); } catch {}
             target.iframe.src = this.firstPartySrc(url);
+            this.pushNav(target, url);
             this.record(target);
             this.select(target.id);
         }
@@ -2797,6 +3072,7 @@ export function defineBrowserWorkspace(): void {
         private syncFrame(tab: BrowserTab): void {
             this.attachFrameKeyboard(tab);
             this.attachFrameContextMenu(tab);
+            if (this.active() === tab) this.syncToolbarNav();
             if (!tab.frame) {
                 if (!tab.iframe) return;
                 try {
@@ -2809,6 +3085,7 @@ export function defineBrowserWorkspace(): void {
                             const clean = parsed.href;
                             if (clean !== tab.url && (this.firstPartyInternal(clean) || this.ownAppUrl(clean))) {
                                 tab.url = clean;
+                                this.reconcileNav(tab, clean);
                                 tab.sfRoute = undefined;
                                 changed = true;
                                 if (this.active() === tab && document.activeElement !== this.element("[data-address]")) {
@@ -2856,6 +3133,11 @@ export function defineBrowserWorkspace(): void {
                     this.agentDescribes.clear();
                 }
                 tab.url = url;
+                if (changedUrl) {
+                    const hostKey = this.hostZoomKey(url);
+                    if (hostKey && this.hostZoom) tab.zoom = this.hostZoom.get(hostKey);
+                    this.reconcileNav(tab, url);
+                }
                 tab.title = title;
                 tab.iframe.title = `${title} — proxied web page`;
                 if (this.active() === tab && document.activeElement !== this.element("[data-address]")) {
@@ -5149,6 +5431,70 @@ export function defineBrowserWorkspace(): void {
             if (menuVal) menuVal.textContent = `${zoom}%`;
         }
 
+        private hostZoomKey(url: string): string | null {
+            const valid = webUrl(url);
+            if (!valid) return null;
+            try {
+                const parsed = new URL(valid);
+                if (parsed.origin === window.location.origin) return null;
+                return parsed.hostname.toLowerCase() || null;
+            } catch {
+                return null;
+            }
+        }
+
+        private ensureHostZoom(): Promise<Map<string, number>> {
+            if (this.hostZoom) return Promise.resolve(this.hostZoom);
+            if (this.hostZoomLoad) return this.hostZoomLoad;
+            const signal = this.events?.signal;
+            this.hostZoomLoad = (async () => {
+                const map = new Map<string, number>();
+                try {
+                    const raw = await defaultStore.getVal(HOST_ZOOM_KEY);
+                    if (raw) {
+                        const parsed = JSON.parse(raw) as { zooms?: unknown };
+                        if (parsed && typeof parsed === "object" && parsed.zooms && typeof parsed.zooms === "object") {
+                            for (const [host, value] of Object.entries(parsed.zooms as Record<string, unknown>)) {
+                                if (!host || host.length > 253 || typeof value !== "number" || !Number.isFinite(value)) continue;
+                                const clamped = Math.max(ZOOM_LEVELS[0], Math.min(ZOOM_LEVELS[ZOOM_LEVELS.length - 1], Math.round(value)));
+                                if (clamped !== 100) map.set(host.toLowerCase(), clamped);
+                            }
+                            while (map.size > MAX_HOST_ZOOM) {
+                                const oldest = map.keys().next().value;
+                                if (!oldest) break;
+                                map.delete(oldest);
+                            }
+                        }
+                    }
+                } catch {}
+                // A load that resolves after disconnect must not become state.
+                if (!signal || this.current(signal)) this.hostZoom = map;
+                return map;
+            })();
+            return this.hostZoomLoad;
+        }
+
+        private persistHostZoom(): void {
+            if (!this.hostZoom) return;
+            this.pendingHostZoom = JSON.stringify({ version: 1, zooms: Object.fromEntries(this.hostZoom) });
+            if (!this.persistingHostZoom) void this.flushHostZoom();
+        }
+
+        private async flushHostZoom(): Promise<void> {
+            this.persistingHostZoom = true;
+            try {
+                while (this.pendingHostZoom !== undefined) {
+                    const serialized = this.pendingHostZoom;
+                    this.pendingHostZoom = undefined;
+                    try {
+                        await defaultStore.setVal(HOST_ZOOM_KEY, serialized);
+                    } catch {}
+                }
+            } finally {
+                this.persistingHostZoom = false;
+            }
+        }
+
         private setTabZoom(tab: BrowserTab, percent: number): void {
             const clamped = Math.max(ZOOM_LEVELS[0], Math.min(ZOOM_LEVELS[ZOOM_LEVELS.length - 1], Math.round(percent)));
             tab.zoom = clamped;
@@ -5156,6 +5502,24 @@ export function defineBrowserWorkspace(): void {
             if (this.active() === tab) {
                 this.syncZoomIndicator(tab);
                 this.status(`Page zoom: ${clamped}%`);
+            }
+            const host = this.hostZoomKey(tab.url);
+            if (host) {
+                void this.ensureHostZoom().then((map) => {
+                    if (!this.isConnected) return;
+                    if (clamped === 100) {
+                        map.delete(host);
+                    } else {
+                        map.delete(host);
+                        map.set(host, clamped);
+                        while (map.size > MAX_HOST_ZOOM) {
+                            const oldest = map.keys().next().value;
+                            if (!oldest) break;
+                            map.delete(oldest);
+                        }
+                    }
+                    this.persistHostZoom();
+                });
             }
         }
 
@@ -5352,10 +5716,6 @@ export function defineBrowserWorkspace(): void {
             const list = this.querySelector<HTMLElement>("[data-omnibox-list]");
             if (!list) return;
             const q = rawInput.trim().toLocaleLowerCase();
-            if (!q) {
-                this.hideOmniboxSuggestions();
-                return;
-            }
             const items: OmniboxSuggestion[] = [];
             const seenValues = new Set<string>();
             const push = (item: OmniboxSuggestion) => {
@@ -5365,6 +5725,22 @@ export function defineBrowserWorkspace(): void {
                 seenValues.add(key);
                 items.push(item);
             };
+            if (!q) {
+                // Empty query (e.g. on focus): Chrome offers recents first —
+                // bookmarks, history, default sites, then internal pages.
+                for (const bm of this.data.bookmarks) {
+                    push({ kind: "bookmark", label: bm.title || bm.url, sub: bm.url, value: bm.url });
+                }
+                for (const h of this.data.history) {
+                    push({ kind: "history", label: h.title || h.url, sub: h.url, value: h.url });
+                }
+                for (const sc of DEFAULT_SHORTCUTS) {
+                    push({ kind: "shortcut", label: sc.title, sub: sc.url, value: sc.url });
+                }
+                for (const sf of SF_OMNIBOX_PAGES) {
+                    push({ kind: "sf", label: sf.title, sub: sf.value, value: sf.value });
+                }
+            } else {
             // 1. Matching open tabs (Chrome "Switch to tab")
             for (const t of this.tabs) {
                 if (t.id === this.activeId || !t.url) continue;
@@ -5396,6 +5772,7 @@ export function defineBrowserWorkspace(): void {
                 if (`${sc.title} ${sc.url}`.toLocaleLowerCase().includes(q)) {
                     push({ kind: "shortcut", label: sc.title, sub: sc.url, value: sc.url });
                 }
+            }
             }
 
             this.omniboxItems = items;
@@ -5455,10 +5832,21 @@ export function defineBrowserWorkspace(): void {
             input.focus();
         }
 
+        private highlightTabSearchSelection(): void {
+            for (const btn of Array.from(this.querySelectorAll<HTMLElement>("[data-tab-search-index]"))) {
+                const selected = Number(btn.dataset.tabSearchIndex) === this.tabSearchIndex;
+                btn.classList.toggle("is-selected", selected);
+                if (selected) {
+                    try { btn.scrollIntoView?.({ block: "nearest" }); } catch {}
+                }
+            }
+        }
+
         private closeTabSearch(): void {
             const box = this.querySelector<HTMLElement>("[data-tab-search]");
             if (box) box.hidden = true;
             this.tabSearchOpen = false;
+            this.tabSearchIndex = -1;
             this.querySelector<HTMLButtonElement>('[data-action="toggle-tab-search"]')?.setAttribute("aria-expanded", "false");
         }
 
@@ -5466,6 +5854,8 @@ export function defineBrowserWorkspace(): void {
             const list = this.querySelector<HTMLElement>("[data-tab-search-list]");
             if (!list) return;
             const q = (this.querySelector<HTMLInputElement>("[data-tab-search-input]")?.value ?? "").trim().toLocaleLowerCase();
+            this.tabSearchIndex = -1;
+            let rowIndex = 0;
             const frag = document.createDocumentFragment();
             const openMatches = this.tabs.filter((t) => !q || `${t.title} ${this.sfDisplay(t) ?? t.url} ${t.groupColor ?? ""}`.toLocaleLowerCase().includes(q));
             const openHead = document.createElement("p");
@@ -5478,6 +5868,7 @@ export function defineBrowserWorkspace(): void {
                 const btn = document.createElement("button");
                 btn.type = "button";
                 btn.dataset.action = "tab-search-select";
+                btn.dataset.tabSearchIndex = String(rowIndex++);
                 btn.dataset.id = t.id;
                 const labelWrap = document.createElement("div");
                 labelWrap.style.minWidth = "0";
@@ -5513,6 +5904,7 @@ export function defineBrowserWorkspace(): void {
                     const btn = document.createElement("button");
                     btn.type = "button";
                     btn.dataset.action = "tab-search-reopen";
+                    btn.dataset.tabSearchIndex = String(rowIndex++);
                     btn.dataset.index = String(origIdx);
                     const labelWrap = document.createElement("div");
                     labelWrap.style.minWidth = "0";
@@ -5586,6 +5978,44 @@ export function defineBrowserWorkspace(): void {
             if (box) box.hidden = true;
             this.siteInfoOpen = false;
             this.querySelector<HTMLElement>("[data-site-icon]")?.setAttribute("aria-expanded", "false");
+        }
+
+        private saveActivePage(): void {
+            const tab = this.active();
+            if (!tab?.iframe?.contentWindow) {
+                this.status("Open a webpage tab first to save it.");
+                return;
+            }
+            let html = "";
+            try {
+                html = tab.iframe.contentDocument?.documentElement?.outerHTML ?? "";
+            } catch {
+                this.status("Page source is not readable for this tab.");
+                return;
+            }
+            if (!html) {
+                this.status("Page source is not readable for this tab.");
+                return;
+            }
+            let host = "";
+            try { host = new URL(tab.url).hostname; } catch {}
+            const base = tab.title?.trim() || host || "page";
+            const filename = this.sanitizeDownloadName(`${base.replace(/\.(?:html?|xhtml)$/i, "")}.html`);
+            let objectUrl: string | undefined;
+            try {
+                if (typeof URL.createObjectURL !== "function") throw new Error("downloads unavailable");
+                objectUrl = URL.createObjectURL(new Blob([`<!doctype html>\n${html}`], { type: "text/html;charset=utf-8" }));
+                const link = document.createElement("a");
+                link.href = objectUrl;
+                link.download = filename;
+                link.click();
+                this.recordDownload(filename, tab.url || filename);
+                this.status(`Saving ${filename}.`);
+            } catch {
+                this.status("Could not save this page.");
+            } finally {
+                if (objectUrl) setTimeout(() => { try { URL.revokeObjectURL(objectUrl!); } catch {} }, 1000);
+            }
         }
 
         private printActiveTab(): void {
@@ -5950,11 +6380,7 @@ export function defineBrowserWorkspace(): void {
                 else if (action === "page-ctx-copy-selection" && ctx.selectionText) void this.copyTextToClipboard(ctx.selectionText, "Selected text");
                 else if (action === "page-ctx-reload" && ctxTab) this.reloadTab(ctxTab);
                 else if ((action === "page-ctx-back" || action === "page-ctx-forward") && ctxTab) {
-                    const direction = action === "page-ctx-back" ? "back" : "forward";
-                    try {
-                        if (ctxTab.frame) ctxTab.frame[direction]();
-                        else ctxTab.iframe?.contentWindow?.history[direction]();
-                    } catch { this.status("This page could not be navigated. Try entering its address again."); }
+                    this.traverseNav(ctxTab, action === "page-ctx-back" ? "back" : "forward");
                 }
                 return;
             }
@@ -5989,14 +6415,10 @@ export function defineBrowserWorkspace(): void {
                 this.closeTabById(target.dataset.id);
                 this.element<HTMLElement>('[role="tab"][aria-selected="true"]').focus();
             } else if (action === "reload") {
-                this.reloadTab(tab);
+                if (tab?.loading) this.stopTab(tab);
+                else this.reloadTab(tab);
             } else if (action === "back" || action === "forward") {
-                try {
-                    if (tab?.frame) tab.frame[action]();
-                    else if (tab?.iframe?.contentWindow) {
-                        tab.iframe.contentWindow.history[action]();
-                    }
-                } catch { this.status("This page could not be navigated. Try entering its address again."); }
+                this.traverseNav(tab, action);
             } else if (action === "retry-navigation") {
                 if (tab?.url) void this.navigate(this.sfDisplay(tab) ?? tab.url, tab, { skipOmnibox: true });
             } else if (action === "focus-address") this.element<HTMLInputElement>("[data-address]").focus();
@@ -6044,6 +6466,7 @@ export function defineBrowserWorkspace(): void {
             else if (action === "zoom-reset") {
                 if (tab) this.setTabZoom(tab, 100);
             } else if (action === "toggle-fullscreen") void this.toggleFullscreen();
+            else if (action === "save-page") this.saveActivePage();
             else if (action === "print-page") this.printActiveTab();
             else if (action === "view-source") this.viewPageSource();
             else if (action === "toggle-tab-search") this.toggleTabSearch();
