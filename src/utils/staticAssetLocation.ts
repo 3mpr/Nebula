@@ -17,7 +17,7 @@ export function staticAssetBase(pageUrl: string, standaloneBase?: string): URL {
 		)?.[0];
 		if (repositoryRoot) return new URL(repositoryRoot, page.origin);
 	}
-	return page.pathname.toLowerCase().endsWith('.svg')
+	return /\.(?:svg|svgz|xml|xhtml|xsl)(?:\.gz)?$/i.test(page.pathname)
 		? new URL('./', page)
 		: new URL('/', page.origin);
 }

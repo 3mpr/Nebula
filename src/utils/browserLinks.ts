@@ -162,7 +162,7 @@ export function initSuperfissionBrowserLinks(win: Window = window): void {
 		const localeMatch = /^(.*?\/)?(en_US|jp)(?:\/|$)/.exec(pathname);
 		const prefix = localeMatch?.[1] ?? '/';
 		const locale = localeMatch?.[2] ?? 'en_US';
-		const extMatch = /\/index\.(xml|svgz|svg|xhtml|xsl|html)$/i.exec(pathname);
+		const extMatch = /\/index\.(xml|svgz|svg\.gz|svg|xhtml|xsl|html)$/i.exec(pathname);
 		const suffix = extMatch ? `index.${extMatch[1]}` : '';
 		const url = `${prefix}${locale}/browser/${suffix}?url=${encodeURIComponent(dest)}`;
 		const navigate = injectedNavigate(win) ?? navigateCache.get(win);

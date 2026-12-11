@@ -2,6 +2,7 @@ export interface SavedPage {
     url: string;
     title: string;
     visitedAt: number;
+    folder?: string;
 }
 
 export interface BrowserData {
@@ -15,6 +16,43 @@ export interface BrowserData {
 export const MAX_TABS = 12;
 export const MAX_BOOKMARKS = 200;
 export const MAX_HISTORY = 500;
+export const BOOKMARKS_BAR_FOLDER = "Bookmarks bar";
+export const OTHER_BOOKMARKS_FOLDER = "Other bookmarks";
+export const MAX_BOOKMARK_FOLDER_LENGTH = 64;
+
+export function sanitizeBookmarkFolder(value: unknown): string | undefined {
+    if (typeof value !== "string") return undefined;
+    const cleaned = value
+        .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, MAX_BOOKMARK_FOLDER_LENGTH)
+        .trimEnd();
+    if (!cleaned) return undefined;
+    const lower = cleaned.toLocaleLowerCase();
+    if (lower === BOOKMARKS_BAR_FOLDER.toLocaleLowerCase()) return BOOKMARKS_BAR_FOLDER;
+    if (lower === OTHER_BOOKMARKS_FOLDER.toLocaleLowerCase()) return OTHER_BOOKMARKS_FOLDER;
+    return cleaned;
+}
+
+// Canonical rule: no folder field means the Bookmarks bar (legacy data).
+export function bookmarkFolder(page: SavedPage): string {
+    return sanitizeBookmarkFolder(page.folder) ?? BOOKMARKS_BAR_FOLDER;
+}
+
+export function bookmarkFolderNames(pages: SavedPage[]): string[] {
+    const names = [BOOKMARKS_BAR_FOLDER, OTHER_BOOKMARKS_FOLDER];
+    const seen = new Set(names.map((name) => name.toLocaleLowerCase()));
+    for (const page of pages) {
+        const folder = sanitizeBookmarkFolder(page.folder);
+        if (!folder) continue;
+        const key = folder.toLocaleLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        names.push(folder);
+    }
+    return names;
+}
 
 export function webUrl(value: unknown): string | null {
     if (typeof value !== "string" || value.length > 4096) return null;
@@ -50,7 +88,7 @@ export function resolveAddress(input: string, template: string): string {
     return result;
 }
 
-export function savedPages(value: unknown, limit: number): SavedPage[] {
+export function savedPages(value: unknown, limit: number, includeFolder = false): SavedPage[] {
     if (!Array.isArray(value)) return [];
     const seen = new Set<string>();
     const pages: SavedPage[] = [];
@@ -59,11 +97,13 @@ export function savedPages(value: unknown, limit: number): SavedPage[] {
         const url = webUrl(entry.url);
         if (!url || seen.has(url)) continue;
         seen.add(url);
+        const folder = includeFolder ? sanitizeBookmarkFolder(entry.folder) : undefined;
         pages.push({
             url,
             title: typeof entry.title === "string" ? entry.title.slice(0, 200) : new URL(url).hostname,
             visitedAt: typeof entry.visitedAt === "number" && Number.isFinite(entry.visitedAt)
                 ? Math.max(0, entry.visitedAt) : 0,
+            ...(folder && folder !== BOOKMARKS_BAR_FOLDER ? { folder } : {}),
         });
         if (pages.length >= limit) break;
     }
@@ -78,7 +118,7 @@ export function readBrowserData(raw: string | null): BrowserData {
         return {
             version: 1,
             saveVisits: value.saveVisits === true,
-            bookmarks: savedPages(value.bookmarks, MAX_BOOKMARKS),
+            bookmarks: savedPages(value.bookmarks, MAX_BOOKMARKS, true),
             history: value.saveVisits === true ? savedPages(value.history, MAX_HISTORY) : [],
             session: value.saveVisits === true ? savedPages(value.session, MAX_TABS) : [],
         };

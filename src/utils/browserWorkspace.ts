@@ -3,7 +3,9 @@ import { defaultStore } from "./storage";
 import { SearchEngines, SettingsVals } from "./values";
 import { ensureControllerWorkerRouteReady, waitForProxyController } from "./proxyContext-ready";
 import {
-    MAX_BOOKMARKS, MAX_HISTORY, MAX_TABS, readBrowserData, resolveAddress, savedPages, webUrl,
+    BOOKMARKS_BAR_FOLDER, MAX_BOOKMARKS, MAX_HISTORY, MAX_TABS, OTHER_BOOKMARKS_FOLDER,
+    bookmarkFolder, bookmarkFolderNames, readBrowserData, resolveAddress, sanitizeBookmarkFolder,
+    savedPages, webUrl,
     type BrowserData, type SavedPage,
 } from "./browserData";
 import { spaceGamesUrl } from "./space-origin";
@@ -35,6 +37,8 @@ interface BrowserTab {
     panelKind?: "ai" | "connection";
     attempt: number;
     faviconUrl?: string;
+    thumbnailUrl?: string;
+    thumbnailKey?: string;
     loading?: boolean;
     failed?: boolean;
     pinned?: boolean;
@@ -259,7 +263,7 @@ const REQUIRED_ELEMENTS = [
     "[data-restore]", "[data-library]", "[data-library-title]", "[data-filter]",
     "[data-save-visits]", "[data-import]", "[data-library-items]", "[data-stage]", "[data-empty]", "[data-load-error]",
     "[data-newtab-form]", "[data-newtab-address]", "[data-bookmarks-bar]", "[data-shortcuts]",
-    "[data-site-icon]",
+    "[data-site-icon]", "[data-bookmark-folder]", "[data-library-folder]",
 ];
 
 // Agent navigation refuses private/loopback/link-local and .local hosts so
@@ -304,6 +308,7 @@ export function defineBrowserWorkspace(): void {
         private tabSearchOpen = false;
         private tabSearchIndex = -1;
         private bookmarkPopUrl = "";
+        private libraryFolder = "";
         private tabPreviewTimer?: ReturnType<typeof setTimeout>;
         private tabPreviewTabId = "";
         private tabLongPressTimer?: ReturnType<typeof setTimeout>;
@@ -312,6 +317,7 @@ export function defineBrowserWorkspace(): void {
         private tabLongPressStart = { x: 0, y: 0 };
         private tabLongPressSuppressedTabId = "";
         private siteInfoOpen = false;
+        private mediaSessionsOpen = false;
         private events?: AbortController;
         private interval?: ReturnType<typeof setInterval>;
         private pendingPersist?: string;
@@ -337,6 +343,7 @@ export function defineBrowserWorkspace(): void {
         private faviconCache = new Map<string, string>();
         private faviconPending = new Map<string, Promise<string | null>>();
         private faviconFailed = new Set<string>();
+        private thumbnailPending = new Set<string>();
         private pageMenuTarget?: { tabId: string; linkUrl: string | null; imageUrl: string | null; linkProxyUrl: string | null; imageProxyUrl: string | null; downloadName?: string; selectionText?: string };
         private tabMenuTargetId = "";
         private draggingTabId = "";
@@ -403,6 +410,7 @@ export function defineBrowserWorkspace(): void {
             this.cancelTabLongPress(true);
             this.hideTabPreview();
             this.closeBookmarkPopover(false);
+            this.closeMediaSessions();
             this.closeFindBar();
             this.closeTabSearch();
             this.closeSiteInfo();
@@ -602,6 +610,21 @@ export function defineBrowserWorkspace(): void {
             this.querySelector<HTMLFormElement>("[data-bookmark-form]")?.addEventListener("submit", (event) => {
                 event.preventDefault();
                 this.saveBookmarkPopover();
+            }, { signal });
+            this.querySelector<HTMLSelectElement>("[data-bookmark-folder]")?.addEventListener("change", (event) => {
+                const select = event.target as HTMLSelectElement;
+                const newInput = this.querySelector<HTMLInputElement>("[data-bookmark-folder-new]");
+                if (newInput) {
+                    newInput.hidden = select.value !== "__new__";
+                    if (!newInput.hidden) {
+                        newInput.value = "";
+                        newInput.focus();
+                    }
+                }
+            }, { signal });
+            this.querySelector<HTMLSelectElement>("[data-library-folder]")?.addEventListener("change", (event) => {
+                this.libraryFolder = (event.target as HTMLSelectElement).value;
+                this.renderLibrary();
             }, { signal });
             const tabSearchInput = this.querySelector<HTMLInputElement>("[data-tab-search-input]");
             tabSearchInput?.addEventListener("input", () => this.renderTabSearch(), { signal });
@@ -807,6 +830,18 @@ export function defineBrowserWorkspace(): void {
                 this.element<HTMLInputElement>("[data-address]").focus();
             }, { signal });
             window.addEventListener("blur", () => { this.closeTabContextMenu(); this.closePageContextMenu(); this.hideTabPreview(); this.cancelTabLongPress(true); }, { signal });
+            // Fit the shell to the visual viewport so the on-screen keyboard
+            // (which interactive-widget=resizes-content does not cover on iOS)
+            // cannot bury the mobile bar / Lens sheet.
+            const visualViewport = window.visualViewport;
+            if (visualViewport) {
+                const fitToVisualViewport = () => {
+                    this.style.height = visualViewport.height > 0 ? `${Math.round(visualViewport.height)}px` : "";
+                };
+                fitToVisualViewport();
+                visualViewport.addEventListener("resize", fitToVisualViewport, { signal });
+                visualViewport.addEventListener("scroll", fitToVisualViewport, { signal });
+            }
             window.addEventListener("online", () => this.network(), { signal });
             window.addEventListener("offline", () => this.network(), { signal });
             this.network();
@@ -933,10 +968,13 @@ export function defineBrowserWorkspace(): void {
             this.hideTabPreview();
             const previousId = this.activeId;
             if (previousId && previousId !== id) {
+                const leaving = this.tabs.find((tab) => tab.id === previousId);
+                if (leaving) void this.captureTabThumbnail(leaving, { force: true });
                 if (this.lensActive) this.cancelLens();
                 if (this.findOpen) this.closeFindBar();
                 this.closePageContextMenu();
                 if (this.siteInfoOpen) this.closeSiteInfo();
+                if (this.mediaSessionsOpen) this.closeMediaSessions();
                 this.closeBookmarkPopover(false);
                 this.hideOmniboxSuggestions();
             }
@@ -951,6 +989,7 @@ export function defineBrowserWorkspace(): void {
                 if (tab.iframe) tab.iframe.hidden = tab !== active;
                 if (tab.panel) tab.panel.hidden = tab !== active;
             }
+            if (active) void this.captureTabThumbnail(active);
             if (active?.panelKind === "ai") {
                 this.setLensDocked(false);
                 if (active.panel) active.panel.hidden = false;
@@ -1087,6 +1126,7 @@ export function defineBrowserWorkspace(): void {
             if (!restored && focusInTabs) {
                 focusTarget('[role="tab"][aria-selected="true"]');
             }
+            if (this.mediaSessionsOpen) this.renderMediaSessions();
             this.syncToolbarNav();
             const previewBox = this.querySelector<HTMLElement>("[data-tab-preview]");
             if (this.tabPreviewTabId && previewBox && !previewBox.hidden) {
@@ -1259,7 +1299,7 @@ export function defineBrowserWorkspace(): void {
 
         private renderSavedPages(): void {
             const bar = document.createDocumentFragment();
-            for (const page of this.data.bookmarks.slice(0, 6)) {
+            for (const page of this.data.bookmarks.filter((item) => bookmarkFolder(item) === BOOKMARKS_BAR_FOLDER).slice(0, 6)) {
                 const button = document.createElement("button");
                 button.type = "button";
                 button.dataset.action = "open-bookmark";
@@ -1518,6 +1558,7 @@ export function defineBrowserWorkspace(): void {
             tab.muted = !tab.muted;
             if (tab.muted) tab.audible = false;
             this.applyTabMute(tab);
+            if (!tab.muted) this.syncTabAudible(tab);
             this.renderTabs();
             if (tab.extId !== undefined) {
                 this.broadcastTabsEvent({
@@ -1777,6 +1818,16 @@ export function defineBrowserWorkspace(): void {
             else if (tab.audible) parts.push(jp ? "音声再生中" : "Playing sound");
             if (tab.groupColor) parts.push(tab.groupColor[0].toUpperCase() + tab.groupColor.slice(1));
             if (metaEl) metaEl.textContent = parts.join(" · ");
+            const thumbEl = box.querySelector<HTMLImageElement>("[data-tab-preview-thumb]");
+            if (thumbEl) {
+                if (tab.thumbnailUrl) {
+                    thumbEl.src = tab.thumbnailUrl;
+                    thumbEl.hidden = false;
+                } else {
+                    thumbEl.hidden = true;
+                    thumbEl.removeAttribute("src");
+                }
+            }
             box.hidden = false;
             this.tabPreviewTabId = tabId;
             const wrapper = this.querySelector<HTMLElement>(`[data-tabs] .workspace-tab[data-id="${tabId}"]`);
@@ -1792,6 +1843,73 @@ export function defineBrowserWorkspace(): void {
             } else {
                 box.style.left = `${Math.round(Math.max(8, Math.min(vw - mw - 8, rect.left)))}px`;
                 box.style.top = `${Math.round(Math.min(vh - mh - 8, rect.bottom + 8))}px`;
+            }
+        }
+
+        private async downscaleThumbnail(dataUrl: string): Promise<string> {
+            try {
+                const probe = document.createElement("canvas");
+                if (!probe.getContext?.("2d") || typeof Image === "undefined") return dataUrl;
+                const img = await new Promise<HTMLImageElement | null>((resolve) => {
+                    const image = new Image();
+                    const timer = setTimeout(() => resolve(null), 250);
+                    image.onload = () => { clearTimeout(timer); resolve(image); };
+                    image.onerror = () => { clearTimeout(timer); resolve(null); };
+                    image.src = dataUrl;
+                });
+                if (!img?.naturalWidth) return dataUrl;
+                const scale = Math.min(1, 320 / img.naturalWidth);
+                if (scale >= 1) return dataUrl;
+                const canvas = document.createElement("canvas");
+                canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+                canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+                const ctx = canvas.getContext("2d");
+                if (!ctx) return dataUrl;
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                return canvas.toDataURL("image/jpeg", 0.78) || dataUrl;
+            } catch {
+                return dataUrl;
+            }
+        }
+
+        private async captureTabThumbnail(tab: BrowserTab, opts?: { force?: boolean }): Promise<void> {
+            const signal = this.events?.signal;
+            if (!signal || !this.current(signal) || !this.tabs.includes(tab)) return;
+            if (typeof captureLensSelection !== "function") return;
+            if (!tab.iframe || tab.panelKind || tab.discarded || tab.loading || tab.failed) return;
+            if (this.active() !== tab || tab.iframe.hidden) return;
+            const stage = this.element("[data-stage]");
+            if (!stage) return;
+            const sBox = stage.getBoundingClientRect();
+            const iBox = tab.iframe.getBoundingClientRect();
+            if (iBox.width < 48 || iBox.height < 48 || sBox.width < 48 || sBox.height < 48) return;
+            const key = `${tab.attempt}:${tab.url}`;
+            if (!opts?.force && tab.thumbnailKey === key && tab.thumbnailUrl) return;
+            const flight = `${tab.id}:${key}`;
+            if (this.thumbnailPending.has(flight)) return;
+            this.thumbnailPending.add(flight);
+            const attempt = tab.attempt;
+            const url = tab.url;
+            try {
+                const capture = await captureLensSelection(tab.iframe, stage, {
+                    x: iBox.left - sBox.left,
+                    y: iBox.top - sBox.top,
+                    width: iBox.width,
+                    height: iBox.height,
+                }, { pageTitle: tab.title, pageUrl: tab.url });
+                if (!capture?.dataUrl) return;
+                const thumb = await this.downscaleThumbnail(capture.dataUrl);
+                if (!this.current(signal) || !this.tabs.includes(tab) || tab.attempt !== attempt || tab.url !== url) {
+                    if (this.active() === tab && !tab.loading) void this.captureTabThumbnail(tab);
+                    return;
+                }
+                tab.thumbnailUrl = thumb;
+                tab.thumbnailKey = key;
+                if (this.tabPreviewTabId === tab.id) this.showTabPreview(tab.id);
+            } catch {
+                // Thumbnails are best-effort; the text preview remains.
+            } finally {
+                this.thumbnailPending.delete(flight);
             }
         }
 
@@ -2036,6 +2154,9 @@ export function defineBrowserWorkspace(): void {
                 } else if (this.siteInfoOpen) {
                     event.preventDefault();
                     this.closeSiteInfo();
+                } else if (this.mediaSessionsOpen) {
+                    event.preventDefault();
+                    this.closeMediaSessions();
                 } else if (this.bookmarkPopUrl) {
                     event.preventDefault();
                     this.closeBookmarkPopover(true);
@@ -2198,11 +2319,17 @@ export function defineBrowserWorkspace(): void {
             for (const btn of Array.from(this.querySelectorAll<HTMLButtonElement>('[data-action="reader"]'))) {
                 btn.hidden = !showReader;
             }
+            const showMedia = this.tabs.some((tab) => tab.audible);
+            for (const btn of Array.from(this.querySelectorAll<HTMLElement>("[data-media-btn]"))) {
+                btn.hidden = !showMedia && !this.mediaSessionsOpen;
+            }
         }
 
         private stopTab(tab = this.active()): void {
             if (!tab?.loading || tab.blobUrl || !tab.iframe) return;
             tab.attempt++;
+            tab.thumbnailUrl = undefined;
+            tab.thumbnailKey = undefined;
             this.clearProxyLoadTimeout(tab);
             this.detachFrameLoadHandler(tab);
             try { tab.iframe.src = "about:blank"; } catch {}
@@ -2252,6 +2379,7 @@ export function defineBrowserWorkspace(): void {
                     tab.failed = false;
                     this.syncLoadError();
                     this.syncFrame(tab);
+                    void this.captureTabThumbnail(tab);
                     this.renderTabs();
                     this.syncToolbarNav();
                 };
@@ -2290,7 +2418,11 @@ export function defineBrowserWorkspace(): void {
         }
 
         private async runtime(): Promise<Controller> {
-            const controller = await waitForProxyController(window, 10_000) as Controller;
+            // Cold start: the Loader may legitimately take up to ~30s probing
+            // Wisp endpoints before the controller exists; don't fail typed
+            // navigations during that window at the warm-path 10s budget.
+            const controllerWaitMs = typeof performance !== "undefined" && performance.now() < 30_000 ? 30_000 : 10_000;
+            const controller = await waitForProxyController(window, controllerWaitMs) as Controller;
             let timer: ReturnType<typeof setTimeout> | undefined;
             try {
                 await Promise.race([
@@ -2378,6 +2510,8 @@ export function defineBrowserWorkspace(): void {
             if (!target || !signal || !this.current(signal) || !this.tabs.includes(target)) return;
             const attempt = ++target.attempt;
             target.discarded = false;
+            target.thumbnailUrl = undefined;
+            target.thumbnailKey = undefined;
             this.clearProxyLoadTimeout(target);
             this.detachFrameLoadHandler(target);
             const current = () => this.current(signal) && target.attempt === attempt && this.tabs.includes(target);
@@ -2562,6 +2696,7 @@ export function defineBrowserWorkspace(): void {
                     if (target.zoom && target.zoom !== 100) this.applyTabZoom(target);
                     this.applyExtensionContentScripts(target);
                     this.ensureTabFavicon(target, true);
+                    void this.captureTabThumbnail(target);
                     if (target.extId !== undefined && target.url) {
                         try {
                             (this.extensionHost as any)?.broadcastWebNavigationEvent?.({
@@ -3035,6 +3170,8 @@ export function defineBrowserWorkspace(): void {
                 if (!target) return;
             }
             target.attempt++;
+            target.thumbnailUrl = undefined;
+            target.thumbnailKey = undefined;
             this.clearProxyLoadTimeout(target);
             const title = (routeKey !== null ? SF_TITLES[routeKey] : undefined) ?? "Superfission";
             url = normalizedUrl;
@@ -3184,6 +3321,7 @@ export function defineBrowserWorkspace(): void {
                 target.failed = false;
                 this.syncLoadError();
                 this.syncFrame(target);
+                void this.captureTabThumbnail(target);
                 try { target.iframe?.contentWindow?.postMessage({ type: "superfission-embed" }, window.location.origin); } catch {}
                 if (this.active() === target) this.status("Page loaded. Use the address bar or saved pages to continue.");
             };
@@ -3228,6 +3366,9 @@ export function defineBrowserWorkspace(): void {
                             if (clean !== tab.url && (this.firstPartyInternal(clean) || this.ownAppUrl(clean))) {
                                 tab.url = clean;
                                 this.reconcileNav(tab, clean);
+                                tab.thumbnailUrl = undefined;
+                                tab.thumbnailKey = undefined;
+                                if (this.active() === tab) void this.captureTabThumbnail(tab);
                                 tab.sfRoute = undefined;
                                 changed = true;
                                 if (this.active() === tab && document.activeElement !== this.element("[data-address]")) {
@@ -3279,6 +3420,8 @@ export function defineBrowserWorkspace(): void {
                     const hostKey = this.hostZoomKey(url);
                     if (hostKey && this.hostZoom) tab.zoom = this.hostZoom.get(hostKey);
                     this.reconcileNav(tab, url);
+                    tab.thumbnailUrl = undefined;
+                    tab.thumbnailKey = undefined;
                 }
                 tab.readerAvailable = this.readerHeuristic(tab.iframe.contentDocument);
                 tab.title = title;
@@ -3300,6 +3443,7 @@ export function defineBrowserWorkspace(): void {
                 if (changedUrl) {
                     this.record(tab);
                     this.applyExtensionContentScripts(tab);
+                    if (this.active() === tab) void this.captureTabThumbnail(tab);
                 } else this.persist();
             } catch {
                 // Cross-origin/error pages are not readable; keep the last verified address.
@@ -5294,7 +5438,11 @@ export function defineBrowserWorkspace(): void {
                         : "Use HD screen crop for pixel capture, or type a question";
             }
             this.positionLensActions(rect);
-            this.querySelector<HTMLInputElement>("[data-lens-prompt]")?.focus();
+            // On touch devices autofocus would raise the keyboard over the
+            // bottom sheet; let the user tap the prompt when they want it.
+            if (!window.matchMedia?.("(pointer: coarse)").matches) {
+                this.querySelector<HTMLInputElement>("[data-lens-prompt]")?.focus();
+            }
             this.status("Lens selection ready. Ask a question or pick a quick action.");
         }
 
@@ -5569,6 +5717,7 @@ export function defineBrowserWorkspace(): void {
             const entry = this.data.bookmarks.find((page) => page.url === url);
             if (!box || !entry) return;
             this.closeSiteInfo();
+            this.closeMediaSessions();
             this.closeTabSearch();
             this.bookmarkPopUrl = url;
             const jp = this.isJapanese();
@@ -5576,6 +5725,31 @@ export function defineBrowserWorkspace(): void {
             if (titleEl) titleEl.textContent = jp ? (added ? "ブックマークを追加しました" : "ブックマークを編集") : (added ? "Bookmark added" : "Edit bookmark");
             const input = box.querySelector<HTMLInputElement>("[data-bookmark-name]");
             if (input) input.value = entry.title;
+            const folderLabel = box.querySelector<HTMLElement>("[data-bookmark-folder-label]");
+            if (folderLabel) folderLabel.textContent = jp ? "フォルダ" : "Folder";
+            const folderSelect = box.querySelector<HTMLSelectElement>("[data-bookmark-folder]");
+            if (folderSelect) {
+                const options = document.createDocumentFragment();
+                for (const folder of bookmarkFolderNames(this.data.bookmarks)) {
+                    const option = document.createElement("option");
+                    option.value = folder;
+                    option.textContent = this.bookmarkFolderLabel(folder);
+                    options.append(option);
+                }
+                const sentinel = document.createElement("option");
+                sentinel.value = "__new__";
+                sentinel.textContent = jp ? "新しいフォルダ…" : "New folder…";
+                options.append(sentinel);
+                folderSelect.replaceChildren(options);
+                folderSelect.value = bookmarkFolder(entry);
+            }
+            const newFolderInput = box.querySelector<HTMLInputElement>("[data-bookmark-folder-new]");
+            if (newFolderInput) {
+                newFolderInput.hidden = true;
+                newFolderInput.value = "";
+                newFolderInput.placeholder = jp ? "新しいフォルダ名" : "New folder name";
+                newFolderInput.setAttribute("aria-label", jp ? "新しいフォルダ名" : "New folder name");
+            }
             box.hidden = false;
             const anchor = this.querySelector<HTMLElement>('[data-action="bookmark"]')?.getBoundingClientRect();
             if (anchor && anchor.width > 0) {
@@ -5585,6 +5759,13 @@ export function defineBrowserWorkspace(): void {
             }
             input?.focus();
             try { input?.select(); } catch {}
+        }
+
+        private bookmarkFolderLabel(folder: string): string {
+            if (!this.isJapanese()) return folder;
+            if (folder === BOOKMARKS_BAR_FOLDER) return "ブックマーク バー";
+            if (folder === OTHER_BOOKMARKS_FOLDER) return "その他のブックマーク";
+            return folder;
         }
 
         private closeBookmarkPopover(returnFocus = true): void {
@@ -5607,6 +5788,19 @@ export function defineBrowserWorkspace(): void {
             const input = this.querySelector<HTMLInputElement>("[data-bookmark-name]");
             const name = input?.value.trim() ?? "";
             if (name) entry.title = name;
+            const newFolderInput = this.querySelector<HTMLInputElement>("[data-bookmark-folder-new]");
+            const folderSelect = this.querySelector<HTMLSelectElement>("[data-bookmark-folder]");
+            let folder: string;
+            if (newFolderInput && !newFolderInput.hidden) {
+                const created = sanitizeBookmarkFolder(newFolderInput.value);
+                folder = created
+                    ? (bookmarkFolderNames(this.data.bookmarks).find((item) => item.toLocaleLowerCase() === created.toLocaleLowerCase()) ?? created)
+                    : bookmarkFolder(entry);
+            } else {
+                folder = sanitizeBookmarkFolder(folderSelect?.value) ?? BOOKMARKS_BAR_FOLDER;
+            }
+            if (folder === BOOKMARKS_BAR_FOLDER) delete entry.folder;
+            else entry.folder = folder;
             this.persist();
             this.updateBookmark();
             this.renderSavedPages();
@@ -6040,6 +6234,7 @@ export function defineBrowserWorkspace(): void {
             const input = this.querySelector<HTMLInputElement>("[data-tab-search-input]");
             if (!box || !input) return;
             this.closeSiteInfo();
+            this.closeMediaSessions();
             this.closeTabContextMenu();
             box.hidden = false;
             this.tabSearchOpen = true;
@@ -6147,6 +6342,7 @@ export function defineBrowserWorkspace(): void {
             const box = this.querySelector<HTMLElement>("[data-site-info]");
             if (!box) return;
             this.closeTabSearch();
+            this.closeMediaSessions();
             this.closeTabContextMenu();
             const tab = this.active();
             const sf = tab ? this.sfDisplay(tab) : null;
@@ -6195,6 +6391,94 @@ export function defineBrowserWorkspace(): void {
             if (box) box.hidden = true;
             this.siteInfoOpen = false;
             this.querySelector<HTMLElement>("[data-site-icon]")?.setAttribute("aria-expanded", "false");
+        }
+
+        private toggleMediaSessions(): void {
+            if (this.mediaSessionsOpen) this.closeMediaSessions();
+            else this.openMediaSessions();
+        }
+
+        private openMediaSessions(): void {
+            const box = this.querySelector<HTMLElement>("[data-media-sessions]");
+            if (!box) return;
+            if (!this.tabs.some((tab) => tab.audible)) return;
+            this.closeSiteInfo();
+            this.closeTabSearch();
+            this.closeBookmarkPopover(false);
+            this.closeTabContextMenu();
+            this.mediaSessionsOpen = true;
+            this.renderMediaSessions();
+            if (!this.mediaSessionsOpen) return;
+            box.hidden = false;
+            const anchor = this.querySelector<HTMLElement>("[data-media-btn]")?.getBoundingClientRect();
+            if (anchor && anchor.width > 0) {
+                const width = box.offsetWidth || 320;
+                box.style.right = "auto";
+                box.style.left = `${Math.max(8, Math.min((window.innerWidth || 1024) - width - 8, Math.round(anchor.right - width)))}px`;
+                box.style.top = `${Math.round(anchor.bottom + 8)}px`;
+            }
+            this.querySelector<HTMLElement>("[data-media-btn]")?.setAttribute("aria-expanded", "true");
+        }
+
+        private closeMediaSessions(): void {
+            const box = this.querySelector<HTMLElement>("[data-media-sessions]");
+            if (box) box.hidden = true;
+            this.mediaSessionsOpen = false;
+            this.querySelector<HTMLElement>("[data-media-btn]")?.setAttribute("aria-expanded", "false");
+        }
+
+        private renderMediaSessions(): void {
+            const box = this.querySelector<HTMLElement>("[data-media-sessions]");
+            const list = box?.querySelector<HTMLElement>("[data-media-list]");
+            if (!box || !list) return;
+            const jp = this.isJapanese();
+            const titleEl = box.querySelector<HTMLElement>("[data-media-title]");
+            if (titleEl) titleEl.textContent = jp ? "再生中のメディア" : "Playing media";
+            box.setAttribute("aria-label", jp ? "再生中のメディア" : "Playing media");
+            const rows = this.tabs.filter((tab) => tab.audible || tab.muted);
+            if (!rows.length) {
+                this.closeMediaSessions();
+                return;
+            }
+            const activeEl = document.activeElement as HTMLElement | null;
+            const focusedAction = activeEl && box.contains(activeEl) ? activeEl.dataset?.action : undefined;
+            const focusedId = focusedAction ? activeEl?.dataset.id : undefined;
+            const frag = document.createDocumentFragment();
+            for (const tab of rows) {
+                const row = document.createElement("div");
+                row.className = "workspace-media-row";
+                row.setAttribute("role", "listitem");
+                let host = tab.url;
+                try { host = new URL(tab.url).hostname || tab.url; } catch {}
+                const select = document.createElement("button");
+                select.type = "button";
+                select.dataset.action = "media-select";
+                select.dataset.id = tab.id;
+                select.setAttribute("aria-label", tab.title);
+                const name = document.createElement("span");
+                name.className = "workspace-media-row-title";
+                name.textContent = tab.title;
+                const sub = document.createElement("small");
+                sub.className = "workspace-media-row-host";
+                sub.textContent = this.sfDisplay(tab) ?? (host || tab.title || "New tab");
+                select.append(name, sub);
+                const mute = document.createElement("button");
+                mute.type = "button";
+                mute.dataset.action = "media-toggle-mute";
+                mute.dataset.id = tab.id;
+                const label = tab.muted
+                    ? (jp ? `${tab.title} のミュートを解除` : `Unmute ${tab.title}`)
+                    : (jp ? `${tab.title} をミュート` : `Mute ${tab.title}`);
+                mute.setAttribute("aria-label", label);
+                mute.title = label;
+                mute.textContent = tab.muted ? (jp ? "ミュート解除" : "Unmute") : (jp ? "ミュート" : "Mute");
+                row.append(select, mute);
+                frag.append(row);
+            }
+            list.replaceChildren(frag);
+            if (focusedAction && focusedId) {
+                try { list.querySelector<HTMLElement>(`[data-action="${focusedAction}"][data-id="${focusedId}"]`)?.focus({ preventScroll: true }); } catch {}
+            }
         }
 
         private saveActivePage(): void {
@@ -6419,6 +6703,7 @@ export function defineBrowserWorkspace(): void {
 
         private showLibrary(kind: "bookmarks" | "history" | "downloads"): void {
             this.library = kind;
+            this.libraryFolder = "";
             this.element("[data-library]").hidden = false;
             this.element<HTMLInputElement>("[data-filter]").value = "";
             this.renderLibrary();
@@ -6451,6 +6736,26 @@ export function defineBrowserWorkspace(): void {
                 btn.setAttribute("aria-selected", String(btn.dataset.libraryTab === this.library));
             }
             const query = this.element<HTMLInputElement>("[data-filter]").value.trim().toLocaleLowerCase();
+            const folderSelect = this.querySelector<HTMLSelectElement>("[data-library-folder]");
+            if (folderSelect) {
+                const jp = this.isJapanese();
+                const names = bookmarkFolderNames(this.data.bookmarks);
+                if (!this.libraryFolder || !names.includes(this.libraryFolder)) this.libraryFolder = "";
+                const options = document.createDocumentFragment();
+                const all = document.createElement("option");
+                all.value = "";
+                all.textContent = jp ? "すべてのフォルダ" : "All folders";
+                options.append(all);
+                for (const folder of names) {
+                    const option = document.createElement("option");
+                    option.value = folder;
+                    option.textContent = this.bookmarkFolderLabel(folder);
+                    options.append(option);
+                }
+                folderSelect.replaceChildren(options);
+                folderSelect.value = this.libraryFolder;
+                folderSelect.hidden = this.library !== "bookmarks";
+            }
             const root = this.element("[data-library-items]");
             const focusInList = root.contains(document.activeElement);
             const fragment = document.createDocumentFragment();
@@ -6490,7 +6795,10 @@ export function defineBrowserWorkspace(): void {
                 }
                 return;
             }
-            const pages = query ? this.data[this.library].filter((page) => `${page.title} ${page.url}`.toLocaleLowerCase().includes(query)) : this.data[this.library];
+            let pages = query ? this.data[this.library].filter((page) => `${page.title} ${page.url}`.toLocaleLowerCase().includes(query)) : this.data[this.library];
+            if (this.library === "bookmarks" && this.libraryFolder) {
+                pages = pages.filter((page) => bookmarkFolder(page) === this.libraryFolder);
+            }
             if (!pages.length) {
                 const empty = document.createElement("li");
                 empty.textContent = query ? "No matching saved pages." : this.library === "history" && !this.data.saveVisits ? "History saving is off." : "No saved pages yet.";
@@ -6533,9 +6841,9 @@ export function defineBrowserWorkspace(): void {
                 const value = JSON.parse(await file.text());
                 if (!this.current(signal)) return;
                 if (!value || value.version !== 1 || !Array.isArray(value.bookmarks)) throw new Error("This is not a supported Superfission bookmark export.");
-                const imported = savedPages(value.bookmarks, MAX_BOOKMARKS);
+                const imported = savedPages(value.bookmarks, MAX_BOOKMARKS, true);
                 if (!imported.length) throw new Error("No valid HTTP(S) bookmarks were found in this file.");
-                this.data.bookmarks = savedPages([...this.data.bookmarks, ...imported], MAX_BOOKMARKS);
+                this.data.bookmarks = savedPages([...this.data.bookmarks, ...imported], MAX_BOOKMARKS, true);
                 this.persist();
                 this.updateBookmark();
                 this.renderSavedPages();
@@ -6549,7 +6857,7 @@ export function defineBrowserWorkspace(): void {
         }
 
         private exportBookmarks(): void {
-            const blob = new Blob([JSON.stringify({ version: 1, bookmarks: this.data.bookmarks }, null, 2)], { type: "application/json" });
+            const blob = new Blob([JSON.stringify({ version: 1, bookmarks: this.data.bookmarks.map((page) => ({ ...page, folder: bookmarkFolder(page) })) }, null, 2)], { type: "application/json" });
             const url = URL.createObjectURL(blob);
             const link = document.createElement("a");
             link.href = url;
@@ -6644,6 +6952,7 @@ export function defineBrowserWorkspace(): void {
             if (this.pageMenuTarget && !rawTarget.closest("[data-page-menu]")) this.closePageContextMenu();
             if (this.tabSearchOpen && !rawTarget.closest('[data-tab-search], [data-action="toggle-tab-search"]')) this.closeTabSearch();
             if (this.siteInfoOpen && !rawTarget.closest('[data-site-info], [data-action="toggle-site-info"]')) this.closeSiteInfo();
+            if (this.mediaSessionsOpen && !rawTarget.closest('[data-media-sessions], [data-action="toggle-media-sessions"]')) this.closeMediaSessions();
             if (this.bookmarkPopUrl && !rawTarget.closest('[data-bookmark-pop], [data-action="bookmark"]')) this.closeBookmarkPopover(false);
             if (!target || !this.contains(target)) return;
             const menu = target.closest<HTMLDetailsElement>(".workspace-menu");
@@ -6800,6 +7109,13 @@ export function defineBrowserWorkspace(): void {
                     if (created) void this.navigate(entry.url, created);
                 }
                 this.closeTabSearch();
+            } else if (action === "toggle-media-sessions") this.toggleMediaSessions();
+            else if (action === "close-media-sessions") this.closeMediaSessions();
+            else if (action === "media-select" && target.dataset.id) {
+                this.closeMediaSessions();
+                this.select(target.dataset.id);
+            } else if (action === "media-toggle-mute" && target.dataset.id) {
+                this.toggleMuteTab(target.dataset.id);
             } else if (action === "toggle-site-info") this.toggleSiteInfo();
             else if (action === "close-site-info") this.closeSiteInfo();
             else if (action === "site-copy-url") {

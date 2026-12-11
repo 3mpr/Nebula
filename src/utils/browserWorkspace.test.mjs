@@ -95,9 +95,9 @@ async function fixture(initial = null, options = {}) {
         "astro:env/client": { SPACE_ORIGIN: "" },
         "./browserData": {
             ...browserData,
-            savedPages(value, limit) {
+            savedPages(value, limit, includeFolder) {
                 state.pageNormalizationCandidates += Array.isArray(value) ? value.length : 0;
-                return browserData.savedPages(value, limit);
+                return browserData.savedPages(value, limit, includeFolder);
             },
         },
     };
@@ -1089,6 +1089,136 @@ test("reader mode button appears on article pages and opens a clean reader tab",
         assert.match(app.query("[data-address]").value, /^reader:https:\/\/alpha\.example\/story/);
         assert.ok([...app.root.querySelectorAll("iframe")].some((f) => f.getAttribute("src") === "blob:reader-test"));
         assert.equal(app.query('[data-action="reader"]').hidden, true, "reader button hides inside the reader tab");
+    } finally { app.close(); }
+});
+
+test("bookmark folders: bar shows only bar bookmarks, popover creates folders, library filters", async () => {
+    const bookmarks = [
+        { url: "https://bar1.example/", title: "Bar One", visitedAt: 1 },
+        { url: "https://work1.example/", title: "Work One", visitedAt: 1, folder: "Work" },
+        { url: "https://bar2.example/", title: "Bar Two", visitedAt: 1 },
+        { url: "https://other1.example/", title: "Other One", visitedAt: 1, folder: "Other bookmarks" },
+    ];
+    const app = await fixture(JSON.stringify({ version: 1, bookmarks }));
+    try {
+        assert.deepEqual(
+            [...app.root.querySelectorAll('[data-action="open-bookmark"]')].map((b) => b.dataset.url),
+            ["https://bar1.example/", "https://bar2.example/"],
+            "bookmarks bar excludes non-bar folders",
+        );
+        // Move Bar Two into a new folder via the popover.
+        await app.go("https://bar2.example/");
+        await app.click("bookmark");
+        const folderSelect = app.query("[data-bookmark-folder]");
+        folderSelect.value = "__new__";
+        folderSelect.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+        const newInput = app.query("[data-bookmark-folder-new]");
+        assert.equal(newInput.hidden, false);
+        newInput.value = "  Research\t2026 ";
+        app.query("[data-bookmark-form]").dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+        await settle();
+        const persisted = JSON.parse(app.state.raw).bookmarks.find((b) => b.url === "https://bar2.example/");
+        assert.equal(persisted.folder, "Research 2026");
+        assert.deepEqual(
+            [...app.root.querySelectorAll('[data-action="open-bookmark"]')].map((b) => b.dataset.url),
+            ["https://bar1.example/"],
+        );
+        // Library folder filter.
+        await app.go("sf://bookmarks");
+        const librarySelect = app.query("[data-library-folder]");
+        assert.equal(librarySelect.hidden, false);
+        assert.match(librarySelect.textContent, /Research 2026/);
+        assert.equal(app.query("[data-library-items]").children.length, 4);
+        librarySelect.value = "Work";
+        librarySelect.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+        await settle();
+        assert.equal(app.query("[data-library-items]").children.length, 1);
+        assert.match(app.query("[data-library-items]").textContent, /Work One/);
+    } finally { app.close(); }
+});
+
+test("tab hover preview shows a captured thumbnail after load", async () => {
+    const calls = [];
+    const app = await fixture(null, {
+        captureLensSelection: async (iframe, stage, rect, meta) => {
+            calls.push({ rect, meta });
+            return {
+                dataUrl: "data:image/jpeg;base64,THUMB",
+                extractedText: "",
+                imageAlts: [],
+                pageTitle: meta.pageTitle,
+                pageUrl: meta.pageUrl,
+                captureMode: "dom-canvas",
+            };
+        },
+    });
+    try {
+        await app.go("https://alpha.example/article");
+        const iframe = app.query("iframe");
+        const rect = { x: 0, y: 0, width: 1280, height: 800, left: 0, top: 0, right: 1280, bottom: 800, toJSON: () => ({}) };
+        app.query("[data-stage]").getBoundingClientRect = () => rect;
+        iframe.getBoundingClientRect = () => rect;
+        const prefix = app.state.frames[app.state.frames.length - 1].prefix;
+        Object.defineProperty(iframe, "contentWindow", {
+            configurable: true,
+            value: {
+                location: {
+                    origin: "https://nebula.example",
+                    pathname: `${prefix}${encodeURIComponent("https://alpha.example/article")}`,
+                    href: `https://nebula.example${prefix}${encodeURIComponent("https://alpha.example/article")}`,
+                },
+            },
+        });
+        Object.defineProperty(iframe, "contentDocument", {
+            configurable: true,
+            value: { title: "Alpha", body: { textContent: "alpha" }, querySelectorAll: () => [] },
+        });
+        iframe.dispatchEvent(new app.window.Event("load"));
+        await settle();
+        await settle();
+        assert.equal(calls.length, 1, "thumbnail captured once on load");
+        assert.deepEqual({ ...calls[0].rect }, { x: 0, y: 0, width: 1280, height: 800 });
+        const tabBtn = app.query('[role="tab"]');
+        tabBtn.dispatchEvent(new app.window.MouseEvent("pointerover", { bubbles: true, clientX: 10, clientY: 10 }));
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const thumb = app.query("[data-tab-preview-thumb]");
+        assert.equal(thumb.hidden, false);
+        assert.equal(thumb.getAttribute("src"), "data:image/jpeg;base64,THUMB");
+    } finally { app.close(); }
+});
+
+test("media button lists audible tabs; muting retains the row and unmuting restores it", async () => {
+    const app = await fixture();
+    try {
+        assert.equal(app.query("[data-media-btn]").hidden, true);
+        await app.go("https://alpha.example/watch");
+        const iframe = app.query("iframe");
+        const fakeMedia = { paused: false, muted: false, volume: 1 };
+        Object.defineProperty(iframe, "contentDocument", {
+            configurable: true,
+            value: {
+                title: "Alpha",
+                body: { textContent: "watch" },
+                documentElement: {},
+                querySelectorAll: (selector) => selector.includes("audio") ? [fakeMedia] : [],
+            },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 1900));
+        await settle();
+        assert.equal(app.query("[data-media-btn]").hidden, false, "media button appears for audible tabs");
+        await app.click("toggle-media-sessions");
+        assert.equal(app.query("[data-media-sessions]").hidden, false);
+        assert.equal(app.root.querySelectorAll(".workspace-media-row").length, 1);
+        assert.match(app.query("[data-media-list]").textContent, /alpha\.example/);
+        await app.click("media-toggle-mute");
+        assert.equal(fakeMedia.muted, true);
+        assert.equal(app.query("[data-media-sessions]").hidden, false, "muted row is retained in place");
+        assert.match(app.query("[data-media-list]").textContent, /Unmute/);
+        await app.click("media-toggle-mute");
+        assert.equal(fakeMedia.muted, false);
+        assert.match(app.query("[data-media-list]").textContent, /Mute/);
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        assert.equal(app.query("[data-media-sessions]").hidden, true, "Escape closes the media popover");
     } finally { app.close(); }
 });
 
