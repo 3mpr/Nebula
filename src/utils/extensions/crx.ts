@@ -1,5 +1,6 @@
 /**
- * CRX2/CRX3 container parsing: extracts the embedded ZIP archive.
+ * CRX2/CRX3 container parsing and plain ZIP extraction: extracts the
+ * extension package's ZIP archive (Firefox XPIs are plain zips).
  *
  * - CRX3: magic "Cr24", version 3 (u32LE), header length (u32LE, length of
  *   the header protobuf that follows), then that many header bytes, then ZIP.
@@ -41,6 +42,15 @@ export interface CrxEntry {
 }
 
 export type InflateFn = (data: Uint8Array) => Promise<Uint8Array>;
+
+export type ExtensionPackageKind = "crx" | "zip";
+
+export interface UnzipArchiveOptions {
+    inflate?: InflateFn;
+    maxEntries?: number;
+    maxEntryBytes?: number;
+    maxTotalBytes?: number;
+}
 
 const DEFAULT_MAX_ENTRIES = 10_000;
 const DEFAULT_MAX_ENTRY_BYTES = 256 * 1024 * 1024;
@@ -139,6 +149,28 @@ export function parseCrxHeader(bytes: Uint8Array): {
         return { version, zipOffset, headerLength: zipOffset };
     }
     throw new CrxError("invalid-crx", `unsupported CRX version ${version}`);
+}
+
+export function detectExtensionPackageKind(bytes: Uint8Array): ExtensionPackageKind | null {
+    try {
+        if (!(bytes instanceof Uint8Array) || bytes.length < 4) {
+            return null;
+        }
+        if (bytes[0] === 0x43 && bytes[1] === 0x72 && bytes[2] === 0x32 && bytes[3] === 0x34) {
+            return "crx";
+        }
+        if (
+            bytes[0] === 0x50 && // P
+            bytes[1] === 0x4b && // K
+            ((bytes[2] === 0x03 && bytes[3] === 0x04) || // local file header
+                (bytes[2] === 0x05 && bytes[3] === 0x06)) // empty zip (EOCD only)
+        ) {
+            return "zip";
+        }
+        return null;
+    } catch {
+        return null;
+    }
 }
 
 /** Minimal structural shapes so this file needs no DOM stream typings. */
@@ -267,23 +299,15 @@ function findEocd(zip: Uint8Array, view: DataView): number {
     throw new CrxError("invalid-crx", "zip end of central directory not found");
 }
 
-async function unzipCrxInner(
-    bytes: Uint8Array,
-    opts?: {
-        inflate?: InflateFn;
-        maxEntries?: number;
-        maxEntryBytes?: number;
-        maxTotalBytes?: number;
-    }
+async function unzipZipCore(
+    zip: Uint8Array,
+    opts?: UnzipArchiveOptions
 ): Promise<CrxEntry[]> {
-    assertBytes(bytes, "crx data");
     const inflate = opts?.inflate ?? defaultInflate;
     const maxEntries = opts?.maxEntries ?? DEFAULT_MAX_ENTRIES;
     const maxEntryBytes = opts?.maxEntryBytes ?? DEFAULT_MAX_ENTRY_BYTES;
     const maxTotalBytes = opts?.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
 
-    const { zipOffset } = parseCrxHeader(bytes);
-    const zip = bytes.subarray(zipOffset);
     const view = viewOf(zip);
 
     const eocdPos = findEocd(zip, view);
@@ -481,6 +505,29 @@ async function unzipCrxInner(
     return entries;
 }
 
+export async function unzipZipArchive(
+    bytes: Uint8Array,
+    opts?: {
+        inflate?: InflateFn;
+        maxEntries?: number;
+        maxEntryBytes?: number;
+        maxTotalBytes?: number;
+    }
+): Promise<CrxEntry[]> {
+    try {
+        assertBytes(bytes, "zip data");
+        return await unzipZipCore(bytes, opts);
+    } catch (error) {
+        if (error instanceof CrxError) {
+            throw error;
+        }
+        if (error instanceof RangeError) {
+            throw new CrxError("invalid-crx", `invalid zip data: ${errorMessage(error)}`);
+        }
+        throw error;
+    }
+}
+
 export async function unzipCrx(
     bytes: Uint8Array,
     opts?: {
@@ -491,7 +538,9 @@ export async function unzipCrx(
     }
 ): Promise<CrxEntry[]> {
     try {
-        return await unzipCrxInner(bytes, opts);
+        assertBytes(bytes, "crx data");
+        const { zipOffset } = parseCrxHeader(bytes);
+        return await unzipZipCore(bytes.subarray(zipOffset), opts);
     } catch (error) {
         if (error instanceof CrxError) {
             throw error;
@@ -501,4 +550,26 @@ export async function unzipCrx(
         }
         throw error;
     }
+}
+
+export async function unzipExtensionPackage(
+    bytes: Uint8Array,
+    opts?: {
+        inflate?: InflateFn;
+        maxEntries?: number;
+        maxEntryBytes?: number;
+        maxTotalBytes?: number;
+    }
+): Promise<CrxEntry[]> {
+    const kind = detectExtensionPackageKind(bytes);
+    if (kind === "crx") {
+        return unzipCrx(bytes, opts);
+    }
+    if (kind === "zip") {
+        return unzipZipArchive(bytes, opts);
+    }
+    throw new CrxError(
+        "invalid-crx",
+        "invalid extension package: unrecognized kind, expected CRX (Cr24) or ZIP (PK) archive"
+    );
 }

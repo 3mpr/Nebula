@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 
-const { CrxError, defaultInflate, parseCrxHeader, unzipCrx } = await import("./crx.ts");
+const {
+    CrxError,
+    defaultInflate,
+    detectExtensionPackageKind,
+    parseCrxHeader,
+    unzipCrx,
+    unzipExtensionPackage,
+    unzipZipArchive
+} = await import("./crx.ts");
 
 const encoder = new TextEncoder();
 
@@ -371,4 +379,117 @@ test("defaultInflate uses DecompressionStream when available, else unsupported-z
         const compressed = Uint8Array.from(deflateRawSync(textBytes("streamed inflate body")));
         assert.deepEqual(await defaultInflate(compressed), textBytes("streamed inflate body"));
     }
+});
+
+test("plain zip stored+deflate round-trip via unzipZipArchive", async () => {
+    const body = `plain deflate: ${"xyz789 ".repeat(40)}`;
+    const zip = makeZip([
+        { name: "manifest.json", data: '{"name":"plain"}' },
+        { name: "lib/big.txt", data: body, method: 8 },
+        { name: "icons/icon.png", data: new Uint8Array([0, 1, 2, 250, 255]) }
+    ]);
+
+    const entries = await unzipZipArchive(zip, { inflate: nodeInflate });
+    assert.deepEqual(
+        entries.map((entry) => entry.name),
+        ["manifest.json", "lib/big.txt", "icons/icon.png"]
+    );
+    assert.deepEqual(entries[0].data, textBytes('{"name":"plain"}'));
+    assert.deepEqual(entries[1].data, textBytes(body));
+    assert.deepEqual(entries[2].data, new Uint8Array([0, 1, 2, 250, 255]));
+});
+
+test("plain zip stored+deflate round-trip via unzipExtensionPackage", async () => {
+    const body = `dispatched deflate: ${"qwe456 ".repeat(30)}`;
+    const zip = makeZip([
+        { name: "hello.txt", data: "hello plain zip" },
+        { name: "lib/big.txt", data: body, method: 8 }
+    ]);
+
+    const entries = await unzipExtensionPackage(zip, { inflate: nodeInflate });
+    assert.deepEqual(
+        entries.map((entry) => entry.name),
+        ["hello.txt", "lib/big.txt"]
+    );
+    assert.deepEqual(entries[0].data, textBytes("hello plain zip"));
+    assert.deepEqual(entries[1].data, textBytes(body));
+});
+
+test("detectExtensionPackageKind identifies crx, zip, empty zip, and garbage", () => {
+    const zip = makeZip([{ name: "a.txt", data: "a" }]);
+    const emptyZip = makeZip([]);
+
+    assert.equal(detectExtensionPackageKind(zip), "zip");
+    assert.equal(detectExtensionPackageKind(wrapCrx(zip, 3)), "crx");
+    assert.equal(detectExtensionPackageKind(wrapCrx(zip, 2)), "crx");
+
+    // Empty zip is EOCD only: PK\x05\x06 ...
+    assert.deepEqual(Array.from(emptyZip.subarray(0, 4)), [0x50, 0x4b, 0x05, 0x06]);
+    assert.equal(detectExtensionPackageKind(emptyZip), "zip");
+
+    assert.equal(detectExtensionPackageKind(textBytes("NOPEnot a package at all")), null);
+    assert.equal(detectExtensionPackageKind(new Uint8Array(0)), null);
+    assert.equal(detectExtensionPackageKind(new Uint8Array([0x50, 0x4b])), null);
+    assert.equal(detectExtensionPackageKind(new Uint8Array([0x50, 0x4b, 0x03])), null);
+    assert.doesNotThrow(() => detectExtensionPackageKind(null));
+    assert.equal(detectExtensionPackageKind(null), null);
+    assert.equal(detectExtensionPackageKind(undefined), null);
+});
+
+test("empty zip (EOCD only) yields no entries via zip and dispatch paths", async () => {
+    const emptyZip = makeZip([]);
+    assert.deepEqual(Array.from(emptyZip.subarray(0, 4)), [0x50, 0x4b, 0x05, 0x06]);
+    assert.deepEqual(await unzipZipArchive(emptyZip), []);
+    assert.deepEqual(await unzipExtensionPackage(emptyZip), []);
+});
+
+test("traversal entry in plain zip is rejected", async () => {
+    const zip = makeZip([{ name: "../evil.txt", data: "x" }]);
+    await assertCrxRejects(unzipZipArchive(zip), "invalid-crx", /unsafe entry path/);
+    await assertCrxRejects(unzipExtensionPackage(zip), "invalid-crx", /unsafe entry path/);
+
+    const nested = makeZip([{ name: "a/../../evil.txt", data: "x" }]);
+    await assertCrxRejects(unzipZipArchive(nested), "invalid-crx", /unsafe entry path/);
+});
+
+test("CRX-wrapped archives still work via unzipExtensionPackage", async () => {
+    const body = `crx dispatch deflate: ${"crx123 ".repeat(30)}`;
+    const zip = makeZip([
+        { name: "manifest.json", data: '{"name":"demo"}' },
+        { name: "lib/big.txt", data: body, method: 8 }
+    ]);
+
+    for (const version of [3, 2]) {
+        const crx = wrapCrx(zip, version);
+        assert.equal(detectExtensionPackageKind(crx), "crx");
+        const entries = await unzipExtensionPackage(crx, { inflate: nodeInflate });
+        assert.deepEqual(
+            entries.map((entry) => entry.name),
+            ["manifest.json", "lib/big.txt"]
+        );
+        assert.deepEqual(entries[0].data, textBytes('{"name":"demo"}'));
+        assert.deepEqual(entries[1].data, textBytes(body));
+    }
+});
+
+test("unzipExtensionPackage rejects unknown kinds with invalid-crx", async () => {
+    await assertCrxRejects(
+        unzipExtensionPackage(textBytes("garbage garbage garbage")),
+        "invalid-crx"
+    );
+    await assertCrxRejects(unzipExtensionPackage(new Uint8Array(0)), "invalid-crx");
+});
+
+test("plain zip caps are enforced like CRX", async () => {
+    const zip = makeZip([
+        { name: "one.txt", data: "123456" },
+        { name: "two.txt", data: "123456" }
+    ]);
+    await assertCrxRejects(unzipZipArchive(zip, { maxEntries: 1 }), "too-many-entries");
+    await assertCrxRejects(unzipZipArchive(zip, { maxEntryBytes: 4 }), "entry-too-large");
+    await assertCrxRejects(unzipZipArchive(zip, { maxTotalBytes: 10 }), "entry-too-large");
+    await assertCrxRejects(
+        unzipExtensionPackage(zip, { maxEntries: 1 }),
+        "too-many-entries"
+    );
 });

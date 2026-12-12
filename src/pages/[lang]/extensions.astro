@@ -100,9 +100,9 @@ const lang = getLangFromUrl(Astro.url);
         aria-labelledby="extensions-cws-title"
         class="sf-panel mt-6 w-full p-4 sm:p-5"
       >
-        <h2 id="extensions-cws-title" class="text-xl font-semibold tracking-tight">Install from Chrome Web Store</h2>
+        <h2 id="extensions-cws-title" class="text-xl font-semibold tracking-tight">Install from Chrome, Edge, or Firefox add-on stores</h2>
         <p class="mt-2 text-sm leading-6 text-text-color/80">
-          Paste a Chrome Web Store link or a 32-character extension ID. Superfission downloads the CRX package (through this server when available, otherwise directly from Google) and installs it under its store ID; reinstalling updates the extension in place and preserves its enabled state.
+          Paste a Chrome Web Store or Edge Add-ons link, a Firefox Add-ons (AMO) link, or an extension ID/slug. Superfission downloads the CRX/XPI package (through this server when available, otherwise directly from the store) and installs it under its store identity — Firefox extensions keep their Gecko ID, and Firefox MV3 extensions using `background.scripts` are normalized to the MV2 background-page path. Reinstalling updates in place and preserves enabled state.
         </p>
         <form id="extensions-cws-form" class="mt-4 flex flex-wrap items-center gap-3">
           <label class="sr-only" for="extensions-cws-input">Chrome Web Store URL or extension ID</label>
@@ -113,7 +113,7 @@ const lang = getLangFromUrl(Astro.url);
             autocomplete="off"
             autocapitalize="off"
             spellcheck="false"
-            placeholder="https://chromewebstore.google.com/detail/… or extension ID"
+            placeholder="Store link (Chrome / Edge / Firefox) or extension ID/slug"
             class="min-h-[3rem] min-w-[16rem] flex-1 rounded-xl border border-input-border-color bg-input px-4 text-text-color"
           />
           <button
@@ -170,7 +170,7 @@ const lang = getLangFromUrl(Astro.url);
   import { ExtensionError } from "../../utils/extensions/errors";
   import type { ExtensionErrorCode } from "../../utils/extensions/errors";
   import { resolveExtensionIcon, fallbackExtensionIcon } from "../../utils/extensions/icons";
-  import { installExtensionFromChromeWebStore } from "../../utils/extensions/chromeWebStore";
+  import { installExtensionFromStore } from "../../utils/extensions/extensionStores";
   import { loadExtensionCatalogs } from "../../utils/extensions/locales";
   import { deriveExtensionIdFromKey, manifestWarnings, parseExtensionManifest } from "../../utils/extensions/manifest";
   import * as permissionsModule from "../../utils/extensions/permissions";
@@ -1036,7 +1036,7 @@ const lang = getLangFromUrl(Astro.url);
       if (cwsSubmit) cwsSubmit.disabled = true;
       if (cwsStatus) cwsStatus.textContent = "Downloading from the Chrome Web Store…";
       try {
-        const result = await installExtensionFromChromeWebStore(value);
+        const result = await installExtensionFromStore(value);
         const verb = result.updated ? "Updated" : "Installed";
         const shownWarnings = result.warnings.slice(0, 3).map((w) => sanitizeDisplayText(w)).filter(Boolean);
         const warningText = shownWarnings.length
