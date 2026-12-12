@@ -37,6 +37,7 @@ import * as devtools from '../src/utils/features/devtools.ts';
 import * as mediaCapture from '../src/utils/extensions/mediaCapture.ts';
 import * as nativeMessaging from '../src/utils/extensions/nativeMessaging.ts';
 import * as partitionedCookies from '../src/utils/extensions/partitionedCookies.ts';
+import * as streamingMedia from '../src/utils/siteCompat/streamingMedia.ts';
 import { nebulaScrub } from './scrub.ts';
 import { emitStaticRouteFormats, STATIC_FORMATS } from './staticFormats.ts';
 import { buildLocalizedStaticSvg, emitLocalizedRouteSvgs, rehostStaticHtmlFiles } from './svgHost.ts';
@@ -236,7 +237,8 @@ async function startWorkspace(xml, route) {
 		'./features/devtools': devtools,
 		'./extensions/mediaCapture': mediaCapture,
 		'./extensions/nativeMessaging': nativeMessaging,
-		'./extensions/partitionedCookies': partitionedCookies
+		'./extensions/partitionedCookies': partitionedCookies,
+		'./siteCompat/streamingMedia': streamingMedia
 	};
 	const context = dom.getInternalVMContext();
 	context.Error = Error;

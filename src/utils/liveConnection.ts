@@ -1,4 +1,5 @@
 import type { ProxyTransport } from '@mercuryworkshop/proxy-transports';
+import { wrapTransportWithFallback } from './transportFallback';
 import { defaultStore } from './storage';
 import { SettingsVals, genWispServer, preferredWispServer, resolveWispServer, WispServers } from './values';
 
@@ -132,7 +133,17 @@ export async function applyLiveProxyConnection(win: Window = window): Promise<Li
 	if (generation !== applyGeneration) {
 		return { applied: false, transportType, wispChoice, wispUrl };
 	}
-	const transport: ProxyTransport = new Transport({ wisp: wispUrl });
+	const primary: ProxyTransport = new Transport({ wisp: wispUrl });
+	// Retry TLS/connect-class failures (e.g. curl code 35 against Google
+	// hosts) through the other transport, lazily created over the same
+	// Wisp endpoint; the wrapper learns a per-host preference.
+	const transport: ProxyTransport = wrapTransportWithFallback(primary, async () => {
+		const { default: Other } =
+			transportType === 'epoxy'
+				? await import('@mercuryworkshop/libcurl-transport')
+				: await import('@mercuryworkshop/epoxy-transport');
+		return new Other({ wisp: wispUrl }) as ProxyTransport;
+	});
 
 	let applied = false;
 	const hostWin = win as unknown as {

@@ -52,6 +52,9 @@ function harness(selection = 'libcurl') {
         SettingsVals: { proxy: { wispServer: 'wisp', transport: { key: 'transport' } } },
         resolveWispServer: key => { calls.push(`endpoint ${key}`); return endpoint.promise; },
         loadTransport: type => { calls.push(`import ${type}`); return module.promise; },
+        // Identity stub: startup must still import only the selected
+        // transport; the fallback endpoint is created lazily on failure.
+        wrapTransportWithFallback: primary => primary,
         loadProxyScripts: () => { calls.push('scripts'); return scripts.promise; },
     });
     return { worker, scripts, endpoint, module, calls, Transport, result };

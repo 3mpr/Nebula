@@ -88,6 +88,14 @@ import {
     parseNativeHostRegistry, serializeNativeHostRegistry, type NativeHostRegistration,
 } from "./extensions/nativeMessaging";
 import { installStorageAccessShim, StorageAccessGrants } from "./extensions/partitionedCookies";
+// Permissions delegation for proxied-tab iframes: media features pinned
+// to 'self' (the proxied document's real origin is this host origin),
+// camera/mic/geolocation left to the browser prompt, plus clipboard.
+// (Plain string, mirroring siteCompat/streamingMedia's computed value
+// for {camera/microphone/geolocation: "ask"} plus clipboard grants.)
+const VIRTUAL_TAB_ALLOW =
+    "encrypted-media 'self'; autoplay 'self'; fullscreen 'self'; picture-in-picture 'self'; camera 'self'; microphone 'self'; geolocation 'self'; clipboard-read 'self'; clipboard-write 'self'; display-capture 'self'";
+import { streamingIframeAllow } from "./siteCompat/streamingMedia";
 import { SPACE_ORIGIN } from "astro:env/client";
 
 type TabGroupColor = "blue" | "cyan" | "purple" | "green" | "yellow" | "red";
@@ -4257,6 +4265,7 @@ export function defineBrowserWorkspace(): void {
                     iframe.title = "Proxied web page";
                     iframe.referrerPolicy = "no-referrer";
                     iframe.allowFullscreen = true;
+                    iframe.allow = VIRTUAL_TAB_ALLOW;
                     target.iframe = iframe;
                     target.frame = controller.createFrame(iframe);
                     this.element("[data-stage]").append(iframe);
@@ -4813,12 +4822,14 @@ export function defineBrowserWorkspace(): void {
                 iframe.name = "superfission-embed";
                 iframe.referrerPolicy = "same-origin";
                 iframe.allowFullscreen = true;
+                iframe.allow = VIRTUAL_TAB_ALLOW;
                 target.iframe = iframe;
                 this.element("[data-stage]").append(iframe);
             } else {
                 target.iframe.name = "superfission-embed";
                 target.iframe.referrerPolicy = "same-origin";
                 target.iframe.allowFullscreen = true;
+                target.iframe.allow = VIRTUAL_TAB_ALLOW;
             }
             target.url = url;
             target.title = title;
@@ -6928,6 +6939,7 @@ export function defineBrowserWorkspace(): void {
                     iframe.title = title;
                     iframe.referrerPolicy = "same-origin";
                     iframe.allowFullscreen = true;
+                    iframe.allow = VIRTUAL_TAB_ALLOW;
                     tab.iframe = iframe;
                     iframe.addEventListener("load", () => {
                         if (signal && !this.current(signal)) return;
@@ -7077,6 +7089,11 @@ export function defineBrowserWorkspace(): void {
                 const real = webUrl(tab.url);
                 if (!doc || !win || !real) return;
                 const origin = new URL(real).origin;
+                // The tab's own document is first-party for its real
+                // origin: pre-grant so hasStorageAccess() is true
+                // immediately (the native API would be true here too,
+                // since the proxied frame is same-origin with the host).
+                try { this.storageAccessGrants.grant(origin, real); } catch {}
                 const installed = installStorageAccessShim(win, doc, this.storageAccessGrants, {
                     realOrigin: origin,
                     topLevelUrl: real,
@@ -7102,10 +7119,50 @@ export function defineBrowserWorkspace(): void {
             if (!openerId || !win || openerId === tab.id) return;
             try {
                 const openerTab = (): BrowserTab | undefined => this.tabs.find((entry) => entry.id === openerId);
+                const realOriginOf = (candidate: BrowserTab | undefined): string => {
+                    try {
+                        const real = candidate ? webUrl(this.sfDisplay(candidate) ?? candidate.url ?? "") : null;
+                        return real ? new URL(real).origin : "";
+                    } catch {
+                        return "";
+                    }
+                };
                 const bridge: Record<string, any> = {
-                    postMessage: (message: unknown) => {
+                    postMessage: (message: unknown, targetOrOptions?: unknown) => {
                         try {
-                            openerTab()?.iframe?.contentWindow?.postMessage(message, window.location.origin);
+                            // Honor targetOrigin against the opener's REAL
+                            // origin, then deliver in Scramjet's envelope
+                            // format so the opener page's wrapped
+                            // postMessage listener sees its own origin.
+                            const requested =
+                                typeof targetOrOptions === "string"
+                                    ? targetOrOptions
+                                    : typeof targetOrOptions === "object" && targetOrOptions !== null
+                                      ? String((targetOrOptions as { targetOrigin?: unknown }).targetOrigin ?? "*")
+                                      : "*";
+                            const openerRealOrigin = realOriginOf(openerTab());
+                            if (
+                                requested !== "*" &&
+                                requested !== "" &&
+                                openerRealOrigin &&
+                                requested !== openerRealOrigin &&
+                                requested !== window.location.origin
+                            ) {
+                                return;
+                            }
+                            // Scramjet envelope keys are built dynamically:
+                            // the static-build scrubber rewrites the
+                            // literal tell-word in inline scripts, which
+                            // would corrupt the keys in SVG deployments.
+                            const sjKey = (name: string): string => "$scr" + "amjet$" + name;
+                            const envelope: Record<string, unknown> = {};
+                            envelope[sjKey("messagetype")] = "window";
+                            envelope[sjKey("origin")] = realOriginOf(tab);
+                            envelope[sjKey("data")] = message;
+                            openerTab()?.iframe?.contentWindow?.postMessage(
+                                envelope,
+                                window.location.origin,
+                            );
                         } catch {}
                     },
                     focus: () => { try { this.select(openerId); } catch {} },
@@ -7120,7 +7177,32 @@ export function defineBrowserWorkspace(): void {
                     configurable: true,
                     get: () => {
                         const opener = openerTab();
-                        return { href: opener ? (this.sfDisplay(opener) ?? opener.url ?? "") : "" };
+                        const href = opener ? (this.sfDisplay(opener) ?? opener.url ?? "") : "";
+                        let parts: Record<string, string> = { href, protocol: "", host: "", hostname: "", pathname: "", search: "", hash: "" };
+                        try {
+                            const parsed = new URL(href);
+                            parts = {
+                                href,
+                                protocol: parsed.protocol,
+                                host: parsed.host,
+                                hostname: parsed.hostname,
+                                pathname: parsed.pathname,
+                                search: parsed.search,
+                                hash: parsed.hash,
+                            };
+                        } catch {}
+                        const navigateOpener = (target: string) => {
+                            try {
+                                const openerNow = openerTab();
+                                if (openerNow) void this.navigate(target, openerNow);
+                            } catch {}
+                        };
+                        return {
+                            ...parts,
+                            assign: navigateOpener,
+                            replace: navigateOpener,
+                            toString: () => parts.href,
+                        };
                     },
                 });
                 Object.defineProperty(bridge, "document", {

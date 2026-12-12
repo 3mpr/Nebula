@@ -610,19 +610,22 @@ function sfBlockedResponse() {
 }
 
 function sfRedirectResponse(event, url) {
+	// Returns a 307 Response, or null to fall through to the plain route.
+	// Only GET/HEAD may be redirected here: a synthetic 307 on a POST
+	// would re-issue the request through the proxy with the body lost
+	// or replayed incorrectly, and chrome-extension:// targets cannot
+	// be served by this worker at all.
 	try {
+		const method = String(event.request?.method || 'GET').toUpperCase();
+		if (method !== 'GET' && method !== 'HEAD') return null;
 		if (
 			typeof url !== 'string' ||
 			!(url.startsWith('https://') || url.startsWith('http://'))
 		) {
-			// chrome-extension:// targets cannot be served by this worker.
-			return new Response('', {
-				status: 404,
-				headers: { 'cache-control': 'no-store' }
-			});
+			return null;
 		}
 		const prefix = SF_DNR.framePrefixOf(event.request.url);
-		if (!prefix) return sfBlockedResponse();
+		if (!prefix) return null;
 		return new Response(null, {
 			status: 307,
 			headers: {
@@ -631,7 +634,7 @@ function sfRedirectResponse(event, url) {
 			}
 		});
 	} catch {
-		return sfBlockedResponse();
+		return null;
 	}
 }
 
@@ -678,10 +681,25 @@ async function sfInterceptedRoute(event) {
 		const initiator = req.referrer
 			? (SF_DNR.decodeProxiedUrl(req.referrer) ?? req.referrer)
 			: '';
-		const resourceType = SF_DNR.resourceTypeFromDestination(
+		let resourceType = SF_DNR.resourceTypeFromDestination(
 			req.destination,
 			req.mode
 		);
+		if (resourceType === 'xmlhttprequest') {
+			// MSE segment fetches arrive with an empty destination;
+			// media hosts should classify as media for DNR rules.
+			try {
+				const mediaHost = new URL(decoded).hostname.toLowerCase();
+				if (
+					mediaHost === 'googlevideo.com' ||
+					mediaHost.endsWith('.googlevideo.com') ||
+					mediaHost === 'video.twimg.com' ||
+					mediaHost.endsWith('.video.twimg.com')
+				) {
+					resourceType = 'media';
+				}
+			} catch {}
+		}
 		const baseDetails = {
 			url: decoded,
 			method: req.method,
@@ -699,7 +717,8 @@ async function sfInterceptedRoute(event) {
 			);
 			if (decision?.cancel) return sfBlockedResponse();
 			if (typeof decision?.redirectUrl === 'string' && decision.redirectUrl) {
-				return sfRedirectResponse(event, decision.redirectUrl);
+				const redirect1 = sfRedirectResponse(event, decision.redirectUrl);
+				if (redirect1) return redirect1;
 			}
 		}
 		let verdict = null;
@@ -714,7 +733,8 @@ async function sfInterceptedRoute(event) {
 		}
 		if (verdict?.action === 'block') return sfBlockedResponse();
 		if (verdict?.action === 'redirect' && verdict.redirectUrl) {
-			return sfRedirectResponse(event, verdict.redirectUrl);
+			const redirect2 = sfRedirectResponse(event, verdict.redirectUrl);
+			if (redirect2) return redirect2;
 		}
 		let requestOps = Array.isArray(verdict?.requestHeaderOps)
 			? [...verdict.requestHeaderOps]
@@ -730,7 +750,8 @@ async function sfInterceptedRoute(event) {
 			);
 			if (decision?.cancel) return sfBlockedResponse();
 			if (typeof decision?.redirectUrl === 'string' && decision.redirectUrl) {
-				return sfRedirectResponse(event, decision.redirectUrl);
+				const redirect3 = sfRedirectResponse(event, decision.redirectUrl);
+				if (redirect3) return redirect3;
 			}
 			if (Array.isArray(decision?.requestHeaders)) {
 				requestOps = sfHeaderListSetOps(
@@ -770,7 +791,8 @@ async function sfInterceptedRoute(event) {
 			});
 			if (decision?.cancel) return sfBlockedResponse();
 			if (typeof decision?.redirectUrl === 'string' && decision.redirectUrl) {
-				return sfRedirectResponse(event, decision.redirectUrl);
+				const redirect4 = sfRedirectResponse(event, decision.redirectUrl);
+				if (redirect4) return redirect4;
 			}
 			if (Array.isArray(decision?.responseHeaders)) {
 				response = sfApplyResponseHeaders(
@@ -798,11 +820,132 @@ function routeWithTimeout(event) {
 	return sfInterceptedRoute(event);
 }
 
+// Per-request route budget (time to response headers via the controller
+// RPC, NOT total body time — the timer clears once headers land and the
+// body then streams). The flat 25s race breaks slow-first-byte traffic:
+// media segments, LLM first-token waits, uploads, and Cloudflare
+// challenge-platform fetches. Body-carrying methods and known streaming
+// hosts get a long budget; media/range requests get none.
+function routeTimeoutMsFor(event) {
+	try {
+		const req = event?.request;
+		if (!req) return ROUTE_TIMEOUT_MS;
+		const method = String(req.method || 'GET').toUpperCase();
+		const accept = req.headers?.get?.('accept') || '';
+		if (accept.includes('text/event-stream')) return ROUTE_TIMEOUT_MS;
+		if (method !== 'GET' && method !== 'HEAD') return 300000;
+		const destination = String(req.destination || '').toLowerCase();
+		if (destination === 'video' || destination === 'audio') return null;
+		if (req.headers?.has?.('range')) return null;
+		let target = '';
+		try {
+			target =
+				(typeof SF_DNR !== 'undefined'
+					? SF_DNR.decodeProxiedUrl(req.url)
+					: null) || '';
+		} catch {}
+		let host = '';
+		let pathname = '';
+		try {
+			const parsed = new URL(target || req.url);
+			host = parsed.hostname.toLowerCase();
+			pathname = parsed.pathname || '';
+		} catch {}
+		if (
+			host === 'challenges.cloudflare.com' ||
+			pathname.startsWith('/cdn-cgi/challenge-platform')
+		) {
+			return 60000;
+		}
+		if (
+			host === 'googlevideo.com' ||
+			host.endsWith('.googlevideo.com') ||
+			host === 'video.twimg.com' ||
+			host.endsWith('.video.twimg.com')
+		) {
+			return null;
+		}
+		if (
+			destination === '' &&
+			(host === 'chatgpt.com' ||
+				host.endsWith('.chatgpt.com') ||
+				host === 'claude.ai' ||
+				host.endsWith('.claude.ai') ||
+				host === 'gemini.google.com')
+		) {
+			return 300000;
+		}
+		return ROUTE_TIMEOUT_MS;
+	} catch {
+		return ROUTE_TIMEOUT_MS;
+	}
+}
+
+// Proxied-path WASM MIME correction: CDNs sometimes serve .wasm as
+// octet-stream/text/plain, which breaks WebAssembly.instantiateStreaming.
+// Only generic/missing types are rescued.
+function sfProxiedWasmMime(response, event) {
+	try {
+		if (!response || response.status !== 200 || response.type === 'opaque' || response.redirected) {
+			return response;
+		}
+		let pathname = '';
+		try {
+			const decoded =
+				typeof SF_DNR !== 'undefined' && event?.request
+					? SF_DNR.decodeProxiedUrl(event.request.url)
+					: null;
+			pathname = decoded
+				? new URL(decoded).pathname
+				: new URL(event.request.url).pathname;
+		} catch {
+			return response;
+		}
+		if (!pathname.toLowerCase().endsWith('.wasm')) return response;
+		const current = (response.headers.get('content-type') || '').toLowerCase();
+		if (current.includes('application/wasm')) return response;
+		if (
+			current &&
+			!current.startsWith('text/plain') &&
+			!current.startsWith('application/octet-stream')
+		) {
+			return response;
+		}
+		const headers = new Headers(response.headers);
+		headers.set('content-type', 'application/wasm');
+		return new Response(response.body, {
+			status: response.status,
+			statusText: response.statusText,
+			headers
+		});
+	} catch {
+		return response;
+	}
+}
+
 function routePlain(event) {
 	let timer;
+	let timedOut = false;
 	const routed = Promise.resolve().then(() => $scramjetController.route(event));
+	// A transport failure (e.g. libcurl "code 35: SSL connect error")
+	// rejects routed through the controller RPC. Attach a noop catch so
+	// a post-timeout rejection never surfaces as an unhandled SW error;
+	// Promise.race below still observes pre-timeout rejections.
+	routed.catch(() => {});
+	routed
+		.then(response => {
+			if (timedOut) {
+				try {
+					response?.body?.cancel?.()?.catch?.(() => {});
+				} catch {}
+			}
+		})
+		.catch(() => {});
+	const timeoutMs = routeTimeoutMsFor(event);
 	const timeout = new Promise(resolve => {
+		if (timeoutMs === null) return;
 		timer = setTimeout(() => {
+			timedOut = true;
 			resolve(
 				new Response(
 					'Proxy service worker is reconnecting. Proxy request timed out. Please retry loading this page.',
@@ -815,13 +958,41 @@ function routePlain(event) {
 					}
 				)
 			);
-		}, ROUTE_TIMEOUT_MS);
+		}, timeoutMs);
 	});
 	return Promise.race([routed, timeout])
 		.finally(() => clearTimeout(timer))
 		.then(response => {
+			response = sfProxiedWasmMime(response, event);
 			tapProxiedDownload(event, response);
 			return response;
+		})
+		.catch(error => {
+			if (event?.request?.signal?.aborted) {
+				return new Response(null, {
+					status: 499,
+					headers: { 'cache-control': 'no-store' }
+				});
+			}
+			// Transport/RPC failures must answer the fetch with a real
+			// response instead of rejecting respondWith (which logs a
+			// "Service Worker error" and shows a bare browser error).
+			try {
+				console.error(
+					'[superfission] proxied request failed:',
+					error?.message || error
+				);
+			} catch {}
+			return new Response(
+				'The proxy could not fetch that resource (connection failed). Please retry loading this page, or switch transport in Connection settings.',
+				{
+					status: 502,
+					headers: {
+						'cache-control': 'no-store',
+						'content-type': 'text/plain; charset=utf-8'
+					}
+				}
+			);
 		});
 }
 

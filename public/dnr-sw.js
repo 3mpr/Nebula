@@ -736,12 +736,135 @@
 		return null;
 	}
 
+	// Nebula's Scramjet codec is RFC 4648 Base32 (no padding) of the UTF-8
+	// target URL — see Loader.astro. The legacy encodeURIComponent segment
+	// format is still accepted as a fallback. Scramjet $QP params appended
+	// after the codec segment are stripped (real form params outside the
+	// segment are preserved).
+	var BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+	var SCRAMJET_QP_PARAMS = {
+		$rfp: 1, $rfs: 1, $module: 1, $tf: 1, $pf: 1, $iframe: 1, $mode: 1,
+		$cred: 1, $dest: 1, $io: 1, $fs: 1, $csr: 1, $fakedataurl: 1
+	};
+
+	// Dependency-free UTF-8 codecs (TextEncoder/TextDecoder are not
+	// present in every SW-like realm used to test this file).
+	function utf8EncodeBytes(text) {
+		var bytes = [];
+		for (var ch of String(text)) {
+			var cp = ch.codePointAt(0);
+			if (cp < 0x80) bytes.push(cp);
+			else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+			else if (cp < 0x10000) {
+				bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+			} else {
+				bytes.push(
+					0xf0 | (cp >> 18),
+					0x80 | ((cp >> 12) & 0x3f),
+					0x80 | ((cp >> 6) & 0x3f),
+					0x80 | (cp & 0x3f)
+				);
+			}
+		}
+		return bytes;
+	}
+
+	function utf8DecodeBytes(bytes) {
+		var out = '';
+		var i = 0;
+		while (i < bytes.length) {
+			var b0 = bytes[i];
+			var cp;
+			var extra;
+			if (b0 < 0x80) { cp = b0; extra = 0; }
+			else if (b0 >= 0xc2 && b0 <= 0xdf) { cp = b0 & 0x1f; extra = 1; }
+			else if (b0 >= 0xe0 && b0 <= 0xef) { cp = b0 & 0x0f; extra = 2; }
+			else if (b0 >= 0xf0 && b0 <= 0xf4) { cp = b0 & 0x07; extra = 3; }
+			else throw new Error('invalid utf-8');
+			if (i + extra >= bytes.length) throw new Error('invalid utf-8');
+			for (var j = 1; j <= extra; j++) {
+				var bx = bytes[i + j];
+				if ((bx & 0xc0) !== 0x80) throw new Error('invalid utf-8');
+				cp = (cp << 6) | (bx & 0x3f);
+			}
+			out += String.fromCodePoint(cp);
+			i += extra + 1;
+		}
+		return out;
+	}
+
+	function base32Encode(text) {
+		var bytes = utf8EncodeBytes(text);
+		var bits = 0;
+		var value = 0;
+		var out = '';
+		for (var i = 0; i < bytes.length; i++) {
+			value = (value << 8) | bytes[i];
+			bits += 8;
+			while (bits >= 5) {
+				out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+				bits -= 5;
+				if (bits < 32) value &= (1 << bits) - 1;
+			}
+		}
+		if (bits > 0) out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+		return out;
+	}
+
+	function base32Decode(segment) {
+		if (typeof segment !== 'string') return null;
+		var clean = segment.trim().toUpperCase().replace(/=+$/, '');
+		if (!clean) return null;
+		var bits = 0;
+		var value = 0;
+		var bytes = [];
+		for (var i = 0; i < clean.length; i++) {
+			var idx = BASE32_ALPHABET.indexOf(clean.charAt(i));
+			if (idx === -1) return null;
+			value = (value << 5) | idx;
+			bits += 5;
+			while (bits >= 8) {
+				bits -= 8;
+				bytes.push((value >>> bits) & 0xff);
+			}
+		}
+		try {
+			return utf8DecodeBytes(bytes);
+		} catch (error) {
+			return null;
+		}
+	}
+
+	function stripScramjetQpParams(search) {
+		if (!search || search === '?') return '';
+		try {
+			var raw = search.charAt(0) === '?' ? search.slice(1) : search;
+			var kept = [];
+			for (var part of raw.split('&')) {
+				if (!part) continue;
+				var key = part.split('=')[0];
+				try { key = decodeURIComponent(key.replace(/\+/g, ' ')); } catch {}
+				if (!SCRAMJET_QP_PARAMS[key]) kept.push(part);
+			}
+			return kept.length ? '?' + kept.join('&') : '';
+		} catch (error) {
+			return '';
+		}
+	}
+
+	function appendOuterSearch(target, search) {
+		var extra = stripScramjetQpParams(search);
+		if (!extra) return target;
+		return target + (target.indexOf('?') === -1 ? extra : '&' + extra.slice(1));
+	}
+
 	/**
-	 * Decodes a proxied URL back to the real target URL. The target is stored
-	 * URL-encoded as the last pathname segment and its query lives outside the
-	 * encoded segment (re-appended from `url.search`). Falls back to decoding
-	 * the whole pathname and extracting from the first http(s):// occurrence.
-	 * Returns null when no http(s) URL can be recovered; never throws.
+	 * Decodes a proxied URL back to the real target URL. Production format
+	 * is the Base32 codec segment (target incl. query); the legacy
+	 * encodeURIComponent segment is accepted as fallback. Falls back to
+	 * decoding the whole pathname and extracting from the first http(s)://
+	 * occurrence. Returns null when no http(s) URL can be recovered;
+	 * never throws.
 	 */
 	function decodeProxiedUrl(urlString) {
 		try {
@@ -751,9 +874,15 @@
 			var pathname = parsed.pathname || '';
 			var segment = pathname.slice(pathname.lastIndexOf('/') + 1);
 			if (segment) {
+				var decodedB32 = base32Decode(segment);
+				if (decodedB32 && /^https?:\/\//i.test(decodedB32)) {
+					return appendOuterSearch(decodedB32, parsed.search);
+				}
 				try {
 					var decoded = decodeURIComponent(segment);
-					if (/^https?:\/\//i.test(decoded)) return decoded + parsed.search;
+					if (/^https?:\/\//i.test(decoded)) {
+						return decoded + stripScramjetQpParams(parsed.search);
+					}
 				} catch (error) {
 					// Malformed escape in the segment: try the whole pathname.
 				}
@@ -767,7 +896,7 @@
 				if (httpIndex === -1) start = httpsIndex;
 				else if (httpsIndex === -1) start = httpIndex;
 				else start = Math.min(httpIndex, httpsIndex);
-				if (start >= 0) return whole.slice(start) + parsed.search;
+				if (start >= 0) return whole.slice(start) + stripScramjetQpParams(parsed.search);
 			} catch (error) {
 				// Malformed escape in the pathname.
 			}
@@ -815,7 +944,10 @@
 					? ''
 					: String(realTargetUrl);
 		try {
-			return prefix + encodeURIComponent(target);
+			// Production codec is Base32 (see Loader.astro); an
+			// encodeURIComponent segment would decode to garbage
+			// inside Scramjet frames.
+			return prefix + base32Encode(target);
 		} catch (error) {
 			return prefix + target;
 		}

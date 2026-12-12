@@ -32,6 +32,7 @@ import * as devtools from "./features/devtools.ts";
 import * as mediaCapture from "./extensions/mediaCapture.ts";
 import * as nativeMessaging from "./extensions/nativeMessaging.ts";
 import * as partitionedCookies from "./extensions/partitionedCookies.ts";
+import * as streamingMedia from "./siteCompat/streamingMedia.ts";
 
 const source = await readFile(new URL("./browserWorkspace.ts", import.meta.url), "utf8");
 const component = await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8");
@@ -122,6 +123,7 @@ async function fixture(options = {}) {
         "./extensions/mediaCapture": mediaCapture,
         "./extensions/nativeMessaging": nativeMessaging,
         "./extensions/partitionedCookies": partitionedCookies,
+        "./siteCompat/streamingMedia": streamingMedia,
     };
     const makeRoot = () => {
         const root = window.document.createElement("nebula-browser");

@@ -290,6 +290,23 @@ test('static worker evaluates synced DNR rules and bridged webRequest decisions 
 	const blocked = await fetchProxied('https://ads.example/banner.js');
 	assert.equal(blocked.status, 403, 'DNR block rule applies in the worker');
 
+	// Production URLs use Nebula's Base32 codec (Loader.astro), not
+	// encodeURIComponent: the same block must fire for a Base32 segment.
+	{
+		let base32Result;
+		handlers.fetch({
+			request: new Request(
+				'https://nebula.example/study/science/ctrl1/frame1/NB2HI4DTHIXS6YLEOMXGK6DBNVYGYZJPMJQW43TFOIXGU4Y'
+			),
+			clientId: 'tab1',
+			respondWith(promise) {
+				base32Result = Promise.resolve(promise);
+			},
+			waitUntil() {}
+		});
+		assert.equal((await base32Result).status, 403, 'DNR block applies to Base32-codec proxied URLs');
+	}
+
 	const modified = await fetchProxied('https://example.com/ok');
 	assert.equal(modified.status, 200);
 	assert.equal(modified.headers.get('x-test'), 'yes', 'DNR response header op applies');
@@ -336,4 +353,55 @@ test('Scramjet controller keeps its encoded navigation prefix beneath the packag
 		}),
 		'/study/science/'
 	);
+});
+
+test('static worker answers 502 (not a rejected fetch) when the transport route fails', async () => {
+	const handlers = {};
+	const self = {
+		location: { origin: 'https://nebula.example' },
+		clients: {
+			get: async () => null,
+			claim: async () => {},
+			matchAll: async () => []
+		},
+		skipWaiting: async () => {},
+		addEventListener(type, handler) {
+			handlers[type] = handler;
+		}
+	};
+	const context = {
+		self,
+		$scramjetController: {
+			shouldRoute: () => true,
+			route: async () => {
+				throw new Error('Request failed with error code 35: SSL connect error');
+			}
+		},
+		Headers,
+		MessageChannel,
+		Request,
+		Response,
+		URL,
+		console: { error() {}, log() {}, warn() {} },
+		setTimeout,
+		clearTimeout
+	};
+	context.importScripts = () => {};
+	vm.createContext(context);
+	vm.runInContext(workerSource, context);
+
+	let result;
+	handlers.fetch({
+		request: new Request(
+			`https://nebula.example/study/science/ctrl1/frame1/${encodeURIComponent('https://chromewebstore.google.com/')}`
+		),
+		clientId: 'tab1',
+		respondWith(promise) {
+			result = Promise.resolve(promise);
+		},
+		waitUntil() {}
+	});
+	const response = await result;
+	assert.equal(response.status, 502);
+	assert.match(await response.text(), /could not fetch that resource/);
 });

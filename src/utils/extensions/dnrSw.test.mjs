@@ -672,17 +672,28 @@ test('proxiedUrlFor + decodeProxiedUrl round-trip, including query', () => {
 	const frame = 'https://nebula.example/study/science/abc123/def456/';
 	const target = 'https://example.com/path/page.html';
 	const proxied = SF_DNR.proxiedUrlFor(frame, target);
-	assert.equal(proxied, frame + encodeURIComponent(target));
+	// Production codec is RFC 4648 Base32 (Loader.astro), not
+	// encodeURIComponent — vectors cross-checked with Python base64.b32encode.
+	assert.equal(proxied, frame + 'NB2HI4DTHIXS6ZLYMFWXA3DFFZRW63JPOBQXI2BPOBQWOZJONB2G23A');
 	assert.equal(SF_DNR.framePrefixOf(proxied), frame);
 	assert.equal(SF_DNR.decodeProxiedUrl(proxied), target);
-	// The query lives outside the encoded segment and is re-appended.
+	// Non-Scramjet query params outside the segment are preserved;
+	// Scramjet $QP params are stripped.
 	assert.equal(
-		SF_DNR.decodeProxiedUrl(proxied + '?token=abc&x=1'),
-		target + '?token=abc&x=1'
+		SF_DNR.decodeProxiedUrl(proxied + '?token=abc&$io=https%3A%2F%2Fexample.com&$rfp=origin'),
+		target + '?token=abc'
 	);
 	// A target whose own query was encoded survives intact.
 	const withQuery = 'https://example.com/p?a=1&b=two words';
+	assert.equal(SF_DNR.proxiedUrlFor(frame, withQuery), frame + 'NB2HI4DTHIXS6ZLYMFWXA3DFFZRW63JPOA7WCPJREZRD25DXN4QHO33SMRZQ');
 	assert.equal(SF_DNR.decodeProxiedUrl(SF_DNR.proxiedUrlFor(frame, withQuery)), withQuery);
+	// Legacy encodeURIComponent segments still decode (outer query kept, $QP stripped).
+	const legacy = frame + encodeURIComponent(target);
+	assert.equal(SF_DNR.decodeProxiedUrl(legacy), target);
+	assert.equal(
+		SF_DNR.decodeProxiedUrl(legacy + '?token=abc&$io=x'),
+		target + '?token=abc'
+	);
 });
 
 test('decodeProxiedUrl fallback scans the whole pathname; null otherwise', () => {

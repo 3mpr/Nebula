@@ -96,9 +96,28 @@ async function startServer() {
 
     await app.register(fastifyHelmet, {
         xPoweredBy: false,
-        crossOriginEmbedderPolicy: true,
-        crossOriginOpenerPolicy: true,
+        // Deliberately NOT cross-origin isolated: Scramjet mirrors the
+        // host's isolation state onto proxied documents (COEP
+        // require-corp), which then block cross-origin subresources
+        // lacking CORP inside proxied pages. Proxied players/pages
+        // work without SAB; de-isolating keeps embeds/ads/consent
+        // frames loading.
+        crossOriginEmbedderPolicy: false,
+        crossOriginOpenerPolicy: false,
         contentSecurityPolicy: false //Disabled because astro DOES NOT LIKE IT
+    });
+
+    // Explicit feature delegation for the host document (media
+    // playback + prompts stay available to same-origin proxied tabs,
+    // whose iframes also declare their own allow policy).
+    app.addHook("onRequest", (request, reply, done) => {
+        if (!request.url.startsWith("/wisp/")) {
+            reply.header(
+                "Permissions-Policy",
+                "encrypted-media=(self), autoplay=(self), fullscreen=(self), picture-in-picture=(self), camera=(self), microphone=(self), geolocation=(self), display-capture=(self)"
+            );
+        }
+        done();
     });
 
     if (parsedDoc.masqr.enabled) {

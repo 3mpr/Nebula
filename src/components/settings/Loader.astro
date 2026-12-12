@@ -10,6 +10,7 @@
     import { Marketplace } from "@utils/marketplace";
     import { installMarketplaceBridge } from "@utils/marketplaceBridge";
     import { installProxyContext } from "@utils/proxyContext";
+    import { wrapTransportWithFallback } from "@utils/transportFallback";
     import { CATALOG_ORIGIN, STATIC_MARKETPLACE } from "astro:env/client";
     import { BareCompatibleClient, type ProxyTransport } from "@mercuryworkshop/proxy-transports";
     const titleText = ` 
@@ -39,7 +40,16 @@
                     ? import("@mercuryworkshop/epoxy-transport")
                     : import("@mercuryworkshop/libcurl-transport"),
             ]);
-            const transport: ProxyTransport = new Transport({ wisp: wispUrl });
+            const primary: ProxyTransport = new Transport({ wisp: wispUrl });
+            // Fall back to the other transport on TLS/connect-class
+            // failures (e.g. curl code 35 SSL errors on Google hosts);
+            // the fallback endpoint is created lazily on first failure.
+            const transport: ProxyTransport = wrapTransportWithFallback(primary, async () => {
+                const { default: Other } = transportType === 'epoxy'
+                    ? await import("@mercuryworkshop/libcurl-transport")
+                    : await import("@mercuryworkshop/epoxy-transport");
+                return new Other({ wisp: wispUrl }) as ProxyTransport;
+            });
             return { transportType, transport, wispUrl };
         });
         const [{ serviceWorker }, { transportType, transport, wispUrl }] = await Promise.all([
