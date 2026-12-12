@@ -275,3 +275,232 @@ test('upgradeScheme redirects http to https', () => {
 	assert.equal(verdict?.action, 'redirect');
 	assert.equal(verdict?.redirectUrl, 'https://x.com/insecure');
 });
+
+const modifyHeadersRule = (id, urlFilter, extra = {}) => ({
+	id,
+	action: {
+		type: 'modifyHeaders',
+		requestHeaders: [{ header: 'X-Test', operation: 'set', value: '1' }],
+		responseHeaders: [{ header: 'X-Resp', operation: 'set', value: 'ok' }]
+	},
+	condition: { urlFilter },
+	...extra
+});
+
+test('modifyHeaders rule matches and evaluate returns sanitized ops', () => {
+	const engine = new RequestRuleEngine();
+	engine.loadStatic('ext-a', [
+		modifyHeadersRule(1, '*api*', {
+			action: {
+				type: 'modifyHeaders',
+				requestHeaders: [
+					{ header: 'X-Test', operation: 'set', value: '1' },
+					{ header: 'X-Remove', operation: 'remove' }
+				],
+				responseHeaders: [{ header: 'X-Resp', operation: 'append', value: 'v' }]
+			}
+		})
+	]);
+	const matched = engine.matches('https://x.com/api/data', 'xmlhttprequest');
+	assert.equal(matched.length, 1);
+	assert.equal(matched[0].action, 'modifyHeaders');
+	assert.equal(matched[0].ruleId, 1);
+
+	const verdict = engine.evaluate('https://x.com/api/data', 'xmlhttprequest');
+	assert.equal(verdict?.action, 'modifyHeaders');
+	assert.equal(verdict?.ruleId, 1);
+	assert.deepEqual(verdict.requestHeaders, [
+		{ header: 'X-Test', operation: 'set', value: '1' },
+		{ header: 'X-Remove', operation: 'remove' }
+	]);
+	assert.deepEqual(verdict.responseHeaders, [
+		{ header: 'X-Resp', operation: 'append', value: 'v' }
+	]);
+
+	// getRules round-trips the header ops.
+	const stored = engine.getRules('ext-a');
+	assert.deepEqual(stored[0].action.requestHeaders, [
+		{ header: 'X-Test', operation: 'set', value: '1' },
+		{ header: 'X-Remove', operation: 'remove' }
+	]);
+	assert.deepEqual(stored[0].action.responseHeaders, [
+		{ header: 'X-Resp', operation: 'append', value: 'v' }
+	]);
+
+	// Returned ops are clones: mutating them does not affect the engine.
+	verdict.requestHeaders[0].value = 'mutated';
+	assert.equal(
+		engine.evaluate('https://x.com/api/data', 'xmlhttprequest')?.requestHeaders[0].value,
+		'1'
+	);
+});
+
+test('collectHeaderOps gathers two modifyHeaders rules in priority order', () => {
+	const engine = new RequestRuleEngine();
+	engine.loadStatic('ext-a', [
+		{
+			id: 1,
+			priority: 1,
+			action: {
+				type: 'modifyHeaders',
+				requestHeaders: [{ header: 'X-Low', operation: 'set', value: 'low' }]
+			},
+			condition: { urlFilter: '*api*' }
+		},
+		{
+			id: 2,
+			priority: 10,
+			action: {
+				type: 'modifyHeaders',
+				requestHeaders: [{ header: 'X-High', operation: 'set', value: 'high' }],
+				responseHeaders: [{ header: 'X-High-Resp', operation: 'append', value: 'r' }]
+			},
+			condition: { urlFilter: '*api*' }
+		}
+	]);
+	const ops = engine.collectHeaderOps('https://x.com/api/data', 'xmlhttprequest');
+	assert.deepEqual(ops.requestHeaders, [
+		{ header: 'X-High', operation: 'set', value: 'high' },
+		{ header: 'X-Low', operation: 'set', value: 'low' }
+	]);
+	assert.deepEqual(ops.responseHeaders, [
+		{ header: 'X-High-Resp', operation: 'append', value: 'r' }
+	]);
+});
+
+test('block at higher priority suppresses modifyHeaders ops', () => {
+	const engine = new RequestRuleEngine();
+	engine.loadStatic('ext-a', [
+		modifyHeadersRule(1, '*ads*'),
+		{ id: 2, priority: 10, action: { type: 'block' }, condition: { urlFilter: '*ads*' } }
+	]);
+	assert.equal(engine.evaluate('https://x.com/ads.js', 'script')?.action, 'block');
+	assert.deepEqual(engine.collectHeaderOps('https://x.com/ads.js', 'script'), {
+		requestHeaders: [],
+		responseHeaders: []
+	});
+});
+
+test('allow at higher priority suppresses modifyHeaders ops', () => {
+	const engine = new RequestRuleEngine();
+	engine.loadStatic('ext-a', [
+		modifyHeadersRule(1, '*ads*'),
+		{ id: 2, priority: 10, action: { type: 'allow' }, condition: { urlFilter: '*ads*' } }
+	]);
+	assert.equal(engine.evaluate('https://x.com/ads.js', 'script')?.action, 'allow');
+	assert.deepEqual(engine.collectHeaderOps('https://x.com/ads.js', 'script'), {
+		requestHeaders: [],
+		responseHeaders: []
+	});
+});
+
+test('modifyHeaders beats allow at same priority but loses to redirect', () => {
+	const vsAllow = new RequestRuleEngine();
+	vsAllow.loadStatic('ext-a', [
+		{ id: 1, action: { type: 'allow' }, condition: { urlFilter: '*api*' } },
+		modifyHeadersRule(2, '*api*')
+	]);
+	assert.equal(
+		vsAllow.evaluate('https://x.com/api/data', 'xmlhttprequest')?.action,
+		'modifyHeaders'
+	);
+	assert.equal(
+		vsAllow.collectHeaderOps('https://x.com/api/data', 'xmlhttprequest').requestHeaders.length,
+		1
+	);
+
+	const vsRedirect = new RequestRuleEngine();
+	vsRedirect.loadStatic('ext-a', [
+		modifyHeadersRule(1, '*api*'),
+		{
+			id: 2,
+			action: { type: 'redirect', redirect: { url: 'https://example.com/landing' } },
+			condition: { urlFilter: '*api*' }
+		}
+	]);
+	const verdict = vsRedirect.evaluate('https://x.com/api/data', 'xmlhttprequest');
+	assert.equal(verdict?.action, 'redirect');
+	assert.equal(verdict?.redirectUrl, 'https://example.com/landing');
+	assert.deepEqual(vsRedirect.collectHeaderOps('https://x.com/api/data', 'xmlhttprequest'), {
+		requestHeaders: [],
+		responseHeaders: []
+	});
+});
+
+test('invalid header ops are sanitized (bad operation and oversized header dropped)', () => {
+	const engine = new RequestRuleEngine();
+	engine.loadStatic('ext-a', [
+		{
+			id: 1,
+			action: {
+				type: 'modifyHeaders',
+				requestHeaders: [
+					{ header: 'X-Good', operation: 'SET', value: 'ok' },
+					{ header: 'X-Bad', operation: 'bogus', value: 'nope' },
+					{ header: 'x'.repeat(129), operation: 'set', value: 'nope' },
+					{ header: '   ', operation: 'set', value: 'nope' },
+					{ header: 'X-NoValue', operation: 'append' },
+					{ header: 'X-LongValue', operation: 'set', value: 'y'.repeat(4097) },
+					{ header: ' X-Remove ', operation: 'Remove', value: 'ignored' }
+				],
+				responseHeaders: [{ header: 'X-Resp-Good', operation: 'append', value: 'ok' }]
+			},
+			condition: { urlFilter: '*api*' }
+		}
+	]);
+	const ops = engine.collectHeaderOps('https://x.com/api/data', 'xmlhttprequest');
+	assert.deepEqual(ops.requestHeaders, [
+		{ header: 'X-Good', operation: 'set', value: 'ok' },
+		{ header: 'X-Remove', operation: 'remove' }
+	]);
+	assert.deepEqual(ops.responseHeaders, [
+		{ header: 'X-Resp-Good', operation: 'append', value: 'ok' }
+	]);
+});
+
+test('snapshotRulesForSw excludes disabled rulesets and includes dynamic/session', () => {
+	const engine = new RequestRuleEngine();
+	engine.loadStatic('ext-a', [blockRule(1, '*disabled*')], 'ruleset_1');
+	engine.loadStatic('ext-a', [blockRule(2, '*enabled*')], 'ruleset_2');
+	engine.loadStatic('ext-a', [blockRule(3, '*anon*')]);
+	engine.updateDynamic('ext-a', [blockRule(10, '*dyn*')]);
+	engine.updateSession('ext-a', [blockRule(11, '*sess*')]);
+	engine.setEnabledRulesets('ext-a', [], ['ruleset_1']);
+	engine.loadStatic('ext-b', [blockRule(20, '*extb*')]);
+	// Loaded after ext-b, but ext-a was inserted first, so it groups before ext-b.
+	engine.updateDynamic('ext-a', [blockRule(12, '*dyn2*')]);
+
+	const snapshot = engine.snapshotRulesForSw();
+	assert.deepEqual(
+		snapshot.map((entry) => entry.rule.id),
+		[2, 3, 10, 11, 12, 20]
+	);
+	const byId = new Map(snapshot.map((entry) => [entry.rule.id, entry]));
+	assert.equal(byId.has(1), false);
+	assert.deepEqual(
+		{ extId: byId.get(2).extId, kind: byId.get(2).kind, rulesetId: byId.get(2).rulesetId },
+		{ extId: 'ext-a', kind: 'static', rulesetId: 'ruleset_2' }
+	);
+	assert.equal(byId.get(3).kind, 'static');
+	assert.equal(byId.get(3).rulesetId, undefined);
+	assert.equal(byId.get(10).kind, 'dynamic');
+	assert.equal(byId.get(11).kind, 'session');
+	assert.equal(byId.get(20).extId, 'ext-b');
+});
+
+test('snapshotRulesForSw returns clones that do not affect the engine', () => {
+	const engine = new RequestRuleEngine();
+	engine.loadStatic('ext-a', [blockRule(1, '*ads*')]);
+	engine.updateDynamic('ext-a', [blockRule(2, '*dyn*')]);
+
+	const snapshot = engine.snapshotRulesForSw();
+	assert.equal(snapshot.length, 2);
+	snapshot[0].rule.condition.urlFilter = '*mutated*';
+	snapshot[0].rule.action.type = 'allow';
+
+	assert.equal(engine.evaluate('https://x.com/ads.js', 'script')?.action, 'block');
+	assert.equal(engine.evaluate('https://x.com/mutated.js', 'script'), null);
+	assert.equal(engine.getRules('ext-a')[0].condition.urlFilter, '*ads*');
+	assert.equal(engine.snapshotRulesForSw()[0].rule.condition.urlFilter, '*ads*');
+	assert.equal(engine.snapshotRulesForSw()[0].rule.action.type, 'block');
+});

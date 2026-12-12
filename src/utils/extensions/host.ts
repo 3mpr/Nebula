@@ -30,7 +30,18 @@ import {
     makeExtMessage,
     type ExtMessage
 } from "./messaging";
-import { RequestRuleEngine, type EvaluateInitiatorInput } from "./requestRules";
+import { RequestRuleEngine, type DnrHeaderOp, type EvaluateInitiatorInput } from "./requestRules";
+import {
+    WebRequestRegistry,
+    isWebRequestEventName,
+    prefilterHostsForPatterns,
+    sanitizeWebRequestDecision,
+    type WebRequestDecision,
+    type WebRequestDetailsInput,
+    type WebRequestEventName,
+} from "./webRequest";
+import { CdpRouter, CdpError, type CdpTargetAdapter } from "./cdp";
+import { acquireIsolatedWorld, type IsolatedWorld } from "./isolatedWorld";
 import { frameUrlForMatching } from "./contentFrames";
 
 export interface ExtensionHostCallbacks {
@@ -39,7 +50,14 @@ export interface ExtensionHostCallbacks {
     updateTab(id: number, props: any): Promise<any>;
     removeTab(id: number): Promise<void | boolean>;
     openPopup(extId: string): void;
-    executeInTab?(tabId: number, code: string, frameId?: number): Promise<unknown>;
+    executeInTab?(tabId: number, code: string, frameId?: number, world?: string): Promise<unknown>;
+    // Network interception sync hooks: the workspace forwards the DNR
+    // snapshot and webRequest arming state to the service worker, which
+    // evaluates subresource requests before they are proxied.
+    onNetworkRulesChanged?(snapshot: { version: 1; rules: unknown[] }): void;
+    onWebRequestSync?(info: { armedEvents: string[]; prefilterHosts: string[] }): void;
+    // chrome.debugger: resolve a workspace tab to a virtual CDP target.
+    debuggerTargetForTab?(tabId: number): CdpTargetAdapter | null;
     insertCssInTab?(tabId: number, cssTexts: string[], frameId?: number, origin?: string): Promise<void>;
     removeCssInTab?(tabId: number, cssTexts: string[], frameId?: number): Promise<void>;
     sendMessageToTab?(tabId: number, message: any, frameId?: number, extId?: string): Promise<any>;
@@ -335,12 +353,19 @@ export class ExtensionHost {
     private readonly portSides = new Map<string, PortSide>();
     // Declarative request rules: static rulesets are loaded from each
     // extension's manifest files at worker start; dynamic/session rules
-    // arrive via the declarative-net-request route below when a shim
-    // forwards them. MV2 `chrome.webRequest` blocking listeners cannot
-    // participate: both background shims register listeners in their own
-    // realm and never forward them to the host, so they never fire (see
-    // shouldBlockRequest).
+    // arrive via the declarative-net-request route below. The enabled
+    // snapshot is mirrored into the service worker (syncNetworkToServiceWorker)
+    // so subresource requests are evaluated there before proxying.
+    // chrome.webRequest listeners register here via the shims and fire
+    // through the SW bridge (handleLiveWebRequest); see routeWebRequest.
     private readonly requestRuleEngine = new RequestRuleEngine();
+    private readonly webRequestRegistry = new WebRequestRegistry();
+    private readonly webRequestShimIds = new Map<string, number>();
+    private readonly pendingWebRequest = new Map<string, { resolve: (value: any) => void; timer: ReturnType<typeof setTimeout> }>();
+    private webRequestCounter = 0;
+    private readonly cdpRouter = new CdpRouter();
+    private readonly cdpSessions = new Map<string, { sessionId: string; tabId: number; unsubscribe: () => void }>();
+    private cdpPublishTimer: ReturnType<typeof setInterval> | null = null;
 
     constructor(callbacks: ExtensionHostCallbacks) {
         this.callbacks = callbacks;
@@ -745,6 +770,24 @@ export class ExtensionHost {
         }
         this.portSides.clear();
         this.requestRuleEngine.clearAll();
+        this.webRequestRegistry.clear();
+        this.webRequestShimIds.clear();
+        for (const pending of this.pendingWebRequest.values()) {
+            try { clearTimeout(pending.timer); } catch {}
+            try { pending.resolve(null); } catch {}
+        }
+        this.pendingWebRequest.clear();
+        for (const extId of Array.from(this.extensions.keys())) {
+            try { this.cdpRouter.detachAllForExt(extId); } catch {}
+        }
+        for (const session of this.cdpSessions.values()) {
+            try { session.unsubscribe(); } catch {}
+        }
+        this.cdpSessions.clear();
+        if (this.cdpPublishTimer !== null) {
+            try { clearInterval(this.cdpPublishTimer); } catch {}
+            this.cdpPublishTimer = null;
+        }
         try {
             if (this.alarmScheduler && typeof this.alarmScheduler.stop === "function") {
                 this.alarmScheduler.stop();
@@ -1793,29 +1836,60 @@ export class ExtensionHost {
             const ruleKey = `${extension.id}|${isMain ? "MAIN" : "ISOLATED"}|${runAt}|${JSON.stringify(jsPaths)}|${JSON.stringify(cssPaths)}`;
             if (injectedKeys.has(ruleKey)) continue;
 
-            // 1. ISOLATED rules run behind the chrome.* shim, appended once
-            // per extension per document before its first rule. The ext is
-            // only marked applied after the shim append succeeds. MAIN rules
-            // run raw in the page realm: no shim prelude, no wrapper.
+            // 1. ISOLATED rules run behind the chrome.* shim in a true
+            // isolated world (hidden helper-iframe realm + Proxy window
+            // facade; see isolatedWorld.ts), appended once per extension
+            // per document before its first rule. The ext is only marked
+            // applied after the shim succeeds. MAIN rules run raw in the
+            // page realm: no shim prelude, no wrapper. If the isolated
+            // world cannot be created/evaluated in this document, fall
+            // back to the legacy shim <script> in the page realm.
             let shimReady = false;
+            let isoWorld: IsolatedWorld | null = null;
             if (!isMain) {
-                try {
-                    const shimSelector = `script[data-nebula-ext-shim="1"][data-nebula-ext-id="${extSelector}"]`;
-                    if (this.hasInjected(doc, shimSelector)) {
-                        shimReady = true;
-                    } else {
-                        shimReady = this.appendScript(
-                            doc,
-                            targetParent,
-                            await this.shimSourceFor(extension),
-                            {
-                                nebulaExtShim: "1",
-                                nebulaExtId: extension.id
+                if (jsPaths.length > 0) {
+                    try {
+                        const hostWin = (frame.window ?? doc.defaultView) as Window | null;
+                        if (hostWin) {
+                            const world = await acquireIsolatedWorld(doc, hostWin, extension.id);
+                            const shimSelector = `script[data-nebula-ext-shim="1"][data-nebula-ext-id="${extSelector}"]`;
+                            if (!this.hasInjected(doc, shimSelector)) {
+                                await world.eval(await this.shimSourceFor(extension));
+                                // Marker element only (empty text): records
+                                // that the shim already ran in this doc's
+                                // isolated world, for dedupe across calls.
+                                this.appendScript(doc, targetParent, "/*superfission isolated shim*/", {
+                                    nebulaExtShim: "1",
+                                    nebulaExtId: extension.id
+                                });
                             }
-                        );
+                            isoWorld = world;
+                            shimReady = true;
+                        }
+                    } catch {
+                        isoWorld = null;
+                        shimReady = false;
                     }
-                } catch {
-                    shimReady = false;
+                }
+                if (!isoWorld) {
+                    try {
+                        const shimSelector = `script[data-nebula-ext-shim="1"][data-nebula-ext-id="${extSelector}"]`;
+                        if (this.hasInjected(doc, shimSelector)) {
+                            shimReady = true;
+                        } else {
+                            shimReady = this.appendScript(
+                                doc,
+                                targetParent,
+                                await this.shimSourceFor(extension),
+                                {
+                                    nebulaExtShim: "1",
+                                    nebulaExtId: extension.id
+                                }
+                            );
+                        }
+                    } catch {
+                        shimReady = false;
+                    }
                 }
                 if (shimReady) applied.add(extension.id);
             }
@@ -1877,7 +1951,17 @@ export class ExtensionHost {
                             )
                             .join("\n");
                         const wrapped = `(()=>{const chrome=window.__sfExtChrome?.[${JSON.stringify(extension.id)}];${joined}\n})();`;
-                        if (
+                        if (isoWorld) {
+                            try {
+                                await isoWorld.eval(wrapped);
+                            } catch {
+                                // Extension code ran in the isolated world
+                                // and threw (Chrome reports the error and
+                                // moves on). Never re-run it in the page
+                                // realm: partial effects must not duplicate.
+                            }
+                            injectedKeys.add(ruleKey);
+                        } else if (
                             this.appendScript(doc, targetParent, wrapped, {
                                 nebulaExtId: extension.id
                             })
@@ -2127,6 +2211,19 @@ export class ExtensionHost {
                 return;
             }
 
+            // Worker replies to a live webRequest event we delivered:
+            // settle the pending SW-bridged decision instead of routing.
+            if (rawKind === "webrequest-result") {
+                const resultId = firstString(m.id, m.requestId, payload.id, payload.requestId);
+                const pending = resultId ? this.pendingWebRequest.get(resultId) : undefined;
+                if (pending) {
+                    this.pendingWebRequest.delete(resultId);
+                    try { clearTimeout(pending.timer); } catch {}
+                    pending.resolve(payload.results ?? payload.result ?? payload.decision ?? null);
+                }
+                return;
+            }
+
             // Sub-action from an explicit op/action/method, else from a
             // kind-encoded suffix such as "storage-get" -> "get".
             let subAction = subRaw ? String(subRaw).split(".").pop()!.toLowerCase() : "";
@@ -2159,6 +2256,12 @@ export class ExtensionHost {
                     return;
                 case "declarative-net-request":
                     await this.routeDeclarativeNetRequest(extId, subAction, m, payload, payloadRaw, reply);
+                    return;
+                case "webrequest":
+                    this.routeWebRequestRegistration(extId, m, payload, reply);
+                    return;
+                case "debugger":
+                    await this.routeDebugger(extId, m, payload, reply);
                     return;
                 case "alarms":
                     await this.routeAlarms(extId, subAction, m, payload, reply);
@@ -2282,6 +2385,8 @@ export class ExtensionHost {
             ) {
                 return "declarative-net-request";
             }
+            if (compact.includes("webrequest")) return "webrequest";
+            if (compact.includes("debugger")) return "debugger";
             if (normalized.includes("runtime")) return "runtime-message";
         }
         return "";
@@ -3061,16 +3166,369 @@ export class ExtensionHost {
      * rules (static rulesets loaded at worker start, plus any
      * dynamic/session rules a shim forwarded to the host).
      *
-     * Limitation: MV2 `chrome.webRequest` blocking listeners are NOT
-     * consulted. Both background shims (MV3 worker and MV2 background
-     * page) register webRequest listeners in their own realm and never
-     * forward registrations or events to the host, so there is no
-     * host-side listener registry to fire; those listeners simply never
-     * run. Static declarative rules are the working blocking surface.
+     * This page-side verdict covers declarative rules only (used for
+     * top-level navigations before they leave the page). Subresource
+     * requests are intercepted in the service worker, where the same
+     * DNR snapshot plus live chrome.webRequest listeners (registered
+     * here via the shims and fired through the SW bridge) apply.
      *
      * `resourceType` defaults to "main_frame" (a top-level navigation);
      * callers checking subresources should pass the request type.
      */
+    /**
+     * Mirror the enabled DNR snapshot + webRequest arming state to the
+     * service worker, which evaluates every proxied subresource request
+     * (script/xhr/image/sub_frame/...) before routing it. Called after
+     * ruleset loads and dynamic/session/enabled-set mutations, and by
+     * the workspace when the SW (re)starts and says hello.
+     */
+    syncNetworkToServiceWorker(): void {
+        try {
+            const enabledIds = new Set(
+                Array.from(this.extensions.values())
+                    .filter((extension) => extension.enabled)
+                    .map((extension) => extension.id)
+            );
+            const rules = this.requestRuleEngine
+                .snapshotRulesForSw()
+                .filter((entry) => enabledIds.has(entry.extId));
+            this.callbacks.onNetworkRulesChanged?.({ version: 1, rules });
+        } catch {
+            // SW sync is best-effort; page-side evaluation still applies.
+        }
+        this.syncWebRequestToSw();
+    }
+
+    private syncWebRequestToSw(): void {
+        try {
+            const hosts = new Set<string>();
+            for (const reg of this.webRequestRegistry.allListeners()) {
+                if (!this.extensions.get(reg.extId)?.enabled) continue;
+                for (const host of prefilterHostsForPatterns(reg.urls)) hosts.add(host);
+            }
+            this.callbacks.onWebRequestSync?.({
+                armedEvents: this.webRequestRegistry.armedEvents(),
+                prefilterHosts: [...hosts]
+            });
+        } catch {
+            // best-effort
+        }
+    }
+
+    /**
+     * Full network verdict for one request: DNR evaluation including
+     * modifyHeaders ops (collected only when a modifyHeaders rule wins).
+     * Used by the workspace/SW bridge; shouldBlockRequest keeps its
+     * legacy {blocked, redirectUrl?} shape.
+     */
+    evaluateNetworkRequest(
+        url: string,
+        resourceType?: string,
+        initiator?: unknown
+    ): { blocked: boolean; redirectUrl?: string; requestHeaderOps: DnrHeaderOp[]; responseHeaderOps: DnrHeaderOp[] } {
+        const empty: DnrHeaderOp[] = [];
+        if (this.disposed || !url || typeof url !== "string") {
+            return { blocked: false, requestHeaderOps: empty, responseHeaderOps: empty };
+        }
+        const enabledIds = Array.from(this.extensions.values())
+            .filter((extension) => extension.enabled)
+            .map((extension) => extension.id);
+        if (enabledIds.length === 0) return { blocked: false, requestHeaderOps: empty, responseHeaderOps: empty };
+        let verdict: ReturnType<RequestRuleEngine["evaluate"]> = null;
+        try {
+            verdict = this.requestRuleEngine.evaluate(
+                url,
+                resourceType ?? "main_frame",
+                initiator as EvaluateInitiatorInput,
+                { extIds: enabledIds }
+            );
+        } catch {
+            return { blocked: false, requestHeaderOps: empty, responseHeaderOps: empty };
+        }
+        if (!verdict || verdict.action === "allow") {
+            return { blocked: false, requestHeaderOps: empty, responseHeaderOps: empty };
+        }
+        if (verdict.action === "modifyHeaders") {
+            try {
+                const ops = this.requestRuleEngine.collectHeaderOps(
+                    url,
+                    resourceType ?? "main_frame",
+                    initiator as EvaluateInitiatorInput,
+                    { extIds: enabledIds }
+                );
+                return { blocked: false, requestHeaderOps: ops.requestHeaders, responseHeaderOps: ops.responseHeaders };
+            } catch {
+                return { blocked: false, requestHeaderOps: empty, responseHeaderOps: empty };
+            }
+        }
+        if (verdict.action === "redirect") {
+            return verdict.redirectUrl !== undefined
+                ? { blocked: true, redirectUrl: verdict.redirectUrl, requestHeaderOps: empty, responseHeaderOps: empty }
+                : { blocked: true, requestHeaderOps: empty, responseHeaderOps: empty };
+        }
+        return { blocked: true, requestHeaderOps: empty, responseHeaderOps: empty };
+    }
+
+    private routeWebRequestRegistration(
+        extId: string,
+        m: AnyRecord,
+        payload: AnyRecord,
+        reply: (r: any) => void
+    ): void {
+        try {
+            const rawKind = String(m.kind ?? m.type ?? "").toLowerCase();
+            const eventName = String(payload.event ?? "");
+            if (!extId || !isWebRequestEventName(eventName)) {
+                reply({ error: "Invalid webRequest registration" });
+                return;
+            }
+            if (rawKind.includes("unregister")) {
+                const key = `${extId}|${eventName}|${String(payload.listenerId ?? "")}`;
+                const regId = this.webRequestShimIds.get(key);
+                if (regId !== undefined) {
+                    this.webRequestRegistry.removeListener(extId, eventName, regId);
+                    this.webRequestShimIds.delete(key);
+                }
+                this.syncWebRequestToSw();
+                reply({ ok: true });
+                return;
+            }
+            const reg = this.webRequestRegistry.addListener(
+                extId,
+                eventName,
+                (payload.filter as any) ?? undefined,
+                Array.isArray(payload.extraInfoSpec) ? payload.extraInfoSpec : undefined
+            );
+            if (reg && payload.listenerId) {
+                this.webRequestShimIds.set(`${extId}|${eventName}|${String(payload.listenerId)}`, reg.id);
+            }
+            this.syncWebRequestToSw();
+            reply({ ok: true });
+        } catch (error) {
+            reply({ error: errorText(error) });
+        }
+    }
+
+    private async deliverWebRequestToExt(
+        extId: string,
+        eventName: WebRequestEventName,
+        details: Record<string, unknown>,
+        wait: boolean
+    ): Promise<unknown[] | null> {
+        let handle: any = this.workers.get(extId);
+        if (!handle) {
+            try {
+                handle = await this.ensureWorker(extId);
+            } catch {
+                handle = null;
+            }
+        }
+        if (!handle) return wait ? null : [];
+        const id = wait ? `wr-${++this.webRequestCounter}` : "";
+        const envelope: AnyRecord = {
+            ns: EXT_MESSAGE_NS,
+            extId,
+            kind: "webrequest-event",
+            payload: { event: eventName, details, ...(id ? { id } : {}) }
+        };
+        if (!wait) {
+            this.postToBackgroundHandle(handle, envelope);
+            return [];
+        }
+        return new Promise<unknown[] | null>((resolve) => {
+            const timer = setTimeout(() => {
+                this.pendingWebRequest.delete(id);
+                resolve(null);
+            }, 6000);
+            this.pendingWebRequest.set(id, {
+                resolve: (value: any) => resolve(Array.isArray(value) ? value : value == null ? null : [value]),
+                timer
+            });
+            if (!this.postToBackgroundHandle(handle, envelope)) {
+                clearTimeout(timer);
+                this.pendingWebRequest.delete(id);
+                resolve(null);
+            }
+        });
+    }
+
+    /**
+     * Live chrome.webRequest dispatch for one bridged request (called by
+     * the workspace on behalf of the service worker). Matching listeners
+     * run inside their extension workers; decisions aggregate Chrome-style
+     * (first cancel/redirect wins, last headers win).
+     */
+    async handleLiveWebRequest(
+        input: WebRequestDetailsInput,
+        eventName: string
+    ): Promise<WebRequestDecision> {
+        if (this.disposed || !isWebRequestEventName(eventName) || !input?.url) return {};
+        const regs = this.webRequestRegistry.listenersFor(eventName, input);
+        if (!regs.length) return {};
+        const byExt = new Map<string, typeof regs>();
+        for (const reg of regs) {
+            if (!this.extensions.get(reg.extId)?.enabled) continue;
+            const group = byExt.get(reg.extId) ?? [];
+            group.push(reg);
+            byExt.set(reg.extId, group);
+        }
+        const blocking =
+            eventName === "onBeforeRequest" ||
+            eventName === "onBeforeSendHeaders" ||
+            eventName === "onHeadersReceived";
+        const rawResults: unknown[] = [];
+        for (const [extId, extRegs] of byExt) {
+            const unionSpec = [...new Set(extRegs.flatMap((reg) => reg.extraInfoSpec))];
+            const details = this.webRequestRegistry.buildDetails(
+                { ...extRegs[0], extraInfoSpec: unionSpec },
+                eventName,
+                input
+            );
+            const results = await this.deliverWebRequestToExt(extId, eventName, details as unknown as Record<string, unknown>, blocking);
+            if (Array.isArray(results)) rawResults.push(...results);
+        }
+        const sanitized = rawResults
+            .map((entry) => sanitizeWebRequestDecision(entry))
+            .filter((entry): entry is WebRequestDecision => entry !== null);
+        return WebRequestRegistry.aggregateDecisions(sanitized);
+    }
+
+    /** Fire-and-forget webRequest notification (onCompleted/onErrorOccurred). */
+    fireWebRequestEvent(eventName: string, input: WebRequestDetailsInput): void {
+        if (this.disposed || !isWebRequestEventName(eventName) || !input?.url) return;
+        void this.handleLiveWebRequest(input, eventName).catch(() => {});
+    }
+
+    private cdpSessionKey(extId: string, tabId: number): string {
+        return `${extId}|tab:${tabId}`;
+    }
+
+    private cdpEnsurePublishTimer(): void {
+        if (this.cdpPublishTimer !== null) return;
+        this.cdpPublishTimer = setInterval(() => {
+            try { this.cdpRouter.publishNetwork(); } catch {}
+            try { this.cdpRouter.publishConsole(); } catch {}
+            if (this.cdpSessions.size === 0 && this.cdpPublishTimer !== null) {
+                clearInterval(this.cdpPublishTimer);
+                this.cdpPublishTimer = null;
+            }
+        }, 1200);
+    }
+
+    private async routeDebugger(
+        extId: string,
+        m: AnyRecord,
+        payload: AnyRecord,
+        reply: (r: any) => void
+    ): Promise<void> {
+        try {
+            const rawKind = String(m.kind ?? m.type ?? "").toLowerCase();
+            const target: AnyRecord = asRecord(payload.target);
+            const tabId = Number(target.tabId ?? payload.tabId);
+            const extension = extId ? this.extensions.get(extId) : undefined;
+            const hasDebuggerPermission =
+                !!extension && Number.isFinite(tabId) &&
+                this.requiredApiPermissions(extension).includes("debugger");
+            if (!extension?.enabled || !hasDebuggerPermission) {
+                // getTargets without a tab still needs the permission check
+                // on the extension itself (tabId may be absent there).
+                const extOk = !!extension?.enabled &&
+                    this.requiredApiPermissions(extension).includes("debugger");
+                if (!extOk) {
+                    reply({ error: "debugger permission is required (chrome.debugger)" });
+                    return;
+                }
+                if (!rawKind.includes("gettargets")) {
+                    reply({ error: "No tab with given id" });
+                    return;
+                }
+            }
+            if (rawKind.includes("gettargets")) {
+                const targets: AnyRecord[] = [];
+                for (const [key, session] of this.cdpSessions) {
+                    if (!key.startsWith(`${extId}|`)) continue;
+                    targets.push({
+                        id: String(session.tabId),
+                        type: "tab",
+                        title: "",
+                        url: "",
+                        extensionId: extId,
+                        tabId: session.tabId
+                    });
+                }
+                reply({ result: targets });
+                return;
+            }
+            if (!Number.isFinite(tabId)) {
+                reply({ error: "No tab with given id" });
+                return;
+            }
+            const key = this.cdpSessionKey(extId, tabId);
+            if (rawKind.includes("attach")) {
+                const existing = this.cdpSessions.get(key);
+                if (existing) {
+                    try { existing.unsubscribe(); } catch {}
+                    try { this.cdpRouter.detach(existing.sessionId); } catch {}
+                    this.cdpSessions.delete(key);
+                }
+                const adapter = this.callbacks.debuggerTargetForTab?.(tabId) ?? null;
+                if (!adapter) {
+                    reply({ error: "No tab with given id" });
+                    return;
+                }
+                const { sessionId } = this.cdpRouter.attach(extId, adapter);
+                const unsubscribe = this.cdpRouter.onEvent(sessionId, (method: string, params: Record<string, unknown>) => {
+                    const handle = this.workers.get(extId);
+                    if (handle) {
+                        this.postToBackgroundHandle(handle, {
+                            ns: EXT_MESSAGE_NS,
+                            extId,
+                            kind: "debugger-event",
+                            payload: { source: { tabId }, method, params }
+                        });
+                    }
+                });
+                this.cdpSessions.set(key, { sessionId, tabId, unsubscribe });
+                this.cdpEnsurePublishTimer();
+                reply({ ok: true });
+                return;
+            }
+            if (rawKind.includes("detach")) {
+                const existing = this.cdpSessions.get(key);
+                if (existing) {
+                    try { existing.unsubscribe(); } catch {}
+                    try { this.cdpRouter.detach(existing.sessionId); } catch {}
+                    this.cdpSessions.delete(key);
+                }
+                reply({ ok: true });
+                return;
+            }
+            if (rawKind.includes("command")) {
+                const existing = this.cdpSessions.get(key);
+                if (!existing) {
+                    reply({ error: "debugger is not attached to this tab" });
+                    return;
+                }
+                const method = firstString(payload.method);
+                const params = asRecord(payload.params ?? payload.commandParams);
+                if (!method) {
+                    reply({ error: "Missing CDP method" });
+                    return;
+                }
+                try {
+                    const result = await this.cdpRouter.sendCommand(existing.sessionId, method, params);
+                    reply({ result });
+                } catch (error) {
+                    reply({ error: error instanceof CdpError ? error.message : errorText(error) });
+                }
+                return;
+            }
+            reply({ error: `Unknown debugger operation: ${rawKind}` });
+        } catch (error) {
+            reply({ error: errorText(error) });
+        }
+    }
+
     shouldBlockRequest(
         url: string,
         resourceType?: string,
@@ -3092,7 +3550,7 @@ export class ExtensionHost {
         } catch {
             return { blocked: false };
         }
-        if (!verdict || verdict.action === "allow") return { blocked: false };
+        if (!verdict || verdict.action === "allow" || verdict.action === "modifyHeaders") return { blocked: false };
         if (verdict.action === "redirect") {
             return verdict.redirectUrl !== undefined
                 ? { blocked: true, redirectUrl: verdict.redirectUrl }
@@ -4531,6 +4989,7 @@ export class ExtensionHost {
                     this.requestRuleEngine.setEnabledRulesets(extension.id, [], [rulesetId]);
                 }
             }
+            this.syncNetworkToServiceWorker();
         } catch (error) {
             console.warn(
                 `[extensions] Failed to load declarative rules for ${extension.id}: ${errorText(error)}`
@@ -4605,10 +5064,12 @@ export class ExtensionHost {
             switch (op) {
                 case "updatedynamicrules":
                     applyUpdate("dynamic");
+                    this.syncNetworkToServiceWorker();
                     reply({ ok: true });
                     return;
                 case "updatesessionrules":
                     applyUpdate("session");
+                    this.syncNetworkToServiceWorker();
                     reply({ ok: true });
                     return;
                 case "getdynamicrules":
@@ -4633,6 +5094,7 @@ export class ExtensionHost {
                             options.disableRulesets
                     );
                     engine.setEnabledRulesets(targetExtId, enableIds, disableIds);
+                    this.syncNetworkToServiceWorker();
                     reply({ ok: true });
                     return;
                 }
@@ -4856,6 +5318,10 @@ export class ExtensionHost {
                     }
 
                     const execute = this.callbacks.executeInTab.bind(this.callbacks);
+                    const worldRaw = String(
+                        options.world ?? payload.world ?? targetRecord.world ?? "ISOLATED"
+                    ).toUpperCase();
+                    const executionWorld = worldRaw === "MAIN" ? "MAIN" : "ISOLATED";
                     const results: Array<{ frameId: number; result: any }> = [];
                     for (const frameId of frameIds) {
                         if (hasFunc) {
@@ -4875,7 +5341,7 @@ export class ExtensionHost {
                                 .replace(/\u2028/g, "\\u2028")
                                 .replace(/\u2029/g, "\\u2029");
                             const wrapper = `(async()=>{try{return {ok:true,value:await (${funcSourceRaw})(...${argsJson})}}catch(e){return {ok:false,error:String(e)}}})()`;
-                            const raw = await execute(tabId, wrapper, frameId);
+                            const raw = await execute(tabId, wrapper, frameId, executionWorld);
                             if (
                                 raw &&
                                 typeof raw === "object" &&
@@ -4898,11 +5364,11 @@ export class ExtensionHost {
                         } else if (hasFiles) {
                             let last: any = undefined;
                             for (const text of fileTexts) {
-                                last = await execute(tabId, text, frameId);
+                                last = await execute(tabId, text, frameId, executionWorld);
                             }
                             results.push({ frameId: frameLabel(frameId), result: last });
                         } else {
-                            const raw = await execute(tabId, codeValue, frameId);
+                            const raw = await execute(tabId, codeValue, frameId, executionWorld);
                             results.push({ frameId: frameLabel(frameId), result: raw });
                         }
                     }

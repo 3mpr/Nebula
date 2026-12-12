@@ -732,8 +732,8 @@ test("fixture1 MV3: content script elements inject into a matching jsdom doc onl
 			frameDocument: matching.window.document
 		});
 		assert.ok(
-			matching.window.document.querySelectorAll(`script[data-nebula-ext-id="${FIXTURE1_ID}"]`).length >= 2,
-			"shim + content script elements should be present in the matching document"
+			matching.window.document.querySelectorAll(`script[data-nebula-ext-id="${FIXTURE1_ID}"]`).length >= 1,
+			"isolated shim marker should be present in the matching document (the content script itself runs in the isolated world, not as a page script — see the execution test below)"
 		);
 
 		const nonMatching = new JSDOM("<!DOCTYPE html><html><head></head><body><p>hi</p></body></html>", {
@@ -1725,6 +1725,218 @@ test("fixture8 detectLanguage: content-script sampling detects Japanese from pag
 		);
 		const i18nResult = JSON.parse(dom.window.document.body.getAttribute("data-detect-i18n"));
 		assert.equal(i18nResult.languages[0].language, "ja");
+		dom.window.close();
+	} finally {
+		world.dispose();
+	}
+});
+
+// ---------------------------------------------------------------------------
+// Live network interception + virtual CDP + isolated worlds
+// ---------------------------------------------------------------------------
+
+test("webRequest live blocking: a registered MV3 listener cancels through host.handleLiveWebRequest", async () => {
+	const world = createWorld({ workerMode: "evaluate" });
+	try {
+		await world.installFixture("ext-webreq", "webreq", {
+			"manifest.json": json({
+				manifest_version: 3,
+				name: "WebRequest Blocker",
+				version: "1.0.0",
+				permissions: ["webRequest"],
+				background: { service_worker: "sw.js" }
+			}),
+			"sw.js": [
+				"chrome.webRequest.onBeforeRequest.addListener(function (details) {",
+				"  if (details.url.indexOf('ads.example') !== -1) return { cancel: true };",
+				"  return {};",
+				"}, { urls: ['*://*.example/*'] }, ['blocking']);",
+				""
+			].join("\n")
+		});
+		const { host } = world.makeHost([]);
+		await host.start();
+
+		const decision = await waitFor(
+			async () => {
+				const d = await host.handleLiveWebRequest(
+					{ url: "https://ads.example/banner.js", method: "GET", resourceType: "script" },
+					"onBeforeRequest"
+				);
+				return d?.cancel ? d : null;
+			},
+			"webRequest listener cancels ads.example"
+		);
+		assert.equal(decision.cancel, true);
+		assert.deepEqual(
+			await host.handleLiveWebRequest(
+				{ url: "https://www.example.com/ok.js", method: "GET", resourceType: "script" },
+				"onBeforeRequest"
+			),
+			{},
+			"non-matching listener result yields no decision"
+		);
+		assert.deepEqual(
+			await host.handleLiveWebRequest(
+				{ url: "https://unrelated.test/x.js", method: "GET" },
+				"onBeforeRequest"
+			),
+			{},
+			"filter miss never reaches the listener"
+		);
+	} finally {
+		world.dispose();
+	}
+});
+
+test("chrome.debugger: attach + Runtime/DOM/Page commands over the virtual CDP router", async () => {
+	const world = createWorld({ workerMode: "evaluate" });
+	try {
+		await world.installFixture("ext-dbg", "dbg", {
+			"manifest.json": json({
+				manifest_version: 3,
+				name: "Debugger Fixture",
+				version: "1.0.0",
+				permissions: ["debugger"],
+				background: { service_worker: "sw.js" }
+			}),
+			"sw.js": ""
+		});
+		const { host, callbacks } = world.makeHost([{ id: 7, url: "https://example.com/page", active: true }]);
+		const dom = new JSDOM("<!DOCTYPE html><html><head></head><body><div id=\"app\">Hi</div></body></html>", {
+			url: "https://example.com/page",
+			runScripts: "dangerously"
+		});
+		const ids = new WeakMap();
+		const byId = new Map();
+		let nextId = 1;
+		callbacks.debuggerTargetForTab = (tabId) => tabId === 7 ? {
+			targetId: String(tabId),
+			url: () => "https://example.com/page",
+			title: () => "Page",
+			evaluateMain: (expr) => dom.window.eval(expr),
+			evaluateIsolated: async (expr) => dom.window.eval(expr),
+			documentRoot: () => dom.window.document.documentElement,
+			nodeIdFor: (node) => {
+				if (!ids.has(node)) { const id = nextId++; ids.set(node, id); byId.set(id, node); }
+				return ids.get(node);
+			},
+			nodeForId: (id) => byId.get(id) ?? null,
+			navigate: (url) => { dom.__sfNav = url; },
+			reload: () => { dom.__sfReload = true; },
+			layoutMetrics: () => ({ contentWidth: 800, contentHeight: 1200, viewportWidth: 800, viewportHeight: 600 }),
+			networkEntries: () => [],
+			consoleEntries: () => []
+		} : null;
+		await host.start();
+
+		const call = (kind, payload) => world.callHost(
+			host,
+			{ kind, id: `t-${kind}`, extId: "ext-dbg", payload },
+			null,
+			{ fallbackExtId: "ext-dbg" }
+		);
+
+		const attached = await call("debugger-attach", { target: { tabId: 7 } });
+		assert.equal(attached.ok, true, JSON.stringify(attached));
+
+		const targets = await call("debugger-getTargets", {});
+		assert.equal(Array.isArray(targets.result), true, JSON.stringify(targets));
+		assert.equal(targets.result.length, 1);
+		assert.equal(targets.result[0].tabId, 7);
+
+		const evaluated = await call("debugger-command", {
+			target: { tabId: 7 },
+			method: "Runtime.evaluate",
+			params: { expression: "1 + 1", returnByValue: true }
+		});
+		assert.equal(evaluated.result?.result?.value, 2, JSON.stringify(evaluated));
+
+		const docReply = await call("debugger-command", {
+			target: { tabId: 7 },
+			method: "DOM.getDocument",
+			params: { depth: 4 }
+		});
+		const rootId = docReply.result?.root?.nodeId;
+		assert.equal(typeof rootId, "number", JSON.stringify(docReply));
+
+		const queried = await call("debugger-command", {
+			target: { tabId: 7 },
+			method: "DOM.querySelector",
+			params: { nodeId: rootId, selector: "#app" }
+		});
+		assert.ok(queried.result?.nodeId > 0, JSON.stringify(queried));
+
+		const html = await call("debugger-command", {
+			target: { tabId: 7 },
+			method: "DOM.getOuterHTML",
+			params: { nodeId: queried.result.nodeId }
+		});
+		assert.match(html.result?.outerHTML ?? "", /Hi/);
+
+		const nav = await call("debugger-command", {
+			target: { tabId: 7 },
+			method: "Page.navigate",
+			params: { url: "https://example.com/next" }
+		});
+		assert.equal(nav.result?.frameId, "sf-main", JSON.stringify(nav));
+		assert.equal(dom.__sfNav, "https://example.com/next");
+
+		const detached = await call("debugger-detach", { target: { tabId: 7 } });
+		assert.equal(detached.ok, true);
+		const afterDetach = await call("debugger-command", {
+			target: { tabId: 7 },
+			method: "Runtime.evaluate",
+			params: { expression: "1" }
+		});
+		assert.match(String(afterDetach.error ?? ""), /not attached/);
+		dom.window.close();
+	} finally {
+		world.dispose();
+	}
+});
+
+test("isolated world content scripts: extension globals stay out of the page, DOM effects apply", async () => {
+	const world = createWorld({ workerMode: "loaded" });
+	try {
+		await world.installFixture("ext-iso", "iso", {
+			"manifest.json": json({
+				manifest_version: 3,
+				name: "Isolated Probe",
+				version: "1.0.0",
+				permissions: ["storage"],
+				content_scripts: [
+					{
+						matches: ["https://example.com/*"],
+						js: ["content.js"],
+						run_at: "document_idle"
+					}
+				]
+			}),
+			"content.js": [
+				"window.__isoProbe = 41;",
+				"document.body.setAttribute('data-iso-ran', 'yes');",
+				"var el = document.createElement('p');",
+				"el.id = 'from-iso';",
+				"document.body.appendChild(el);",
+				""
+			].join("\n")
+		});
+		const { host } = world.makeHost([{ id: 1, url: "https://example.com/page", active: true }]);
+		await host.start();
+
+		const dom = new JSDOM("<!DOCTYPE html><html><head></head><body><p>hi</p></body></html>", {
+			url: "https://example.com/page",
+			runScripts: "dangerously"
+		});
+		await host.applyContentScripts({
+			url: "https://example.com/page",
+			frameWindow: dom.window,
+			frameDocument: dom.window.document
+		});
+		assert.equal(dom.window.__isoProbe, undefined, "extension global must not leak into the page window");
+		assert.equal(dom.window.document.body.getAttribute("data-iso-ran"), "yes", "content script ran against the host DOM");
+		assert.ok(dom.window.document.querySelector("#from-iso"), "created element is in the host document");
 		dom.window.close();
 	} finally {
 		world.dispose();

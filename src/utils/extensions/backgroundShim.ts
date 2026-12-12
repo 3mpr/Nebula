@@ -8,6 +8,12 @@
  * an echoed `id`, and may carry their value as `result`, `items`, `value`,
  * or `payload`. Host events use the kinds `runtime-message`, `tabs-event`,
  * and `alarm-event`; `sendResponse` answers with `runtime-message-result`.
+ * `chrome.webRequest` listeners forward via `webRequest-register` /
+ * `webRequest-unregister` and are dispatched from host `webrequest-event`
+ * messages (blocking listener results return as `webrequest-result`);
+ * `chrome.debugger` forwards via `debugger-attach` / `debugger-detach` /
+ * `debugger-command` / `debugger-getTargets` and is dispatched from host
+ * `debugger-event` / `debugger-detached` messages.
  * Action namespaces (action/browserAction/pageAction) share kind `action`
  * and are distinguished by `payload.name` plus an op prefix for the legacy
  * namespaces. Runtime ports use `port-connect`/`port-connected`/
@@ -1586,32 +1592,68 @@ export function backgroundShimSource(
     }
   };
 
-  var webRequestWarned = false;
-  function createWebRequestEvent() {
+  var webRequestRegistries = {};
+  var webRequestListenerCounter = 0;
+  function createWebRequestEvent(eventName) {
     var ctl = createEvent();
+    var entries = webRequestRegistries[eventName];
+    if (!entries) {
+      entries = [];
+      webRequestRegistries[eventName] = entries;
+    }
+    function findEntry(fn) {
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].fn === fn) return entries[i];
+      }
+      return null;
+    }
     return {
-      addListener: function (fn) {
-        if (!webRequestWarned) {
-          webRequestWarned = true;
-          try {
-            if (typeof console !== 'undefined' && console && typeof console.warn === 'function') {
-              console.warn('chrome.webRequest listeners do not fire in Superfission v1');
-            }
-          } catch (err) {}
+      addListener: function (fn, filter, extraInfoSpec) {
+        if (typeof fn !== 'function') return;
+        var entry = findEntry(fn);
+        if (!entry) {
+          webRequestListenerCounter += 1;
+          entry = { listenerId: 'wrl-' + webRequestListenerCounter, fn: fn, filter: null, extraInfoSpec: [] };
+          entries.push(entry);
+          ctl.event.addListener(fn);
         }
-        if (typeof fn === 'function') ctl.event.addListener(fn);
+        entry.filter = filter === undefined || filter === null ? null : filter;
+        entry.extraInfoSpec = extraInfoSpec === undefined || extraInfoSpec === null ? [] : extraInfoSpec;
+        try {
+          request('webRequest-register', {
+            event: eventName,
+            listenerId: entry.listenerId,
+            filter: entry.filter,
+            extraInfoSpec: entry.extraInfoSpec
+          }).catch(function () {});
+        } catch (err) {}
       },
-      removeListener: ctl.event.removeListener,
-      hasListener: ctl.event.hasListener
+      removeListener: function (fn) {
+        var entry = findEntry(fn);
+        ctl.event.removeListener(fn);
+        if (!entry) return;
+        for (var i = 0; i < entries.length; i++) {
+          if (entries[i] === entry) {
+            entries.splice(i, 1);
+            break;
+          }
+        }
+        try {
+          request('webRequest-unregister', { event: eventName, listenerId: entry.listenerId }).catch(function () {});
+        } catch (err) {}
+      },
+      hasListener: function (fn) {
+        return !!findEntry(fn);
+      }
     };
   }
   var webRequest = {
-    onBeforeRequest: createWebRequestEvent(),
-    onBeforeSendHeaders: createWebRequestEvent(),
-    onHeadersReceived: createWebRequestEvent(),
-    onBeforeRedirect: createWebRequestEvent(),
-    onCompleted: createWebRequestEvent(),
-    onErrorOccurred: createWebRequestEvent()
+    onBeforeRequest: createWebRequestEvent('onBeforeRequest'),
+    onBeforeSendHeaders: createWebRequestEvent('onBeforeSendHeaders'),
+    onHeadersReceived: createWebRequestEvent('onHeadersReceived'),
+    onBeforeRedirect: createWebRequestEvent('onBeforeRedirect'),
+    onCompleted: createWebRequestEvent('onCompleted'),
+    onErrorOccurred: createWebRequestEvent('onErrorOccurred')
   };
 
   function stubWindowObject(id) {
@@ -2653,7 +2695,45 @@ export function backgroundShimSource(
   var gcm = { register: makeRejectFn('gcm.register'), unregister: makeRejectFn('gcm.unregister'), send: makeRejectFn('gcm.send'), onMessage: createEvent().event, onMessagesDeleted: createEvent().event, onSendError: createEvent().event };
   var captivePortal = { getState: function () { var s = takeCallback(Array.prototype.slice.call(arguments)); return invoke(Promise.resolve('unlocked_portal'), s.callback); }, onStateChanged: createEvent().event };
   var search = { query: makeRejectFn('search.query') };
-  var debuggerApi = { attach: makeRejectFn('debugger.attach'), detach: makeRejectFn('debugger.detach'), sendCommand: makeRejectFn('debugger.sendCommand'), getTargets: function () { var s = takeCallback(Array.prototype.slice.call(arguments)); return invoke(Promise.resolve([]), s.callback); }, onEvent: createEvent().event, onDetach: createEvent().event };
+  var debuggerOnEvent = createEvent();
+  var debuggerOnDetach = createEvent();
+  var debuggerApi = {
+    attach: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var target = split.args[0] !== undefined ? split.args[0] : null;
+      var requiredActions = null;
+      if (Array.isArray(split.args[1])) requiredActions = split.args[1];
+      else if (typeof split.args[1] === 'string') requiredActions = [split.args[1]];
+      var payload = { target: target };
+      if (requiredActions !== null) payload.requiredActions = requiredActions;
+      var promise = request('debugger-attach', payload).then(voidValue);
+      return invoke(promise, split.callback);
+    },
+    detach: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var target = split.args[0] !== undefined ? split.args[0] : null;
+      var promise = request('debugger-detach', { target: target }).then(voidValue);
+      return invoke(promise, split.callback);
+    },
+    sendCommand: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var target = split.args[0] !== undefined ? split.args[0] : null;
+      var method = typeof split.args[1] === 'string' ? split.args[1] : '';
+      var commandParams = isObject(split.args[2]) ? split.args[2] : {};
+      var promise = request('debugger-command', { target: target, method: method, params: commandParams }).then(function (res) { return res; });
+      return invoke(promise, split.callback);
+    },
+    getTargets: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var promise = request('debugger-getTargets', {}).then(
+        function (res) { return Array.isArray(res) ? res : []; },
+        function () { return []; }
+      );
+      return invoke(promise, split.callback);
+    },
+    onEvent: debuggerOnEvent.event,
+    onDetach: debuggerOnDetach.event
+  };
   var proxyApi = { settings: makeSettingStub({ mode: 'system' }), onProxyError: createEvent().event };
   var nativeMessaging = { connectNative: makeRejectFn('nativeMessaging.connectNative'), sendNativeMessage: makeRejectFn('nativeMessaging.sendNativeMessage') };
   var enterprise = { deviceAttributes: { getDirectoryDeviceId: makeRejectFn('enterprise.deviceAttributes.getDirectoryDeviceId') } };
@@ -3103,6 +3183,95 @@ export function backgroundShimSource(
     if (target) target.fire(changes, area);
     storageOnChanged.fire(changes, area);
   }
+  function replyWebRequest(id, results) {
+    if (id === null || id === undefined) return;
+    try {
+      postToHost({ ns: NS, extId: EXT_ID, kind: 'webrequest-result', id: id, payload: { results: results } });
+    } catch (err) {}
+  }
+  function dispatchWebRequestEvent(data) {
+    try {
+      var payload = payloadOf(data);
+      if (!isObject(payload)) return;
+      var wrEvent = typeof payload.event === 'string' ? payload.event : '';
+      var wrDetails = hasOwn(payload, 'details') ? payload.details : payload;
+      var wrId = hasOwn(payload, 'id') ? payload.id : (hasOwn(data, 'id') ? data.id : undefined);
+      var entries = webRequestRegistries[wrEvent] || [];
+      var isBlocking = wrEvent === 'onBeforeRequest' || wrEvent === 'onBeforeSendHeaders' || wrEvent === 'onHeadersReceived';
+      if (!isBlocking) {
+        var snapshot = entries.slice();
+        for (var i = 0; i < snapshot.length; i++) {
+          try {
+            snapshot[i].fn(wrDetails);
+          } catch (err) {}
+        }
+        replyWebRequest(wrId, []);
+        return;
+      }
+      (function () {
+        var chain = Promise.resolve([]);
+        var snapshotBlocking = entries.slice();
+        for (var j = 0; j < snapshotBlocking.length; j++) {
+          (function (entry) {
+            chain = chain.then(function (acc) {
+              var raw;
+              try {
+                raw = entry.fn(wrDetails);
+              } catch (err) {
+                acc.push(null);
+                return acc;
+              }
+              var timer = null;
+              var timeoutPromise = new Promise(function (resolve) {
+                timer = setTimeout(function () { resolve(null); }, 5000);
+              });
+              return Promise.race([Promise.resolve(raw), timeoutPromise]).then(
+                function (value) {
+                  if (timer !== null) {
+                    try {
+                      clearTimeout(timer);
+                    } catch (err2) {}
+                  }
+                  acc.push(value === undefined ? null : value);
+                  return acc;
+                },
+                function () {
+                  if (timer !== null) {
+                    try {
+                      clearTimeout(timer);
+                    } catch (err2) {}
+                  }
+                  acc.push(null);
+                  return acc;
+                }
+              );
+            });
+          })(snapshotBlocking[j]);
+        }
+        chain.then(
+          function (results) { replyWebRequest(wrId, results); },
+          function () { replyWebRequest(wrId, []); }
+        );
+      })();
+    } catch (err) {
+      try {
+        var fallbackPayload = payloadOf(data);
+        var fallbackId = isObject(fallbackPayload) && hasOwn(fallbackPayload, 'id') ? fallbackPayload.id : (hasOwn(data, 'id') ? data.id : undefined);
+        replyWebRequest(fallbackId, []);
+      } catch (err2) {}
+    }
+  }
+  function dispatchDebuggerEvent(data, kind) {
+    try {
+      var payload = payloadOf(data);
+      if (!isObject(payload)) return;
+      if (kind === 'debugger-detached') {
+        debuggerOnDetach.fire(payload.source, payload.reason);
+      } else {
+        debuggerOnEvent.fire(payload.source, payload.method, payload.params);
+      }
+    } catch (err) {}
+  }
   function handleHostMessage(event) {
     if (event && event.isTrusted === false) return;
     var data;
@@ -3210,6 +3379,14 @@ export function backgroundShimSource(
         else if (we.event === 'removed') windowsOnRemoved.fire(we.windowId);
         else if (we.event === 'focusChanged') windowsOnFocusChanged.fire(we.windowId);
       }
+      return;
+    }
+    if (kind === 'webrequest-event') {
+      dispatchWebRequestEvent(data);
+      return;
+    }
+    if (kind === 'debugger-event' || kind === 'debugger-detached') {
+      dispatchDebuggerEvent(data, kind);
       return;
     }
     if (kind === 'tabs-event') {

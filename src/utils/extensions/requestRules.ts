@@ -10,10 +10,10 @@
  *   `updateDynamicRules` / `updateSessionRules` APIs.
  *
  * Supported actions: `block`, `redirect` (literal `url`,
- * `regexSubstitution`, or `extensionPath`), and `allow`
+ * `regexSubstitution`, or `extensionPath`), `allow`
  * (`allowAllRequests` also maps to allow; `upgradeScheme` maps to an
- * https redirect). `modifyHeaders` rules are stored (so `getRules`
- * round-trips them) but never win evaluation.
+ * https redirect), and `modifyHeaders` (request/response header
+ * operations; see {@link RequestRuleEngine.collectHeaderOps}).
  *
  * Supported conditions: `urlFilter` (with `*` wildcards, `|` start/end
  * anchors, and `^` separator matching), `regexFilter`, `resourceTypes` /
@@ -23,11 +23,11 @@
  * `requestMethods` / `excludedRequestMethods`.
  *
  * Evaluation order: higher `priority` wins; ties break by action
- * (block > redirect > allow), then by load order.
+ * (block > redirect > modifyHeaders > allow), then by load order.
  */
 
 export type DnrRuleKind = "static" | "dynamic" | "session";
-export type DnrActionType = "block" | "redirect" | "allow";
+export type DnrActionType = "block" | "redirect" | "allow" | "modifyHeaders";
 
 export interface DnrRedirect {
 	url?: string;
@@ -36,9 +36,17 @@ export interface DnrRedirect {
 	[key: string]: unknown;
 }
 
+export interface DnrHeaderOp {
+	header: string;
+	operation: string;
+	value?: string;
+}
+
 export interface DnrAction {
 	type: string;
 	redirect?: DnrRedirect;
+	requestHeaders?: DnrHeaderOp[];
+	responseHeaders?: DnrHeaderOp[];
 	[key: string]: unknown;
 }
 
@@ -91,6 +99,16 @@ export interface RuleEvaluation {
 	rulesetId?: string;
 	kind?: DnrRuleKind;
 	priority?: number;
+	/** Sanitized header ops, populated only when the winner is `modifyHeaders`. */
+	requestHeaders?: DnrHeaderOp[];
+	responseHeaders?: DnrHeaderOp[];
+}
+
+export interface SwRuleSnapshot {
+	extId: string;
+	kind: DnrRuleKind;
+	rulesetId?: string;
+	rule: DnrRule;
 }
 
 export interface MatchedRule {
@@ -109,7 +127,7 @@ export interface EvaluateOptions {
 	extIds?: Iterable<string>;
 }
 
-type EffectiveAction = DnrActionType | "upgradeScheme" | null;
+type EffectiveAction = DnrActionType | "upgradeScheme" | "modifyHeaders" | null;
 
 interface CompiledRule {
 	extId: string;
@@ -137,10 +155,11 @@ interface ExtBuckets {
 }
 
 const ACTION_RANK: Record<string, number> = {
-	block: 3,
-	redirect: 2,
-	allow: 1,
-	upgradeScheme: 2
+	block: 5,
+	redirect: 4,
+	upgradeScheme: 4,
+	modifyHeaders: 2,
+	allow: 1
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -289,7 +308,43 @@ function effectiveActionOf(rule: DnrRule): EffectiveAction {
 	if (raw === "redirect") return "redirect";
 	if (raw === "allow" || raw === "allowallrequests") return "allow";
 	if (raw === "upgradescheme") return "upgradeScheme";
+	if (raw === "modifyheaders") return "modifyHeaders";
 	return null;
+}
+
+const VALID_HEADER_OPERATIONS = new Set(["set", "append", "remove"]);
+const MAX_HEADER_NAME_LENGTH = 128;
+const MAX_HEADER_VALUE_LENGTH = 4096;
+const MAX_HEADER_OPS_PER_LIST = 200;
+
+/**
+ * Sanitizes raw header operations into fresh {@link DnrHeaderOp} clones.
+ * An op is dropped when its header is not a non-empty string (after
+ * trimming) of at most 128 chars, its operation (lowercased) is not one
+ * of `set`/`append`/`remove`, or — for `set`/`append` — its value is not
+ * a string of at most 4096 chars. `remove` ops ignore any value. At most
+ * `limit` ops are returned.
+ */
+function sanitizeHeaderOps(value: unknown, limit: number = MAX_HEADER_OPS_PER_LIST): DnrHeaderOp[] {
+	if (!Array.isArray(value) || limit <= 0) return [];
+	const result: DnrHeaderOp[] = [];
+	for (const entry of value) {
+		if (result.length >= limit) break;
+		if (!isRecord(entry)) continue;
+		if (typeof entry.header !== "string") continue;
+		const header = entry.header.trim();
+		if (header.length === 0 || header.length > MAX_HEADER_NAME_LENGTH) continue;
+		if (typeof entry.operation !== "string") continue;
+		const operation = entry.operation.trim().toLowerCase();
+		if (!VALID_HEADER_OPERATIONS.has(operation)) continue;
+		if (operation === "remove") {
+			result.push({ header, operation });
+			continue;
+		}
+		if (typeof entry.value !== "string" || entry.value.length > MAX_HEADER_VALUE_LENGTH) continue;
+		result.push({ header, operation, value: entry.value });
+	}
+	return result;
 }
 
 function substituteRegex(substitution: string, match: RegExpExecArray | string[]): string {
@@ -703,7 +758,7 @@ export class RequestRuleEngine {
 
 	/**
 	 * Every rule matching the request, best first (priority, then action
-	 * rank block > redirect > allow, then load order).
+	 * rank block > redirect > modifyHeaders > allow, then load order).
 	 */
 	matches(
 		url: string,
@@ -777,7 +832,90 @@ export class RequestRuleEngine {
 		};
 		if (best.rulesetId) evaluation.rulesetId = best.rulesetId;
 		if (best.redirectUrl !== undefined) evaluation.redirectUrl = best.redirectUrl;
+		if (best.action === "modifyHeaders") {
+			evaluation.requestHeaders = sanitizeHeaderOps(best.rule.action?.requestHeaders);
+			evaluation.responseHeaders = sanitizeHeaderOps(best.rule.action?.responseHeaders);
+		}
 		return evaluation;
+	}
+
+	/**
+	 * Collects header operations from ALL matching `modifyHeaders` rules,
+	 * in {@link matches} order (priority descending, then action rank,
+	 * then load order). Each op is sanitized (see `sanitizeHeaderOps`):
+	 * trimmed non-empty header of at most 128 chars, lowercased
+	 * `set`/`append`/`remove` operation, string value of at most 4096
+	 * chars for `set`/`append` (`remove` ignores value); at most 200 ops
+	 * per list.
+	 *
+	 * Chrome semantics: header modification only applies when the overall
+	 * winning action (`matches()[0]`) is `modifyHeaders`. If a
+	 * higher-priority (or higher-ranked at equal priority) block, redirect,
+	 * or allow rule outranks the modifyHeaders rules, both lists are empty.
+	 */
+	collectHeaderOps(
+		url: string,
+		resourceType?: string,
+		initiator?: EvaluateInitiatorInput,
+		options?: EvaluateOptions
+	): { requestHeaders: DnrHeaderOp[]; responseHeaders: DnrHeaderOp[] } {
+		const matched = this.matches(url, resourceType, initiator, options);
+		if (matched.length === 0 || matched[0].action !== "modifyHeaders") {
+			return { requestHeaders: [], responseHeaders: [] };
+		}
+		const requestHeaders: DnrHeaderOp[] = [];
+		const responseHeaders: DnrHeaderOp[] = [];
+		for (const entry of matched) {
+			if (entry.action !== "modifyHeaders") continue;
+			if (requestHeaders.length < MAX_HEADER_OPS_PER_LIST) {
+				requestHeaders.push(
+					...sanitizeHeaderOps(
+						entry.rule.action?.requestHeaders,
+						MAX_HEADER_OPS_PER_LIST - requestHeaders.length
+					)
+				);
+			}
+			if (responseHeaders.length < MAX_HEADER_OPS_PER_LIST) {
+				responseHeaders.push(
+					...sanitizeHeaderOps(
+						entry.rule.action?.responseHeaders,
+						MAX_HEADER_OPS_PER_LIST - responseHeaders.length
+					)
+				);
+			}
+		}
+		return { requestHeaders, responseHeaders };
+	}
+
+	/**
+	 * Returns cloned rules for ENABLED rules only, for feeding the
+	 * service-worker copy (`public/sw.js`) so subresource requests can be
+	 * evaluated in the SW. Static rules whose ruleset is disabled
+	 * (`bucket.rulesets.get(id) === false`) are excluded; anonymous static
+	 * rules (no rulesetId) and all dynamic/session rules are included.
+	 * Order is by extension insertion, then load order (`seq`).
+	 */
+	snapshotRulesForSw(): Array<{ extId: string; kind: DnrRuleKind; rulesetId?: string; rule: DnrRule }> {
+		const snapshot: Array<{ extId: string; kind: DnrRuleKind; rulesetId?: string; rule: DnrRule }> = [];
+		for (const [extId, bucket] of this.byExt.entries()) {
+			const entries: CompiledRule[] = [];
+			for (const entry of bucket.static) {
+				if (entry.rulesetId && bucket.rulesets.get(entry.rulesetId) === false) continue;
+				entries.push(entry);
+			}
+			entries.push(...bucket.dynamic, ...bucket.session);
+			entries.sort((a, b) => a.seq - b.seq);
+			for (const entry of entries) {
+				const item: { extId: string; kind: DnrRuleKind; rulesetId?: string; rule: DnrRule } = {
+					extId,
+					kind: entry.kind,
+					rule: clone(entry.rule)
+				};
+				if (entry.rulesetId) item.rulesetId = entry.rulesetId;
+				snapshot.push(item);
+			}
+		}
+		return snapshot;
 	}
 }
 

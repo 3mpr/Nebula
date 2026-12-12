@@ -79,6 +79,7 @@ import {
     serializeConsoleValue, summarizeNetwork,
     type DevConsoleEntry, type DevConsoleLevel, type DevElementSnapshot, type DevNetworkEntry,
 } from "./features/devtools";
+import type { CdpTargetAdapter } from "./extensions/cdp";
 import { SPACE_ORIGIN } from "astro:env/client";
 
 type TabGroupColor = "blue" | "cyan" | "purple" | "green" | "yellow" | "red";
@@ -277,7 +278,10 @@ interface ExtensionHostLike {
         frameDocument?: Document | null;
         subFrames?: ExtensionFrameInfo[];
     }): Promise<void>;
-    executeInTab?(tabId: number, code: string, frameId?: number): Promise<unknown>;
+    executeInTab?(tabId: number, code: string, frameId?: number, world?: string): Promise<unknown>;
+    handleLiveWebRequest?(input: any, eventName: string): Promise<any>;
+    fireWebRequestEvent?(eventName: string, input: any): void;
+    syncNetworkToServiceWorker?(): void;
     insertCssInTab?(tabId: number, css: string[], frameId?: number, origin?: string): Promise<void>;
     removeCssInTab?(tabId: number, css: string[], frameId?: number): Promise<void>;
     registerExtFrame?(extId: string, win: Window, kind: "tab" | "popup" | "options" | "sidePanel", tabId?: number): void;
@@ -563,6 +567,8 @@ export function defineBrowserWorkspace(): void {
         private extensionNames = new Map<string, string>();
         private matchPatternFn?: (pattern: string, url: string) => boolean;
         private scriptingModuleCache?: typeof import("./extensions/scripting");
+        private isolatedWorldModuleCache?: typeof import("./extensions/isolatedWorld");
+        private cdpNodeMaps = new Map<string, { ids: WeakMap<object, number>; byId: Map<number, unknown>; next: number }>();
         private agentDescribes = new Map<string, AgentDescribeBinding>();
 
         private element<T extends HTMLElement>(selector: string): T {
@@ -5360,8 +5366,27 @@ export function defineBrowserWorkspace(): void {
                     confirmPermissions: async (extId: string, permissions: string[], hostPatterns: string[]): Promise<boolean> =>
                         this.extensionConfirmPermissions(extId, permissions, hostPatterns),
                     uiLocale: /(?:^|\/)jp(?:\/|$)/.test(window.location.pathname) ? "ja" : "en",
-                    executeInTab: async (tabId: number, code: string, frameId?: number): Promise<unknown> =>
-                        this.extensionExecuteInTab(tabId, code, frameId),
+                    executeInTab: async (tabId: number, code: string, frameId?: number, world?: string): Promise<unknown> =>
+                        this.extensionExecuteInTab(tabId, code, frameId, world),
+                    onNetworkRulesChanged: (snapshot: { version: 1; rules: unknown[] }): void => {
+                        try {
+                            navigator.serviceWorker?.controller?.postMessage({
+                                type: "superfission:dnr-sync",
+                                snapshot,
+                            });
+                        } catch {}
+                    },
+                    onWebRequestSync: (info: { armedEvents: string[]; prefilterHosts: string[] }): void => {
+                        try {
+                            navigator.serviceWorker?.controller?.postMessage({
+                                type: "superfission:webrequest-sync",
+                                armedEvents: info.armedEvents,
+                                prefilterHosts: info.prefilterHosts,
+                            });
+                        } catch {}
+                    },
+                    debuggerTargetForTab: (tabId: number): CdpTargetAdapter | null =>
+                        this.debuggerAdapterForTab(tabId),
                     insertCssInTab: async (tabId: number, css: string[], frameId?: number, origin?: string): Promise<void> =>
                         this.extensionInsertCssInTab(tabId, css, frameId, origin),
                     removeCssInTab: async (tabId: number, css: string[], frameId?: number): Promise<void> =>
@@ -5400,6 +5425,43 @@ export function defineBrowserWorkspace(): void {
                 // which validates the sender.
                 window.addEventListener("message", (event) => {
                     this.handleExtensionMessage(event, host as ExtensionHostLike);
+                }, { signal });
+                // Service-worker network bridge: the SW evaluates DNR rules
+                // locally, but live chrome.webRequest blocking listeners
+                // run in extension workers, so the SW asks this client to
+                // dispatch the event through the host. It also says hello
+                // after (re)activation so we re-sync rules/arming state.
+                navigator.serviceWorker?.addEventListener("message", (event) => {
+                    const data = event.data as { type?: unknown; event?: unknown; details?: unknown } | null;
+                    if (!data || typeof data !== "object") return;
+                    if (data.type === "superfission:dnr-hello") {
+                        try { host.syncNetworkToServiceWorker?.(); } catch {}
+                        return;
+                    }
+                    if (data.type === "superfission:webrequest-notify") {
+                        try {
+                            host.fireWebRequestEvent?.(
+                                String(data.event ?? ""),
+                                data.details as never,
+                            );
+                        } catch {}
+                        return;
+                    }
+                    if (data.type !== "superfission:webrequest-query") return;
+                    const port = event.ports?.[0];
+                    if (!port) return;
+                    void (async () => {
+                        let decision: unknown = null;
+                        try {
+                            decision = host.handleLiveWebRequest
+                                ? await host.handleLiveWebRequest(data.details as never, String(data.event ?? ""))
+                                : null;
+                        } catch {
+                            decision = null;
+                        }
+                        try { port.postMessage({ decision }); } catch {}
+                        try { port.close(); } catch {}
+                    })();
                 }, { signal });
                 await host.start();
                 if (!this.current(signal)) return;
@@ -6976,7 +7038,92 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
-        private async extensionExecuteInTab(tabId: number, code: string, frameId?: number): Promise<unknown> {
+        private debuggerAdapterForTab(tabId: number): CdpTargetAdapter | null {
+            const resolved = this.extensionTabById(tabId);
+            if (!resolved?.tab) return null;
+            const tab = resolved.tab;
+            let maps = this.cdpNodeMaps.get(tab.id);
+            if (!maps) {
+                maps = { ids: new WeakMap(), byId: new Map(), next: 1 };
+                this.cdpNodeMaps.set(tab.id, maps);
+            }
+            const nodeMaps = maps;
+            const winOf = (): (Window & Record<string, any>) | null =>
+                (tab.iframe?.contentWindow as (Window & Record<string, any>) | null | undefined) ?? null;
+            const docOf = (): Document | null => tab.iframe?.contentDocument ?? null;
+            return {
+                targetId: String(tabId),
+                url: () => this.sfDisplay(tab) ?? tab.url ?? "",
+                title: () => tab.title || "",
+                evaluateMain: (expression: string): unknown => {
+                    const win = winOf();
+                    if (!win || typeof win.eval !== "function") throw new Error("Tab frame is not available");
+                    return win.eval(expression);
+                },
+                evaluateIsolated: async (expression: string): Promise<unknown> => {
+                    const doc = docOf();
+                    const win = winOf();
+                    if (!doc || !win) throw new Error("Tab frame is not available");
+                    const isolated = await this.loadIsolatedWorldModule();
+                    const world = await isolated.acquireIsolatedWorld(doc, win as Window, `cdp-${tab.id}`);
+                    return world.eval(expression);
+                },
+                documentRoot: () => docOf()?.documentElement ?? null,
+                nodeIdFor: (node: unknown): number => {
+                    if (!node || typeof node !== "object") return 0;
+                    const existing = nodeMaps.ids.get(node as object);
+                    if (existing !== undefined) return existing;
+                    const id = nodeMaps.next++;
+                    nodeMaps.ids.set(node as object, id);
+                    nodeMaps.byId.set(id, node);
+                    return id;
+                },
+                nodeForId: (id: number): unknown | null => nodeMaps.byId.get(id) ?? null,
+                navigate: (url: string): void => { void this.navigate(url, tab); },
+                reload: (): void => { this.reloadTab(tab); },
+                layoutMetrics: () => {
+                    const win = winOf();
+                    const doc = docOf();
+                    const rootEl = doc?.documentElement;
+                    return {
+                        contentWidth: rootEl?.scrollWidth ?? win?.innerWidth ?? 0,
+                        contentHeight: rootEl?.scrollHeight ?? win?.innerHeight ?? 0,
+                        viewportWidth: win?.innerWidth ?? rootEl?.clientWidth ?? 0,
+                        viewportHeight: win?.innerHeight ?? rootEl?.clientHeight ?? 0,
+                    };
+                },
+                networkEntries: () => {
+                    try { this.hookDevtoolsFrame(tab); } catch {}
+                    const win = winOf();
+                    return parseNetworkEntries(win?.__sfDevtoolsNetwork);
+                },
+                consoleEntries: () => {
+                    try { this.hookDevtoolsFrame(tab); } catch {}
+                    const win = winOf();
+                    return parseConsoleEntries(win?.__sfDevtoolsLogs);
+                },
+            };
+        }
+
+        private async loadIsolatedWorldModule(): Promise<typeof import("./extensions/isolatedWorld")> {
+            if (this.isolatedWorldModuleCache) return this.isolatedWorldModuleCache;
+            const mod = await import("./extensions/isolatedWorld");
+            this.isolatedWorldModuleCache = mod;
+            return mod;
+        }
+
+        private async extensionExecuteInTab(tabId: number, code: string, frameId?: number, world?: string): Promise<unknown> {
+            if (String(world ?? "ISOLATED").toUpperCase() === "ISOLATED") {
+                const target = this.extensionScriptingTarget(tabId, frameId);
+                const isolated = await this.loadIsolatedWorldModule();
+                let isolatedWorld: Awaited<ReturnType<typeof isolated.acquireIsolatedWorld>>;
+                try {
+                    isolatedWorld = await isolated.acquireIsolatedWorld(target.doc, target.win, "__scripting__");
+                } catch {
+                    throw new Error("Extension scripting isolated world is unavailable for this tab.");
+                }
+                return isolatedWorld.eval(typeof code === "string" ? code : String(code ?? ""));
+            }
             // Validate before loading the scripting module so tabs without a
             // readable frame reject promptly (and the import can fail gracefully).
             this.extensionScriptingTarget(tabId, frameId);
@@ -10834,10 +10981,31 @@ export function defineBrowserWorkspace(): void {
             list.scrollTop = list.scrollHeight;
         }
 
-        private executeDevtoolsConsole(code: string): void {
+        private async executeDevtoolsConsole(code: string, world?: string): Promise<void> {
             const jp = this.isJapanese();
             this.pushDevtoolsLocal("command", `> ${code}`);
             const tab = this.active();
+            if (world === "isolated") {
+                const doc = tab?.iframe?.contentDocument;
+                const winForWorld = tab?.iframe?.contentWindow as Window | null | undefined;
+                if (!tab || !doc || !winForWorld) {
+                    this.pushDevtoolsLocal("system", jp
+                        ? "分離ワールドを実行できるページフレームがありません。"
+                        : "No page frame to run an isolated world in.");
+                    this.renderDevtoolsConsole();
+                    return;
+                }
+                try {
+                    const isolated = await this.loadIsolatedWorldModule();
+                    const isolatedWorld = await isolated.acquireIsolatedWorld(doc, winForWorld, "devtools-console");
+                    const result = await isolatedWorld.eval(code);
+                    this.pushDevtoolsLocal("result", serializeConsoleValue(result));
+                } catch (error) {
+                    this.pushDevtoolsLocal("error", serializeConsoleValue(error));
+                }
+                this.renderDevtoolsConsole();
+                return;
+            }
             const win = tab?.iframe?.contentWindow as (Window & Record<string, any>) | null | undefined;
             if (!win || typeof win.eval !== "function") {
                 this.pushDevtoolsLocal("system", jp
@@ -10873,7 +11041,8 @@ export function defineBrowserWorkspace(): void {
                 }
                 this.devtoolsConsoleHistoryIndex = -1;
                 if (input) input.value = "";
-                this.executeDevtoolsConsole(code);
+                const worldSelect = this.querySelector<HTMLSelectElement>("[data-devtools-console-world]");
+                void this.executeDevtoolsConsole(code, worldSelect?.value === "isolated" ? "isolated" : "main");
                 return;
             }
             if (form.hasAttribute("data-devtools-attr-form")) {

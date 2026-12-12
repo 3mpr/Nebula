@@ -11,6 +11,7 @@ const workerSource = await readFile(
 test('static worker imports its bundled scripts relative to the package directory', () => {
 	assert.deepEqual(createWorker().imports, [
 		'./scram-controller/controller.sw.js',
+		'./dnr-sw.js',
 		'./marketplace-config.js'
 	]);
 });
@@ -175,6 +176,139 @@ test('package HTML is rehosted with HTML MIME without intercepting proxy or rang
 		undefined
 	);
 	assert.equal(fetched.length, 1);
+});
+
+test('static worker evaluates synced DNR rules and bridged webRequest decisions for proxied subresources', async () => {
+	const dnrSource = await readFile(
+		new URL('../../public/dnr-sw.js', import.meta.url),
+		'utf8'
+	);
+	const handlers = {};
+	const bridged = [];
+	const client = {
+		postMessage(message, ports) {
+			bridged.push(message);
+			const port = ports?.[0];
+			if (port) {
+				queueMicrotask(() => {
+					try { port.postMessage({ decision: { cancel: true } }); } catch {}
+				});
+			}
+		}
+	};
+	const self = {
+		location: { origin: 'https://nebula.example' },
+		clients: {
+			get: async () => client,
+			claim: async () => {},
+			matchAll: async () => [client]
+		},
+		skipWaiting: async () => {},
+		addEventListener(type, handler) {
+			handlers[type] = handler;
+		}
+	};
+	const context = {
+		self,
+		$scramjetController: {
+			shouldRoute: () => true,
+			route: async () =>
+				new Response('proxied-body', {
+					status: 200,
+					headers: { 'x-a': '1', 'content-type': 'text/plain' }
+				})
+		},
+		Headers,
+		MessageChannel,
+		Request,
+		Response,
+		URL,
+		console,
+		setTimeout,
+		clearTimeout
+	};
+	context.importScripts = (...scripts) => {
+		for (const script of scripts) {
+			if (script.includes('dnr-sw')) vm.runInContext(dnrSource, context);
+		}
+	};
+	vm.createContext(context);
+	vm.runInContext(workerSource, context);
+
+	const proxied = real =>
+		`https://nebula.example/study/science/ctrl1/frame1/${encodeURIComponent(real)}`;
+	async function fetchProxied(real) {
+		let result;
+		handlers.fetch({
+			request: new Request(proxied(real)),
+			clientId: 'tab1',
+			respondWith(promise) {
+				result = Promise.resolve(promise);
+			},
+			waitUntil() {}
+		});
+		return result;
+	}
+
+	// No rules synced yet: requests pass through to the proxy route.
+	assert.equal((await fetchProxied('https://ads.example/banner.js')).status, 200);
+
+	handlers.message({
+		data: {
+			type: 'superfission:dnr-sync',
+			snapshot: {
+				version: 1,
+				rules: [
+					{
+						extId: 'ext1',
+						kind: 'dynamic',
+						rule: {
+							id: 1,
+							action: { type: 'block' },
+							condition: { urlFilter: '*ads.example*' }
+						}
+					},
+					{
+						extId: 'ext1',
+						kind: 'dynamic',
+						rule: {
+							id: 2,
+							action: {
+								type: 'modifyHeaders',
+								responseHeaders: [
+									{ header: 'x-test', operation: 'set', value: 'yes' }
+								]
+							},
+							condition: { urlFilter: '*example.com/ok*' }
+						}
+					}
+				]
+			}
+		}
+	});
+
+	const blocked = await fetchProxied('https://ads.example/banner.js');
+	assert.equal(blocked.status, 403, 'DNR block rule applies in the worker');
+
+	const modified = await fetchProxied('https://example.com/ok');
+	assert.equal(modified.status, 200);
+	assert.equal(modified.headers.get('x-test'), 'yes', 'DNR response header op applies');
+	assert.equal(await modified.text(), 'proxied-body');
+
+	// Live webRequest: the SW bridges to the client and honors cancel.
+	handlers.message({
+		data: {
+			type: 'superfission:webrequest-sync',
+			armedEvents: ['onBeforeRequest'],
+			prefilterHosts: ['*']
+		}
+	});
+	const bridgedBlock = await fetchProxied('https://www.example.com/anything.js');
+	assert.equal(bridgedBlock.status, 403, 'webRequest cancel from the client blocks');
+	assert.ok(
+		bridged.some(m => m.type === 'superfission:webrequest-query' && m.event === 'onBeforeRequest'),
+		'worker bridged an onBeforeRequest query to the client'
+	);
 });
 
 test('Scramjet controller keeps its encoded navigation prefix beneath the package root', async () => {

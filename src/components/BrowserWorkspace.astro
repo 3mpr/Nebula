@@ -573,6 +573,10 @@ const tips = locale === "jp"
         <span aria-hidden="true">&rsaquo;</span>
         <label class="workspace-sr" for="workspace-devtools-console-input">JavaScript console</label>
         <input id="workspace-devtools-console-input" data-devtools-console-input type="text" placeholder="Type JavaScript and press Enter — $0 is the selected element" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <select data-devtools-console-world aria-label="Execution world" title="Execution world: MAIN (page) or ISOLATED (extension realm)">
+          <option value="main">MAIN</option>
+          <option value="isolated">ISOLATED</option>
+        </select>
         <button type="submit">Run</button>
       </form>
     </section>
@@ -1110,6 +1114,7 @@ const tips = locale === "jp"
   nebula-browser .workspace-devtools-console-form { display: flex; align-items: center; gap: 6px; }
   nebula-browser .workspace-devtools-console-form input { flex: 1; min-width: 0; height: 34px; padding: 0 10px; border: 1px solid var(--workspace-border); border-radius: 9px; background: var(--workspace-input); color: var(--workspace-text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
   nebula-browser .workspace-devtools-console-form button { flex: 0 0 auto; min-height: 32px; padding: 5px 12px; border: 1px solid var(--workspace-border); border-radius: 999px; background: var(--workspace-toolbar); font-size: 11px; font-weight: 600; }
+  nebula-browser .workspace-devtools-console-form select { flex: 0 0 auto; height: 34px; padding: 0 8px; border: 1px solid var(--workspace-border); border-radius: 9px; background: var(--workspace-input); color: var(--workspace-text); font-size: 11px; font-weight: 600; }
   nebula-browser .workspace-devtools-tree { flex: 1; min-height: 80px; overflow-y: auto; padding: 6px; border: 1px solid var(--workspace-border); border-radius: 10px; background: var(--workspace-surface); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
   nebula-browser .workspace-devtools-tree-row { display: block; width: 100%; text-align: left; padding: 2px 6px; border-radius: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   nebula-browser .workspace-devtools-tree-row:hover { background: var(--workspace-hover); }

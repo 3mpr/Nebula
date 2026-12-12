@@ -1,4 +1,5 @@
 importScripts('./scram-controller/controller.sw.js');
+importScripts('./dnr-sw.js');
 importScripts('./marketplace-config.js');
 
 const workerScope = self.registration?.scope
@@ -31,7 +32,13 @@ async function clearOldStaticCaches() {
 
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', event =>
-	event.waitUntil(Promise.all([self.clients.claim(), clearOldStaticCaches()]))
+	event.waitUntil(
+		Promise.all([
+			self.clients.claim(),
+			clearOldStaticCaches(),
+			broadcastDnrHello()
+		])
+	)
 );
 
 function isStaticAsset(request, url) {
@@ -416,6 +423,29 @@ self.addEventListener('message', event => {
 		notifyReviveWaiters();
 		return;
 	}
+	if (data.type === 'superfission:dnr-sync') {
+		try {
+			sfDnrEngine =
+				typeof SF_DNR !== 'undefined' && data.snapshot
+					? SF_DNR.compile(data.snapshot)
+					: null;
+		} catch {
+			sfDnrEngine = null;
+		}
+		return;
+	}
+	if (data.type === 'superfission:webrequest-sync') {
+		try {
+			sfWebRequestArmed.clear();
+			for (const name of Array.isArray(data.armedEvents) ? data.armedEvents : []) {
+				sfWebRequestArmed.add(String(name));
+			}
+			sfWebRequestHosts = Array.isArray(data.prefilterHosts)
+				? data.prefilterHosts.map(h => String(h).toLowerCase()).slice(0, 500)
+				: [];
+		} catch {}
+		return;
+	}
 	if (
 		data.type === 'superfission:sw-ping' &&
 		event.ports &&
@@ -463,7 +493,312 @@ function isProxiedFramePath(url) {
 
 const ROUTE_TIMEOUT_MS = 25000;
 
+// --- Extension network interception (DNR + live webRequest) ---
+// The page mirrors its enabled declarativeNetRequest snapshot here
+// (superfission:dnr-sync) after every rules mutation; subresource
+// requests are evaluated in this worker BEFORE scramjet routing, so
+// block/redirect/header rules apply to script/xhr/image/sub_frame
+// loads that never pass through page JS. Blocking answers 403 (a
+// service worker cannot synthesize ERR_BLOCKED_BY_CLIENT) and
+// redirects are re-proxied through the original frame prefix so the
+// target stays inside the proxy. Live chrome.webRequest listeners
+// run in extension workers: matching requests are bridged to the
+// owning client over a MessageChannel (4s budget, then fail open).
+let sfDnrEngine = null;
+const sfWebRequestArmed = new Set();
+let sfWebRequestHosts = [];
+
+function sfHeadersToArray(headers) {
+	try {
+		return [...headers.entries()]
+			.slice(0, 100)
+			.map(([name, value]) => ({ name, value }));
+	} catch {
+		return [];
+	}
+}
+
+function sfHostPrefilter(url) {
+	if (!sfWebRequestHosts.length) return true;
+	try {
+		const host = new URL(url).hostname.toLowerCase();
+		return sfWebRequestHosts.some(
+			h => h === '*' || host === h || host.endsWith('.' + h)
+		);
+	} catch {
+		return false;
+	}
+}
+
+async function broadcastDnrHello() {
+	try {
+		const clients = await self.clients.matchAll({
+			includeUncontrolled: true,
+			type: 'window'
+		});
+		for (const client of clients) {
+			try {
+				client.postMessage({ type: 'superfission:dnr-hello' });
+			} catch {}
+		}
+	} catch {}
+}
+
+async function sfBridgeWebRequest(event, eventName, details) {
+	try {
+		if (!event.clientId || typeof MessageChannel !== 'function') return null;
+		const client = await self.clients.get(event.clientId);
+		if (!client) return null;
+		return await new Promise(resolve => {
+			let settled = false;
+			const channel = new MessageChannel();
+			const finish = value => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				try {
+					channel.port1.onmessage = null;
+					channel.port1.close();
+				} catch {}
+				resolve(value);
+			};
+			const timer = setTimeout(() => finish(null), 4000);
+			channel.port1.onmessage = e => finish(e.data?.decision ?? null);
+			channel.port1.onmessageerror = () => finish(null);
+			try {
+				client.postMessage(
+					{ type: 'superfission:webrequest-query', event: eventName, details },
+					[channel.port2]
+				);
+			} catch {
+				finish(null);
+			}
+		});
+	} catch {
+		return null;
+	}
+}
+
+function sfNotifyWebRequest(event, eventName, details) {
+	try {
+		if (!event.clientId) return;
+		const pending = self.clients.get(event.clientId);
+		if (pending && typeof pending.then === 'function') {
+			pending
+				.then(client => {
+					try {
+						client?.postMessage({
+							type: 'superfission:webrequest-notify',
+							event: eventName,
+							details
+						});
+					} catch {}
+				})
+				.catch(() => {});
+		}
+	} catch {}
+}
+
+function sfBlockedResponse() {
+	return new Response('Blocked by extension network rules.', {
+		status: 403,
+		headers: {
+			'content-type': 'text/plain; charset=utf-8',
+			'cache-control': 'no-store'
+		}
+	});
+}
+
+function sfRedirectResponse(event, url) {
+	try {
+		if (
+			typeof url !== 'string' ||
+			!(url.startsWith('https://') || url.startsWith('http://'))
+		) {
+			// chrome-extension:// targets cannot be served by this worker.
+			return new Response('', {
+				status: 404,
+				headers: { 'cache-control': 'no-store' }
+			});
+		}
+		const prefix = SF_DNR.framePrefixOf(event.request.url);
+		if (!prefix) return sfBlockedResponse();
+		return new Response(null, {
+			status: 307,
+			headers: {
+				location: SF_DNR.proxiedUrlFor(prefix, url),
+				'cache-control': 'no-store'
+			}
+		});
+	} catch {
+		return sfBlockedResponse();
+	}
+}
+
+function sfApplyResponseHeaders(response, ops) {
+	try {
+		if (!response || !ops?.length) return response;
+		const pairs = SF_DNR.applyHeaderOps([...response.headers.entries()], ops);
+		const headers = new Headers();
+		for (const [name, value] of pairs) headers.append(name, value);
+		const nullBody = [204, 205, 304].includes(response.status);
+		return new Response(nullBody ? null : response.body, {
+			status: response.status,
+			statusText: response.statusText,
+			headers
+		});
+	} catch {
+		return response;
+	}
+}
+
+function sfHeaderListSetOps(existingPairs, desiredList) {
+	const desired = Array.isArray(desiredList) ? desiredList : [];
+	const ops = desired
+		.filter(h => h && typeof h.name === 'string' && h.name)
+		.map(h => ({ header: h.name, operation: 'set', value: String(h.value ?? '') }));
+	const keep = new Set(ops.map(o => o.header.toLowerCase()));
+	for (const [name] of existingPairs) {
+		if (!keep.has(String(name).toLowerCase())) {
+			ops.push({ header: String(name), operation: 'remove' });
+		}
+	}
+	return ops;
+}
+
+async function sfInterceptedRoute(event) {
+	const plain = () => routePlain(event);
+	try {
+		if (typeof SF_DNR === 'undefined') return plain();
+		if (!sfDnrEngine && !sfWebRequestArmed.size) return plain();
+		const req = event.request;
+		if (!req) return plain();
+		const decoded = SF_DNR.decodeProxiedUrl(req.url);
+		if (!decoded) return plain();
+		const initiator = req.referrer
+			? (SF_DNR.decodeProxiedUrl(req.referrer) ?? req.referrer)
+			: '';
+		const resourceType = SF_DNR.resourceTypeFromDestination(
+			req.destination,
+			req.mode
+		);
+		const baseDetails = {
+			url: decoded,
+			method: req.method,
+			resourceType,
+			initiator,
+			tabId: -1,
+			requestHeaders: sfHeadersToArray(req.headers)
+		};
+		const prefiltered = sfHostPrefilter(decoded);
+		if (sfWebRequestArmed.has('onBeforeRequest') && prefiltered) {
+			const decision = await sfBridgeWebRequest(
+				event,
+				'onBeforeRequest',
+				baseDetails
+			);
+			if (decision?.cancel) return sfBlockedResponse();
+			if (typeof decision?.redirectUrl === 'string' && decision.redirectUrl) {
+				return sfRedirectResponse(event, decision.redirectUrl);
+			}
+		}
+		let verdict = null;
+		if (sfDnrEngine) {
+			verdict = SF_DNR.evaluate(sfDnrEngine, {
+				url: decoded,
+				method: req.method,
+				resourceType,
+				initiator,
+				tabId: -1
+			});
+		}
+		if (verdict?.action === 'block') return sfBlockedResponse();
+		if (verdict?.action === 'redirect' && verdict.redirectUrl) {
+			return sfRedirectResponse(event, verdict.redirectUrl);
+		}
+		let requestOps = Array.isArray(verdict?.requestHeaderOps)
+			? [...verdict.requestHeaderOps]
+			: [];
+		const responseOps = Array.isArray(verdict?.responseHeaderOps)
+			? [...verdict.responseHeaderOps]
+			: [];
+		if (sfWebRequestArmed.has('onBeforeSendHeaders') && prefiltered) {
+			const decision = await sfBridgeWebRequest(
+				event,
+				'onBeforeSendHeaders',
+				baseDetails
+			);
+			if (decision?.cancel) return sfBlockedResponse();
+			if (typeof decision?.redirectUrl === 'string' && decision.redirectUrl) {
+				return sfRedirectResponse(event, decision.redirectUrl);
+			}
+			if (Array.isArray(decision?.requestHeaders)) {
+				requestOps = sfHeaderListSetOps(
+					[...req.headers.entries()],
+					decision.requestHeaders
+				);
+			}
+		}
+		let routeEvent = event;
+		if (requestOps.length && (req.method === 'GET' || req.method === 'HEAD')) {
+			try {
+				const pairs = SF_DNR.applyHeaderOps(
+					[...req.headers.entries()],
+					requestOps
+				);
+				const headers = new Headers();
+				for (const [name, value] of pairs) headers.append(name, value);
+				const clonedRequest = new Request(req, { headers });
+				routeEvent = {
+					request: clonedRequest,
+					clientId: event.clientId,
+					waitUntil:
+						typeof event.waitUntil === 'function'
+							? event.waitUntil.bind(event)
+							: undefined
+				};
+			} catch {
+				routeEvent = event;
+			}
+		}
+		let response = await routePlain(routeEvent);
+		if (sfWebRequestArmed.has('onHeadersReceived') && prefiltered) {
+			const decision = await sfBridgeWebRequest(event, 'onHeadersReceived', {
+				...baseDetails,
+				responseHeaders: sfHeadersToArray(response.headers),
+				statusCode: response.status
+			});
+			if (decision?.cancel) return sfBlockedResponse();
+			if (typeof decision?.redirectUrl === 'string' && decision.redirectUrl) {
+				return sfRedirectResponse(event, decision.redirectUrl);
+			}
+			if (Array.isArray(decision?.responseHeaders)) {
+				response = sfApplyResponseHeaders(
+					response,
+					sfHeaderListSetOps([...response.headers.entries()], decision.responseHeaders)
+				);
+			}
+		}
+		if (responseOps.length) {
+			response = sfApplyResponseHeaders(response, responseOps);
+		}
+		if (sfWebRequestArmed.has('onCompleted')) {
+			sfNotifyWebRequest(event, 'onCompleted', {
+				...baseDetails,
+				statusCode: response.status
+			});
+		}
+		return response;
+	} catch {
+		return plain();
+	}
+}
+
 function routeWithTimeout(event) {
+	return sfInterceptedRoute(event);
+}
+
+function routePlain(event) {
 	let timer;
 	const routed = Promise.resolve().then(() => $scramjetController.route(event));
 	const timeout = new Promise(resolve => {
