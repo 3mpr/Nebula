@@ -13,6 +13,26 @@ import * as browserData from '../src/utils/browserData.ts';
 import { spaceGamesUrl } from '../src/utils/space-origin.ts';
 import * as agentTools from '../src/utils/agentTools.ts';
 import * as browserLink from '../src/utils/browserLink.ts';
+import * as commandPalette from '../src/utils/features/commandPalette.ts';
+import * as customSearchEngines from '../src/utils/features/customSearchEngines.ts';
+import * as memorySaver from '../src/utils/features/memorySaver.ts';
+import * as toolkitNotes from '../src/utils/features/notes.ts';
+import * as toolkitCollections from '../src/utils/features/collections.ts';
+import * as sessionSnapshots from '../src/utils/features/sessionSnapshots.ts';
+import * as oneTab from '../src/utils/features/oneTab.ts';
+import * as downloadManager from '../src/utils/features/downloadManager.ts';
+import * as firefoxView from '../src/utils/features/firefoxView.ts';
+import * as workspaces from '../src/utils/features/workspaces.ts';
+import * as containers from '../src/utils/features/containers.ts';
+import * as profiles from '../src/utils/features/profiles.ts';
+import * as sitePermissions from '../src/utils/features/sitePermissions.ts';
+import * as readingProgress from '../src/utils/features/readingProgress.ts';
+import * as privacyReport from '../src/utils/features/privacyReport.ts';
+import * as autoTranslateRules from '../src/utils/features/autoTranslateRules.ts';
+import * as autofillProfiles from '../src/utils/features/autofillProfiles.ts';
+import * as mouseGestures from '../src/utils/features/mouseGestures.ts';
+import * as tilingLayouts from '../src/utils/features/tilingLayouts.ts';
+import * as taskManager from '../src/utils/features/taskManager.ts';
 import { nebulaScrub } from './scrub.ts';
 import { emitStaticRouteFormats, STATIC_FORMATS } from './staticFormats.ts';
 import { buildLocalizedStaticSvg, emitLocalizedRouteSvgs, rehostStaticHtmlFiles } from './svgHost.ts';
@@ -188,7 +208,27 @@ async function startWorkspace(xml, route) {
 		'./agentTools': agentTools,
 		'./space-origin': { spaceGamesUrl },
 		'astro:env/client': { SPACE_ORIGIN: '' },
-		'./browserData': browserData
+		'./browserData': browserData,
+		'./features/commandPalette': commandPalette,
+		'./features/customSearchEngines': customSearchEngines,
+		'./features/memorySaver': memorySaver,
+		'./features/notes': toolkitNotes,
+		'./features/collections': toolkitCollections,
+		'./features/sessionSnapshots': sessionSnapshots,
+		'./features/oneTab': oneTab,
+		'./features/downloadManager': downloadManager,
+		'./features/firefoxView': firefoxView,
+		'./features/workspaces': workspaces,
+		'./features/containers': containers,
+		'./features/profiles': profiles,
+		'./features/sitePermissions': sitePermissions,
+		'./features/readingProgress': readingProgress,
+		'./features/privacyReport': privacyReport,
+		'./features/autoTranslateRules': autoTranslateRules,
+		'./features/autofillProfiles': autofillProfiles,
+		'./features/mouseGestures': mouseGestures,
+		'./features/tilingLayouts': tilingLayouts,
+		'./features/taskManager': taskManager
 	};
 	const context = dom.getInternalVMContext();
 	context.Error = Error;

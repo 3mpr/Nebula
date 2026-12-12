@@ -21,6 +21,58 @@ import {
 } from "./tabCapture";
 import { browserLinkDestination } from "./browserLink";
 import { isDestructiveText, isSensitiveField, registerAgentExecutor } from "./agentTools";
+import {
+    movePaletteSelection, rankPaletteItems, sanitizePaletteItems,
+    type PaletteItem, type RankedPaletteItem,
+} from "./features/commandPalette";
+import { mergeWithBuiltIns, parseSearchEngines, resolveKeywordSearch, type SearchEngineShortcut } from "./features/customSearchEngines";
+import { sanitizeMemorySaverOptions, selectDiscardCandidates } from "./features/memorySaver";
+import {
+    createNote as createToolkitNote, parseNotes, serializeNotes, sortNotes, togglePinned as toggleNotePinned,
+    type BrowserNote,
+} from "./features/notes";
+import {
+    addToCollection, createCollection, deleteCollection, parseCollections, serializeCollections, type Collection,
+} from "./features/collections";
+import {
+    createSnapshot, deleteSnapshot, parseSessionSnapshots, restorePlan, serializeSessionSnapshots, type SessionSnapshot,
+} from "./features/sessionSnapshots";
+import {
+    collapseTabsToList, exportListAsText, parseOneTabLists, restorePages, serializeOneTabLists, type OneTabList,
+} from "./features/oneTab";
+import {
+    createDownload as createFeatureDownload, parseDownloads, sanitizeFilename,
+    transitionDownload as transitionFeatureDownload, uniqueFilename,
+    type DownloadItem as FeatureDownloadItem,
+} from "./features/downloadManager";
+import { groupViewEntries, parseViewEntries } from "./features/firefoxView";
+import {
+    assignTab as assignTabWorkspace, createWorkspace, parseWorkspaceState, resolveWorkspaceForUrl, serializeWorkspaces,
+    type WorkspaceState,
+} from "./features/workspaces";
+import {
+    containerForUrl, ensureDefaultContainer, parseContainerState, serializeContainerState, type ContainerState,
+} from "./features/containers";
+import {
+    createProfile, parseProfiles, serializeProfiles, type BrowserProfile,
+} from "./features/profiles";
+import {
+    getPermission, parseSitePermissionSets, serializeSitePermissionSets, setPermission,
+    PERMISSIONS, type PermissionName, type SitePermissionSet,
+} from "./features/sitePermissions";
+import {
+    countWords, parseReadingProgressList, recordProgress as recordReadingProgress, resumeEntryFor,
+    estimateReadingMinutes, minutesLeft, serializeReadingProgress, upsertProgress,
+    type ReadingProgress,
+} from "./features/readingProgress";
+import { analyzePrivacy, summarizePrivacy } from "./features/privacyReport";
+import { parseTranslatePrefs, parseTranslateRules, decideTranslate, addOrReplaceRule, type TranslatePrefs, type TranslateRule } from "./features/autoTranslateRules";
+import {
+    createAutofillProfile, parseAutofillProfiles, serializeAutofillProfiles, autocompleteFieldMap, type AutofillProfile,
+} from "./features/autofillProfiles";
+import { DEFAULT_GESTURES, parseGestureBindings, resolveGesture, type GestureBinding, type GesturePoint } from "./features/mouseGestures";
+import { computeTiling, type TilingLayout } from "./features/tilingLayouts";
+import { canEndTask, sanitizeTaskRows, sortTaskRows, summarizeTasks, formatMemoryMb } from "./features/taskManager";
 import { SPACE_ORIGIN } from "astro:env/client";
 
 type TabGroupColor = "blue" | "cyan" | "purple" | "green" | "yellow" | "red";
@@ -63,6 +115,10 @@ interface BrowserTab {
     swRetries?: number;
     agentRefs?: Map<number, Element>;
     agentFingerprints?: Map<number, string>;
+    // Toolkit assignments (containers/workspaces/profiles feature modules).
+    containerId?: string;
+    workspaceId?: string;
+    profileId?: string;
 }
 
 const VERTICAL_TABS_KEY = "superfission-vertical-tabs";
@@ -298,6 +354,23 @@ const SITE_GLYPHS: Array<[string, string]> = [
 const STORAGE_KEY = "browserWorkspace";
 const HOST_ZOOM_KEY = "browserWorkspaceZoom";
 const CUSTOM_SHORTCUTS_KEY = "superfission-custom-shortcuts";
+const TOOLKIT_NOTES_KEY = "superfission-toolkit-notes";
+const TOOLKIT_COLLECTIONS_KEY = "superfission-toolkit-collections";
+const TOOLKIT_SNAPSHOTS_KEY = "superfission-toolkit-snapshots";
+const TOOLKIT_ONETAB_KEY = "superfission-toolkit-onetab";
+const TOOLKIT_DOWNLOADS_KEY = "superfission-toolkit-downloads";
+const TOOLKIT_PERMISSIONS_KEY = "superfission-toolkit-site-permissions";
+const TOOLKIT_WORKSPACES_KEY = "superfission-toolkit-workspaces";
+const TOOLKIT_CONTAINERS_KEY = "superfission-toolkit-containers";
+const TOOLKIT_PROFILES_KEY = "superfission-toolkit-profiles";
+const TOOLKIT_ACTIVE_PROFILE_KEY = "superfission-toolkit-active-profile";
+const TOOLKIT_SEARCH_ENGINES_KEY = "superfission-toolkit-search-engines";
+const TOOLKIT_AUTOFILL_KEY = "superfission-toolkit-autofill";
+const TOOLKIT_TRANSLATE_RULES_KEY = "superfission-toolkit-translate-rules";
+const TOOLKIT_TRANSLATE_PREFS_KEY = "superfission-toolkit-translate-prefs";
+const TOOLKIT_READING_PROGRESS_KEY = "superfission-toolkit-reading-progress";
+const TOOLKIT_GESTURES_KEY = "superfission-toolkit-gestures";
+const TOOLKIT_GESTURES_ENABLED_KEY = "superfission-toolkit-gestures-enabled";
 const READING_LIST_KEY = "superfission-reading-list";
 const AUTO_DISCARD_KEY = "superfission-auto-discard";
 const CLOSED_TABS_KEY = "superfission-closed-tabs";
@@ -442,6 +515,30 @@ export function defineBrowserWorkspace(): void {
         private sidePanelFrames = new Map<Window, string>();
         // chrome.tabs.sendMessage: envelopes posted into tab frames whose
         // content-script replies are correlated here before host routing.
+        private paletteOpen = false;
+        private paletteIndex = -1;
+        private paletteRanked: RankedPaletteItem[] = [];
+        private toolkitOpen = false;
+        private toolkitNotes: BrowserNote[] = [];
+        private toolkitCollections: Collection[] = [];
+        private toolkitSnapshots: SessionSnapshot[] = [];
+        private toolkitOneTabLists: OneTabList[] = [];
+        private toolkitDownloads: FeatureDownloadItem[] = [];
+        private toolkitPermissions: SitePermissionSet[] = [];
+        private toolkitWorkspaces: WorkspaceState = parseWorkspaceState(null);
+        private toolkitContainers: ContainerState = parseContainerState(null);
+        private toolkitProfiles: BrowserProfile[] = [];
+        private toolkitActiveProfileId = "";
+        private toolkitSearchEngines: SearchEngineShortcut[] = [];
+        private toolkitAutofill: AutofillProfile[] = [];
+        private toolkitTranslateRules: TranslateRule[] = [];
+        private toolkitTranslatePrefs: TranslatePrefs = parseTranslatePrefs(null);
+        private toolkitReadingProgress: ReadingProgress[] = [];
+        private toolkitGestureBindings: GestureBinding[] = [];
+        private gesturesEnabled = false;
+        private gesturePoints: GesturePoint[] | null = null;
+        private gestureSuppressContextMenuAt = 0;
+        private tilingLayout: TilingLayout | null = null;
         private pendingTabMessages = new Map<string, { resolve: (value: unknown) => void; reject: (err: Error) => void; sourceWin: Window; timer: ReturnType<typeof setTimeout> }>();
         private tabMessageCounter = 0;
         private extensionNames = new Map<string, string>();
@@ -495,6 +592,8 @@ export function defineBrowserWorkspace(): void {
             this.closeMediaSessions();
             this.closeGroupContextMenu();
             this.closeShortcutsPopover();
+            this.closeCommandPalette();
+            this.closeToolkit();
             this.closeFindBar();
             this.closeTabSearch();
             this.closeSiteInfo();
@@ -606,6 +705,7 @@ export function defineBrowserWorkspace(): void {
                 this.readingList = [];
             }
             this.updateReadingListBadge();
+            this.loadToolkitStores();
             try {
                 const rawRatio = Number(localStorage.getItem(SPLIT_RATIO_KEY));
                 if (Number.isFinite(rawRatio) && rawRatio > 0) this.splitRatio = this.clampSplitRatio(rawRatio);
@@ -760,6 +860,47 @@ export function defineBrowserWorkspace(): void {
                 event.preventDefault();
                 this.saveBookmarkPopover();
             }, { signal });
+            const paletteInput = this.querySelector<HTMLInputElement>("[data-command-input]");
+            paletteInput?.addEventListener("input", () => this.renderCommandPalette(paletteInput.value), { signal });
+            paletteInput?.addEventListener("keydown", (event) => {
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                    event.preventDefault();
+                    this.paletteIndex = movePaletteSelection(this.paletteIndex, event.key === "ArrowDown" ? 1 : -1, this.paletteRanked.length);
+                    this.renderCommandPalette(paletteInput.value, { keepQuery: true });
+                } else if (event.key === "Enter") {
+                    event.preventDefault();
+                    const ranked = this.paletteRanked[this.paletteIndex] ?? this.paletteRanked[0];
+                    if (ranked) this.executePaletteItem(ranked.item);
+                } else if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    this.closeCommandPalette();
+                }
+            }, { signal });
+            this.querySelector<HTMLElement>("[data-toolkit]")?.addEventListener("submit", (event) => {
+                this.handleToolkitFormSubmit(event as SubmitEvent);
+            }, { signal });
+            const stageEl = this.querySelector<HTMLElement>("[data-stage]");
+            stageEl?.addEventListener("pointerdown", (event) => {
+                if (!this.gesturesEnabled || event.button !== 2) return;
+                this.gesturePoints = [{ x: event.clientX, y: event.clientY }];
+            }, { signal });
+            stageEl?.addEventListener("pointermove", (event) => {
+                if (this.gesturePoints && event.buttons === 2) this.gesturePoints.push({ x: event.clientX, y: event.clientY });
+            }, { signal });
+            stageEl?.addEventListener("pointerup", (event) => {
+                if (!this.gesturePoints || event.button !== 2) return;
+                const points = this.gesturePoints;
+                this.gesturePoints = null;
+                const resolved = resolveGesture(points, this.toolkitGestureBindings);
+                if (resolved.sequence) {
+                    this.gestureSuppressContextMenuAt = Date.now();
+                    this.executeGestureAction(resolved.binding?.action ?? "", resolved.sequence);
+                }
+            }, { signal });
+            stageEl?.addEventListener("contextmenu", (event) => {
+                if (Date.now() - this.gestureSuppressContextMenuAt < 800) event.preventDefault();
+            }, { signal, capture: true });
             this.querySelector<HTMLFormElement>("[data-folder-form]")?.addEventListener("submit", (event) => {
                 event.preventDefault();
                 const input = this.querySelector<HTMLInputElement>("[data-folder-rename-input]");
@@ -1329,6 +1470,7 @@ export function defineBrowserWorkspace(): void {
                 zoomSeeded: opts?.zoom !== undefined,
                 discarded: opts?.discarded ?? false,
                 ephemeral: opts?.ephemeral === true,
+                profileId: this.toolkitActiveProfileId || undefined,
             };
             const groupBefore = opts?.groupColor ? this.captureTabGroupStates() : undefined;
             const pinnedBoundary = this.pinnedCount();
@@ -1401,6 +1543,8 @@ export function defineBrowserWorkspace(): void {
                 if (this.mediaSessionsOpen) this.closeMediaSessions();
                 this.closeGroupContextMenu();
                 this.closeShortcutsPopover();
+                this.closeCommandPalette();
+                this.closeToolkit();
                 this.closeBookmarkPopover(false);
                 this.hideOmniboxSuggestions();
             }
@@ -1573,6 +1717,18 @@ export function defineBrowserWorkspace(): void {
                     dot.setAttribute("aria-hidden", "true");
                     wrapper.append(dot);
                 }
+                if (tab.containerId && tab.containerId !== "default") {
+                    const container = this.toolkitContainers.containers.find((item) => item.id === tab.containerId);
+                    if (container) {
+                        const dot = document.createElement("span");
+                        dot.className = "workspace-tab-container-dot";
+                        dot.dataset.containerColor = container.color;
+                        dot.style.background = container.color;
+                        dot.setAttribute("aria-hidden", "true");
+                        dot.title = container.name;
+                        wrapper.append(dot);
+                    }
+                }
                 if (tab.muted || tab.audible) {
                     const muteBtn = document.createElement("button");
                     muteBtn.type = "button";
@@ -1617,6 +1773,7 @@ export function defineBrowserWorkspace(): void {
                 focusTarget('[role="tab"][aria-selected="true"]');
             }
             if (this.mediaSessionsOpen) this.renderMediaSessions();
+            if (this.tilingLayout) this.applyTilingStyles();
             this.syncToolbarNav();
             const previewBox = this.querySelector<HTMLElement>("[data-tab-preview]");
             if (this.tabPreviewTabId && previewBox && !previewBox.hidden) {
@@ -2239,12 +2396,42 @@ export function defineBrowserWorkspace(): void {
 
         private sweepAutoDiscard(): void {
             if (this.autoDiscardMinutes === null) return;
-            const threshold = this.autoDiscardMinutes * 60_000;
+            if (this.autoDiscardMinutes === 0) {
+                // Historical workspace setting: 0 means "immediately". The
+                // memory-saver module clamps to a 5-minute product minimum,
+                // so keep the original immediate sweep for this value only.
+                const immediateNow = Date.now();
+                for (const tab of [...this.tabs]) {
+                    if (tab.id === this.activeId || tab.pinned || tab.audible || tab.loading || !tab.lastActivatedAt) continue;
+                    if (immediateNow - tab.lastActivatedAt < 0) continue;
+                    this.discardTab(tab.id, { silent: true });
+                }
+                return;
+            }
+            const options = sanitizeMemorySaverOptions({ enabled: true, inactiveMinutes: this.autoDiscardMinutes });
             const now = Date.now();
-            for (const tab of [...this.tabs]) {
-                if (tab.id === this.activeId || tab.pinned || tab.audible || tab.loading || !tab.lastActivatedAt) continue;
-                if (now - tab.lastActivatedAt < threshold) continue;
-                this.discardTab(tab.id, { silent: true });
+            const hasUnsavedInput = (candidate: BrowserTab): boolean => {
+                try {
+                    const fields = candidate.iframe?.contentDocument?.querySelectorAll("input, textarea") ?? [];
+                    return Array.from(fields).some((field) => {
+                        const el = field as HTMLInputElement;
+                        return typeof el.value === "string" && el.value !== (el.defaultValue ?? "");
+                    });
+                } catch { return false; }
+            };
+            const candidates = this.tabs.map((tab) => ({
+                id: tab.id,
+                lastActiveAt: tab.lastActivatedAt ?? 0,
+                audible: !!tab.audible,
+                pinned: !!tab.pinned,
+                discarded: !!tab.discarded,
+                isActive: tab.id === this.activeId || tab.id === this.splitSecondaryId,
+                loading: !!tab.loading,
+                hasUnsavedInput: hasUnsavedInput(tab),
+                ephemeral: !!tab.ephemeral,
+            }));
+            for (const candidate of selectDiscardCandidates(candidates, now, options)) {
+                this.discardTab(candidate.id, { silent: true });
             }
         }
 
@@ -3309,6 +3496,10 @@ export function defineBrowserWorkspace(): void {
             } else if (mod && event.shiftKey && key === "a") {
                 event.preventDefault();
                 this.toggleTabSearch();
+            } else if (mod && event.shiftKey && key === "p") {
+                event.preventDefault();
+                if (this.paletteOpen) this.closeCommandPalette();
+                else this.openCommandPalette();
             } else if (mod && event.shiftKey && key === "o") {
                 event.preventDefault();
                 this.showLibrary("bookmarks");
@@ -3390,7 +3581,13 @@ export function defineBrowserWorkspace(): void {
                 event.preventDefault();
                 this.traverseNav(this.active(), "forward");
             } else if (event.key === "Escape") {
-                if (this.tabMenuTargetId) {
+                if (this.paletteOpen) {
+                    event.preventDefault();
+                    this.closeCommandPalette();
+                } else if (this.toolkitOpen) {
+                    event.preventDefault();
+                    this.closeToolkit();
+                } else if (this.tabMenuTargetId) {
                     event.preventDefault();
                     this.closeTabContextMenu();
                 } else if (this.groupMenuKey) {
@@ -3822,7 +4019,18 @@ export function defineBrowserWorkspace(): void {
                     ]);
                 if (!current()) return;
                 const template = engine && Object.prototype.hasOwnProperty.call(SearchEngines, engine) ? SearchEngines[engine] : SearchEngines.ddg;
-                let url = direct ?? directHostUrl ?? (sf !== undefined ? this.internalUrl(sf) : resolveAddress(input, template));
+                const keywordSearch = sf === undefined && !direct && !isDirectHost
+                    ? resolveKeywordSearch(input, mergeWithBuiltIns(this.toolkitSearchEngines))
+                    : null;
+                let url = direct ?? directHostUrl ?? keywordSearch?.url ?? (sf !== undefined ? this.internalUrl(sf) : resolveAddress(input, template));
+                if (sf === undefined && !target.panelKind) {
+                    try {
+                        const container = containerForUrl(url, this.toolkitContainers.containers, this.toolkitContainers.rules);
+                        if (container) target.containerId = container.id;
+                        const workspace = resolveWorkspaceForUrl(url, this.toolkitWorkspaces.workspaces);
+                        if (workspace) target.workspaceId = workspace.id;
+                    } catch {}
+                }
                 if (sf === "downloads") {
                     target.loading = false;
                     this.showLibrary("downloads");
@@ -5524,8 +5732,33 @@ export function defineBrowserWorkspace(): void {
                 doc.addEventListener("pointerdown", () => {
                     this.closePageContextMenu();
                 }, true);
+                doc.addEventListener("pointerdown", (event) => {
+                    const ev = event as MouseEvent;
+                    if (!this.gesturesEnabled || ev.button !== 2 || !ev.isTrusted) return;
+                    this.gesturePoints = [{ x: ev.clientX, y: ev.clientY }];
+                }, true);
+                doc.addEventListener("pointermove", (event) => {
+                    const ev = event as MouseEvent;
+                    if (this.gesturePoints && ev.buttons === 2) this.gesturePoints.push({ x: ev.clientX, y: ev.clientY });
+                }, true);
+                doc.addEventListener("pointerup", (event) => {
+                    const ev = event as MouseEvent;
+                    if (!this.gesturePoints || ev.button !== 2 || !ev.isTrusted) return;
+                    const points = this.gesturePoints;
+                    this.gesturePoints = null;
+                    const resolved = resolveGesture(points, this.toolkitGestureBindings);
+                    if (resolved.sequence) {
+                        this.gestureSuppressContextMenuAt = Date.now();
+                        ev.preventDefault();
+                        this.executeGestureAction(resolved.binding?.action ?? "", resolved.sequence);
+                    }
+                }, true);
                 doc.addEventListener("contextmenu", (event) => {
                     const ev = event as MouseEvent;
+                    if (Date.now() - this.gestureSuppressContextMenuAt < 800) {
+                        ev.preventDefault();
+                        return;
+                    }
                     if (!ev.isTrusted || ev.defaultPrevented) return;
                     if (!tab.frame || !tab.iframe) return;
                     const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
@@ -8215,6 +8448,7 @@ export function defineBrowserWorkspace(): void {
                 ["Ctrl+Shift+A", "タブを検索"],
                 ["Ctrl+Shift+V", "垂直タブを切り替え"],
                 ["Ctrl+Shift+L", "Superfission Lens"],
+                ["Ctrl+Shift+P", "コマンドパレット"],
                 ["Ctrl+J / Ctrl+H / Ctrl+Shift+O", "ダウンロード / 履歴 / ブックマーク"],
                 ["F11", "全画面表示"],
                 ["Esc", "ポップオーバーを閉じる"],
@@ -8239,6 +8473,7 @@ export function defineBrowserWorkspace(): void {
                 ["Ctrl+Shift+A", "Search tabs"],
                 ["Ctrl+Shift+V", "Toggle vertical tabs"],
                 ["Ctrl+Shift+L", "Superfission Lens"],
+                ["Ctrl+Shift+P", "Command palette"],
                 ["Ctrl+J / Ctrl+H / Ctrl+Shift+O", "Downloads / History / Bookmarks"],
                 ["F11", "Toggle fullscreen"],
                 ["Esc", "Close popover"],
@@ -8891,12 +9126,22 @@ export function defineBrowserWorkspace(): void {
         }
 
         private recordDownload(filename: string, url: string): void {
+            const cleanName = uniqueFilename(sanitizeFilename(filename), this.downloads.map((item) => item.filename));
             this.downloads.unshift({
                 id: crypto.randomUUID(),
-                filename,
+                filename: cleanName,
                 url,
                 visitedAt: Date.now(),
             });
+            try {
+                let feature = createFeatureDownload({ filename: cleanName, url });
+                const started = transitionFeatureDownload(feature, "start");
+                if (started) feature = started;
+                const completed = transitionFeatureDownload(feature, "complete");
+                if (completed) feature = completed;
+                this.toolkitDownloads = [feature, ...this.toolkitDownloads].slice(0, 200);
+                localStorage.setItem(TOOLKIT_DOWNLOADS_KEY, JSON.stringify(this.toolkitDownloads));
+            } catch {}
             if (this.downloads.length > 100) this.downloads.length = 100;
             if (this.library === "downloads" && !this.element("[data-library]").hidden) {
                 this.renderLibrary();
@@ -9187,6 +9432,1148 @@ export function defineBrowserWorkspace(): void {
             }
         }
 
+        private toolkitRead(key: string): string | null {
+            try { return localStorage.getItem(key); } catch { return null; }
+        }
+
+        private toolkitReadJson(key: string): unknown {
+            const raw = this.toolkitRead(key);
+            if (!raw) return null;
+            try { return JSON.parse(raw); } catch { return null; }
+        }
+
+        private toolkitStore(key: string, value: string): void {
+            try { localStorage.setItem(key, value); } catch {}
+        }
+
+        private loadToolkitStores(): void {
+            this.toolkitNotes = parseNotes(this.toolkitReadJson(TOOLKIT_NOTES_KEY));
+            this.toolkitCollections = parseCollections(this.toolkitReadJson(TOOLKIT_COLLECTIONS_KEY));
+            this.toolkitSnapshots = parseSessionSnapshots(this.toolkitReadJson(TOOLKIT_SNAPSHOTS_KEY));
+            this.toolkitOneTabLists = parseOneTabLists(this.toolkitReadJson(TOOLKIT_ONETAB_KEY));
+            this.toolkitDownloads = parseDownloads(this.toolkitReadJson(TOOLKIT_DOWNLOADS_KEY));
+            this.toolkitPermissions = parseSitePermissionSets(this.toolkitReadJson(TOOLKIT_PERMISSIONS_KEY));
+            this.toolkitWorkspaces = parseWorkspaceState(this.toolkitRead(TOOLKIT_WORKSPACES_KEY));
+            const containers = parseContainerState(this.toolkitRead(TOOLKIT_CONTAINERS_KEY));
+            this.toolkitContainers = { containers: ensureDefaultContainer(containers.containers), rules: containers.rules };
+            this.toolkitProfiles = parseProfiles(this.toolkitReadJson(TOOLKIT_PROFILES_KEY));
+            if (!this.toolkitProfiles.length) {
+                const created = createProfile([], "Default");
+                if (created) this.toolkitProfiles = [created];
+            }
+            const savedProfile = this.toolkitRead(TOOLKIT_ACTIVE_PROFILE_KEY) ?? "";
+            this.toolkitActiveProfileId = this.toolkitProfiles.some((profile) => profile.id === savedProfile)
+                ? savedProfile
+                : (this.toolkitProfiles.find((profile) => profile.isDefault)?.id ?? this.toolkitProfiles[0]?.id ?? "");
+            this.toolkitSearchEngines = parseSearchEngines(this.toolkitReadJson(TOOLKIT_SEARCH_ENGINES_KEY));
+            this.toolkitAutofill = parseAutofillProfiles(this.toolkitReadJson(TOOLKIT_AUTOFILL_KEY));
+            this.toolkitTranslateRules = parseTranslateRules(this.toolkitReadJson(TOOLKIT_TRANSLATE_RULES_KEY));
+            this.toolkitTranslatePrefs = parseTranslatePrefs(this.toolkitReadJson(TOOLKIT_TRANSLATE_PREFS_KEY));
+            this.toolkitReadingProgress = parseReadingProgressList(this.toolkitReadJson(TOOLKIT_READING_PROGRESS_KEY));
+            const gestures = parseGestureBindings(this.toolkitReadJson(TOOLKIT_GESTURES_KEY));
+            this.toolkitGestureBindings = gestures.length ? gestures : [...DEFAULT_GESTURES];
+            this.gesturesEnabled = this.toolkitRead(TOOLKIT_GESTURES_ENABLED_KEY) === "1";
+        }
+
+        private saveToolkitStores(): void {
+            this.toolkitStore(TOOLKIT_NOTES_KEY, serializeNotes(this.toolkitNotes));
+            this.toolkitStore(TOOLKIT_COLLECTIONS_KEY, serializeCollections(this.toolkitCollections));
+            this.toolkitStore(TOOLKIT_SNAPSHOTS_KEY, serializeSessionSnapshots(this.toolkitSnapshots));
+            this.toolkitStore(TOOLKIT_ONETAB_KEY, serializeOneTabLists(this.toolkitOneTabLists));
+            this.toolkitStore(TOOLKIT_DOWNLOADS_KEY, JSON.stringify(this.toolkitDownloads));
+            this.toolkitStore(TOOLKIT_PERMISSIONS_KEY, serializeSitePermissionSets(this.toolkitPermissions));
+            this.toolkitStore(TOOLKIT_WORKSPACES_KEY, serializeWorkspaces(this.toolkitWorkspaces));
+            this.toolkitStore(TOOLKIT_CONTAINERS_KEY, serializeContainerState(this.toolkitContainers));
+            this.toolkitStore(TOOLKIT_PROFILES_KEY, serializeProfiles(this.toolkitProfiles));
+            this.toolkitStore(TOOLKIT_ACTIVE_PROFILE_KEY, this.toolkitActiveProfileId);
+            this.toolkitStore(TOOLKIT_SEARCH_ENGINES_KEY, JSON.stringify(this.toolkitSearchEngines));
+            this.toolkitStore(TOOLKIT_AUTOFILL_KEY, serializeAutofillProfiles(this.toolkitAutofill));
+            this.toolkitStore(TOOLKIT_TRANSLATE_RULES_KEY, JSON.stringify(this.toolkitTranslateRules));
+            this.toolkitStore(TOOLKIT_TRANSLATE_PREFS_KEY, JSON.stringify(this.toolkitTranslatePrefs));
+            this.toolkitStore(TOOLKIT_READING_PROGRESS_KEY, serializeReadingProgress(this.toolkitReadingProgress));
+            this.toolkitStore(TOOLKIT_GESTURES_KEY, JSON.stringify(this.toolkitGestureBindings));
+            this.toolkitStore(TOOLKIT_GESTURES_ENABLED_KEY, this.gesturesEnabled ? "1" : "0");
+        }
+
+        private buildPaletteItems(): PaletteItem[] {
+            const jp = this.isJapanese();
+            const items: PaletteItem[] = [
+                { id: "cmd:new-tab", kind: "command", title: jp ? "新しいタブ" : "New tab", hint: "Ctrl+T", keywords: ["tab", "add", "create", "blank"] },
+                { id: "cmd:close-tab", kind: "command", title: jp ? "現在のタブを閉じる" : "Close current tab", hint: "Ctrl+W", keywords: ["tab", "close"] },
+                { id: "cmd:reopen-tab", kind: "command", title: jp ? "閉じたタブを再度開く" : "Reopen closed tab", hint: "Ctrl+Shift+T", keywords: ["tab", "restore", "closed"] },
+                { id: "cmd:find", kind: "command", title: jp ? "ページ内検索" : "Find in page", hint: "Ctrl+F", keywords: ["find", "search", "page"] },
+                { id: "cmd:screenshot", kind: "command", title: "Screenshot", hint: "Ctrl+Shift+S", keywords: ["capture", "image", "png"] },
+                { id: "cmd:print", kind: "command", title: jp ? "印刷" : "Print", hint: "Ctrl+P", keywords: ["print"] },
+                { id: "cmd:save-page", kind: "command", title: jp ? "ページを保存" : "Save page", hint: "Ctrl+S", keywords: ["save", "download", "file"] },
+                { id: "cmd:view-source", kind: "command", title: jp ? "ページのソースを表示" : "View page source", hint: "Ctrl+U", keywords: ["source", "html", "code"] },
+                { id: "cmd:translate", kind: "command", title: jp ? "ページを翻訳" : "Translate page", keywords: ["translate", "language"] },
+                { id: "cmd:reader", kind: "command", title: jp ? "リーダーモード" : "Reader mode", keywords: ["reader", "read"] },
+                { id: "cmd:toggle-vertical", kind: "command", title: jp ? "垂直タブを切り替え" : "Toggle vertical tabs", hint: "Ctrl+Shift+V", keywords: ["vertical", "sidebar", "tabs"] },
+                { id: "cmd:tab-search", kind: "command", title: jp ? "タブを検索" : "Search tabs", hint: "Ctrl+Shift+A", keywords: ["tab", "search", "find"] },
+                { id: "cmd:shortcuts", kind: "command", title: jp ? "キーボードショートカット" : "Keyboard shortcuts", keywords: ["shortcuts", "keys", "help"] },
+                { id: "cmd:lens", kind: "command", title: "Superfission Lens", hint: "Ctrl+Shift+L", keywords: ["lens", "ask ai", "capture"] },
+                { id: "cmd:bookmark", kind: "command", title: jp ? "このページをブックマーク" : "Bookmark this page", hint: "Ctrl+D", keywords: ["bookmark", "save"] },
+                { id: "cmd:copy-url", kind: "command", title: jp ? "ページのURLをコピー" : "Copy page URL", hint: "Ctrl+Shift+C", keywords: ["copy", "url", "link"] },
+                { id: "cmd:show-bookmarks", kind: "command", title: jp ? "ブックマークを表示" : "Show bookmarks", hint: "Ctrl+Shift+O", keywords: ["bookmarks", "library"] },
+                { id: "cmd:show-history", kind: "command", title: jp ? "履歴を表示" : "Show history", hint: "Ctrl+H", keywords: ["history", "library"] },
+                { id: "cmd:show-downloads", kind: "command", title: jp ? "ダウンロードを表示" : "Show downloads", hint: "Ctrl+J", keywords: ["downloads", "files"] },
+                { id: "cmd:show-reading", kind: "command", title: jp ? "あとで読むリスト" : "Reading list", keywords: ["reading", "later", "library"] },
+                { id: "cmd:toolkit", kind: "command", title: jp ? "Toolkit を開く" : "Open Toolkit", keywords: ["notes", "collections", "tasks", "snapshots", "workspaces", "gestures"] },
+                { id: "cmd:discard-inactive", kind: "command", title: jp ? "作業中ではないタブを破棄" : "Discard inactive tabs now", keywords: ["memory", "discard", "unload", "sleep"] },
+                { id: "cmd:collapse-onetab", kind: "command", title: jp ? "すべてのタブをOneTabリストにまとめる" : "Collapse all tabs into a OneTab list", keywords: ["onetab", "collapse", "stash"] },
+                { id: "cmd:snapshot-save", kind: "command", title: jp ? "セッションスナップショットを保存" : "Save session snapshot", keywords: ["snapshot", "session", "save tabs"] },
+                { id: "cmd:tile-columns-2", kind: "command", title: jp ? "タブを2カラムに並べる" : "Tile tabs in 2 columns", keywords: ["tiling", "split", "layout"] },
+                { id: "cmd:tile-grid", kind: "command", title: jp ? "タブをグリッドに並べる" : "Tile tabs in a grid", keywords: ["tiling", "split", "layout"] },
+                { id: "cmd:tile-off", kind: "command", title: jp ? "タイリングを解除" : "Turn off tiling", keywords: ["tiling", "split", "layout"] },
+                { id: "cmd:gestures-toggle", kind: "command", title: jp ? "マウスジェスチャーを切り替え" : "Toggle mouse gestures", keywords: ["gestures", "mouse", "stroke"] },
+                { id: "cmd:sf-ai", kind: "command", title: jp ? "AIチャット" : "AI chat", keywords: ["ai", "chat", "sf"] },
+                { id: "cmd:sf-games", kind: "command", title: "Games", keywords: ["games", "sf"] },
+                { id: "cmd:sf-catalog", kind: "command", title: "Catalog", keywords: ["catalog", "themes", "plugins", "sf"] },
+                { id: "cmd:sf-extensions", kind: "command", title: jp ? "拡張機能" : "Extensions", keywords: ["extensions", "sf"] },
+                { id: "cmd:sf-connection", kind: "command", title: jp ? "接続設定" : "Connection settings", keywords: ["connection", "wisp", "sf"] },
+                { id: "cmd:sf-settings", kind: "command", title: jp ? "外観設定" : "Appearance settings", keywords: ["settings", "appearance", "theme", "sf"] },
+            ];
+            for (const tab of this.tabs) {
+                items.push({
+                    id: `tab:${tab.id}`,
+                    kind: "tab",
+                    title: tab.title || "New tab",
+                    subtitle: this.sfDisplay(tab) ?? tab.url ?? "",
+                    hint: tab.groupColor ? this.tabGroupLabel(tab) : undefined,
+                });
+            }
+            for (const page of this.data.bookmarks) {
+                items.push({ id: `bookmark:${page.url}`, kind: "bookmark", title: page.title, subtitle: page.folder ?? page.url });
+            }
+            for (const page of this.data.history) {
+                items.push({ id: `history:${page.url}`, kind: "history", title: page.title, subtitle: page.url });
+            }
+            return items;
+        }
+
+        private openCommandPalette(): void {
+            const box = this.querySelector<HTMLElement>("[data-command-palette]");
+            if (!box) return;
+            this.closeSiteInfo();
+            this.closeMediaSessions();
+            this.closeShortcutsPopover();
+            this.closeToolkit();
+            this.paletteOpen = true;
+            this.paletteIndex = -1;
+            box.hidden = false;
+            for (const btn of Array.from(this.querySelectorAll<HTMLElement>('[data-action="open-command-palette"]'))) {
+                btn.setAttribute("aria-expanded", "true");
+            }
+            const input = this.querySelector<HTMLInputElement>("[data-command-input]");
+            this.renderCommandPalette(input?.value ?? "");
+            input?.focus();
+            input?.select();
+        }
+
+        private closeCommandPalette(): void {
+            const box = this.querySelector<HTMLElement>("[data-command-palette]");
+            if (box) box.hidden = true;
+            this.paletteOpen = false;
+            this.paletteIndex = -1;
+            this.paletteRanked = [];
+            for (const btn of Array.from(this.querySelectorAll<HTMLElement>('[data-action="open-command-palette"]'))) {
+                btn.setAttribute("aria-expanded", "false");
+            }
+        }
+
+        private renderCommandPalette(query: string, opts?: { keepQuery?: boolean }): void {
+            const box = this.querySelector<HTMLElement>("[data-command-palette]");
+            const list = this.querySelector<HTMLElement>("[data-command-list]");
+            const input = this.querySelector<HTMLInputElement>("[data-command-input]");
+            if (!box || !list) return;
+            const jp = this.isJapanese();
+            if (input) {
+                input.placeholder = jp ? "コマンド、タブ、ブックマーク、履歴を入力…" : "Type a command, tab, bookmark or history…";
+                if (!opts?.keepQuery) input.value = query;
+            }
+            const items = sanitizePaletteItems(this.buildPaletteItems());
+            this.paletteRanked = rankPaletteItems(query, items, 30);
+            if (this.paletteIndex < 0 || this.paletteIndex >= this.paletteRanked.length) {
+                this.paletteIndex = this.paletteRanked.length ? 0 : -1;
+            }
+            const frag = document.createDocumentFragment();
+            if (!this.paletteRanked.length) {
+                const empty = document.createElement("p");
+                empty.className = "workspace-toolkit-row-main";
+                empty.textContent = jp ? "一致する項目がありません。" : "No matches. Try a command like “new tab”.";
+                frag.append(empty);
+            }
+            this.paletteRanked.forEach((ranked, index) => {
+                const row = document.createElement("button");
+                row.type = "button";
+                row.className = "workspace-palette-row";
+                row.id = `workspace-palette-item-${index}`;
+                row.dataset.action = "palette-select";
+                row.dataset.paletteId = ranked.item.id;
+                row.dataset.selected = String(index === this.paletteIndex);
+                row.setAttribute("role", "option");
+                row.setAttribute("aria-selected", String(index === this.paletteIndex));
+                const main = document.createElement("span");
+                main.className = "workspace-palette-row-main";
+                const title = document.createElement("strong");
+                title.textContent = ranked.item.title;
+                main.append(title);
+                if (ranked.item.subtitle) {
+                    const sub = document.createElement("small");
+                    sub.textContent = ranked.item.subtitle;
+                    main.append(sub);
+                }
+                const kind = document.createElement("span");
+                kind.className = "workspace-palette-kind";
+                kind.textContent = ranked.item.hint ?? ranked.item.kind;
+                row.append(main, kind);
+                frag.append(row);
+            });
+            list.replaceChildren(frag);
+            if (input) {
+                input.setAttribute("aria-activedescendant", this.paletteIndex >= 0 ? `workspace-palette-item-${this.paletteIndex}` : "");
+            }
+        }
+
+        private discardInactiveNow(): void {
+            const options = sanitizeMemorySaverOptions({ enabled: true, inactiveMinutes: 30 });
+            const now = Date.now();
+            const candidates = this.tabs.map((tab) => ({
+                id: tab.id,
+                lastActiveAt: tab.lastActivatedAt ?? 0,
+                audible: !!tab.audible,
+                pinned: !!tab.pinned,
+                discarded: !!tab.discarded,
+                isActive: tab.id === this.activeId || tab.id === this.splitSecondaryId,
+                loading: !!tab.loading,
+                ephemeral: !!tab.ephemeral,
+            }));
+            const selected = selectDiscardCandidates(candidates, now, options);
+            for (const candidate of selected) this.discardTab(candidate.id, { silent: true });
+            this.status2(
+                selected.length ? `Discarded ${selected.length} inactive tab${selected.length === 1 ? "" : "s"}.` : "No inactive tabs to discard.",
+                selected.length ? `30分以上操作のないタブを${selected.length}件破棄しました。` : "破棄するタブはありません。",
+            );
+        }
+
+        private executePaletteItem(item: PaletteItem): void {
+            this.closeCommandPalette();
+            const separator = item.id.indexOf(":");
+            const prefix = separator >= 0 ? item.id.slice(0, separator) : item.kind;
+            const value = separator >= 0 ? item.id.slice(separator + 1) : "";
+            const tab = this.active();
+            if (prefix === "tab") {
+                this.select(value);
+                return;
+            }
+            if (prefix === "bookmark" || prefix === "history" || prefix === "page") {
+                void this.navigate(value);
+                return;
+            }
+            switch (value) {
+                case "new-tab": this.newTab(); this.element<HTMLInputElement>("[data-address]").focus(); break;
+                case "close-tab": if (tab) this.closeTabById(tab.id); break;
+                case "reopen-tab": this.reopenClosedTab(); break;
+                case "find": this.openFindBar(); break;
+                case "screenshot": void this.takeScreenshot(); break;
+                case "print": this.printActiveTab(); break;
+                case "save-page": this.saveActivePage(); break;
+                case "view-source": this.viewPageSource(); break;
+                case "translate": this.translateTab(tab); break;
+                case "reader": this.openReader(); break;
+                case "toggle-vertical": this.applyVerticalTabs(!this.verticalTabs, true); break;
+                case "tab-search": this.toggleTabSearch(); break;
+                case "shortcuts": this.openShortcutsPopover(); break;
+                case "lens": this.startLens(); break;
+                case "bookmark": this.toggleBookmark(); break;
+                case "copy-url": {
+                    const url = tab ? (this.sfDisplay(tab) ?? tab.url) : "";
+                    if (url) void this.copyTextToClipboard(url, "Page URL");
+                    break;
+                }
+                case "show-bookmarks": this.showLibrary("bookmarks"); break;
+                case "show-history": this.showLibrary("history"); break;
+                case "show-downloads": this.showLibrary("downloads"); break;
+                case "show-reading": this.showLibrary("reading"); break;
+                case "toolkit": this.openToolkit(); break;
+                case "discard-inactive": this.discardInactiveNow(); break;
+                case "collapse-onetab": if (this.collapseAllToOneTab()) this.openToolkit(); break;
+                case "snapshot-save": this.saveCurrentSnapshot(); this.openToolkit(); break;
+                case "tile-columns-2": this.setTilingLayout("columns-2"); break;
+                case "tile-grid": this.setTilingLayout("grid"); break;
+                case "tile-off": this.setTilingLayout(null); break;
+                case "gestures-toggle":
+                    this.gesturesEnabled = !this.gesturesEnabled;
+                    this.saveToolkitStores();
+                    this.status2(this.gesturesEnabled ? "Mouse gestures on: hold right button and draw (e.g. right then down = new tab)." : "Mouse gestures off.", this.gesturesEnabled ? "マウスジェスチャー: 右ボタンを押しながら描いてください。" : "マウスジェスチャーをオフにしました。");
+                    break;
+                case "sf-ai": void this.navigate("sf://ai"); break;
+                case "sf-games": void this.navigate("sf://games"); break;
+                case "sf-catalog": void this.navigate("sf://catalog"); break;
+                case "sf-extensions": void this.navigate("sf://extensions"); break;
+                case "sf-connection": void this.navigate("sf://connection"); break;
+                case "sf-settings": void this.navigate("sf://settings"); break;
+                default: break;
+            }
+        }
+
+        private tkSection(title: string): { section: HTMLElement; body: HTMLElement } {
+            const section = document.createElement("section");
+            section.className = "workspace-toolkit-section";
+            const heading = document.createElement("h3");
+            heading.textContent = title;
+            const body = document.createElement("div");
+            section.append(heading, body);
+            return { section, body };
+        }
+
+        private tkPara(parent: HTMLElement, text: string): void {
+            const p = document.createElement("p");
+            p.textContent = text;
+            parent.append(p);
+        }
+
+        private tkBtn(label: string, action: string, data: Record<string, string> = {}): HTMLButtonElement {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "workspace-toolkit-btn";
+            btn.dataset.action = action;
+            for (const [key, value] of Object.entries(data)) btn.dataset[key] = value;
+            btn.textContent = label;
+            return btn;
+        }
+
+        private tkRow(parent: HTMLElement, mainText: string, subText?: string, buttons: HTMLButtonElement[] = []): void {
+            const row = document.createElement("div");
+            row.className = "workspace-toolkit-row";
+            const main = document.createElement("span");
+            main.className = "workspace-toolkit-row-main";
+            main.textContent = mainText;
+            if (subText) {
+                const small = document.createElement("small");
+                small.textContent = subText;
+                main.append(document.createElement("br"), small);
+            }
+            row.append(main, ...buttons);
+            parent.append(row);
+        }
+
+        private tkForm(parent: HTMLElement, kind: string, submitLabel: string, fields: Array<[string, string]>): void {
+            const form = document.createElement("form");
+            form.className = "workspace-toolkit-form";
+            form.dataset.tkForm = kind;
+            for (const [name, placeholder] of fields) {
+                const input = document.createElement("input");
+                input.name = name;
+                input.type = "text";
+                input.placeholder = placeholder;
+                input.autocomplete = "off";
+                if (name === "body") {
+                    const area = document.createElement("textarea");
+                    area.name = name;
+                    area.placeholder = placeholder;
+                    area.rows = 2;
+                    form.append(area);
+                } else {
+                    form.append(input);
+                }
+            }
+            const btn = document.createElement("button");
+            btn.type = "submit";
+            btn.textContent = submitLabel;
+            form.append(btn);
+            parent.append(form);
+        }
+
+        private hostOf(url: string | undefined): string {
+            if (!url) return "";
+            try { return new URL(url).hostname; } catch { return ""; }
+        }
+
+        private toggleToolkit(): void {
+            if (this.toolkitOpen) this.closeToolkit();
+            else this.openToolkit();
+        }
+
+        private openToolkit(): void {
+            const box = this.querySelector<HTMLElement>("[data-toolkit]");
+            if (!box) return;
+            this.closeSiteInfo();
+            this.closeMediaSessions();
+            this.closeShortcutsPopover();
+            this.closeCommandPalette();
+            this.toolkitOpen = true;
+            box.hidden = false;
+            for (const btn of Array.from(this.querySelectorAll<HTMLElement>('[data-action="open-toolkit"]'))) {
+                btn.setAttribute("aria-expanded", "true");
+            }
+            this.renderToolkit();
+        }
+
+        private closeToolkit(): void {
+            const box = this.querySelector<HTMLElement>("[data-toolkit]");
+            if (box) box.hidden = true;
+            this.toolkitOpen = false;
+            for (const btn of Array.from(this.querySelectorAll<HTMLElement>('[data-action="open-toolkit"]'))) {
+                btn.setAttribute("aria-expanded", "false");
+            }
+        }
+
+        private saveCurrentSnapshot(): boolean {
+            const now = Date.now();
+            const activeIndex = Math.max(0, this.tabs.findIndex((tab) => tab.id === this.activeId));
+            const pages = this.tabs
+                .filter((tab) => webUrl(tab.url))
+                .map((tab) => ({
+                    url: tab.url,
+                    title: tab.title,
+                    visitedAt: tab.lastActivatedAt ?? now,
+                    ...(tab.pinned ? { pinned: true } : {}),
+                    ...(tab.groupColor ? { groupColor: tab.groupColor } : {}),
+                    ...(tab.groupName ? { groupName: tab.groupName } : {}),
+                    ...(tab.zoom ? { zoom: tab.zoom } : {}),
+                    ...(tab.discarded ? { discarded: true } : {}),
+                }));
+            const snapshot = createSnapshot(`Session ${new Date(now).toLocaleString()}`, pages, { now, activeIndex });
+            if (!snapshot) {
+                this.status2("No web tabs to snapshot yet.", "保存できるウェブタブがまだありません。");
+                return false;
+            }
+            this.toolkitSnapshots = [snapshot, ...this.toolkitSnapshots].slice(0, 20);
+            this.saveToolkitStores();
+            this.status2(`Saved snapshot “${snapshot.name}”.`, `スナップショット「${snapshot.name}」を保存しました。`);
+            return true;
+        }
+
+        private collapseAllToOneTab(): boolean {
+            const now = Date.now();
+            const list = collapseTabsToList(
+                this.tabs.filter((tab) => webUrl(tab.url)).map((tab) => ({
+                    url: tab.url,
+                    title: tab.title,
+                    visitedAt: tab.lastActivatedAt ?? now,
+                })),
+                { now },
+            );
+            if (!list) {
+                this.status2("No web tabs to collapse.", "まとめるタブがありません。");
+                return false;
+            }
+            this.toolkitOneTabLists = [list, ...this.toolkitOneTabLists].slice(0, 100);
+            this.saveToolkitStores();
+            for (const id of this.tabs.map((tab) => tab.id)) this.closeTabById(id);
+            if (!this.tabs.length) this.newTab();
+            this.status2(`Stashed ${list.pages.length} tabs to OneTab list “${list.title}”.`, `タブを${list.pages.length}件OneTabリストにまとめました。`);
+            return true;
+        }
+
+        private restorePagesToTabs(pages: Array<{ url: string; title?: string }>, activeIndex = 0): void {
+            const created: string[] = [];
+            for (const page of pages) {
+                const createdTab = this.newTab();
+                if (!createdTab) break;
+                created.push(createdTab.id);
+                void this.navigate(page.url, createdTab);
+            }
+            const target = created[Math.min(Math.max(0, activeIndex), Math.max(0, created.length - 1))];
+            if (target) this.select(target);
+        }
+
+        private collectPrivacyResources(): Array<{ url: string; type: "script" | "image" | "stylesheet" | "other" }> {
+            const tab = this.active();
+            const refs: Array<{ url: string; type: "script" | "image" | "stylesheet" | "other" }> = [];
+            try {
+                const doc = tab?.iframe?.contentDocument;
+                if (!doc) return refs;
+                const nodes = doc.querySelectorAll("script[src], img[src], link[href], iframe[src], source[src]");
+                nodes.forEach((node) => {
+                    const el = node as HTMLElement & { src?: string };
+                    const url = typeof el.src === "string" && el.src ? el.src : node.getAttribute("href") ?? "";
+                    if (!url || refs.length >= 200) return;
+                    const tag = node.tagName.toLowerCase();
+                    refs.push({ url, type: tag === "script" ? "script" : tag === "img" ? "image" : tag === "link" ? "stylesheet" : "other" });
+                });
+            } catch {}
+            return refs;
+        }
+
+        private saveReadingProgressNow(): void {
+            const tab = this.active();
+            const jp = this.isJapanese();
+            if (!tab?.url || !tab.iframe) {
+                this.status(jp ? "ウェブページのタブで読んでいるときに保存できます。" : "Open a webpage tab to save reading progress.");
+                return;
+            }
+            try {
+                const doc = tab.iframe.contentDocument;
+                const win = doc?.defaultView;
+                if (!doc || !win) throw new Error("unavailable");
+                const text = doc.body?.innerText?.slice(0, 200_000) ?? "";
+                const entry = recordReadingProgress(
+                    resumeEntryFor(tab.url, this.toolkitReadingProgress),
+                    {
+                        url: tab.url,
+                        scrollTop: doc.documentElement?.scrollTop ?? win.scrollY ?? 0,
+                        scrollHeight: doc.documentElement?.scrollHeight ?? 0,
+                        viewportHeight: win.innerHeight ?? 0,
+                        totalWords: countWords(text),
+                    },
+                    Date.now(),
+                );
+                this.toolkitReadingProgress = upsertProgress(this.toolkitReadingProgress, entry);
+                this.saveToolkitStores();
+                this.status2(
+                    `Reading progress saved (${Math.round(entry.progress * 100)}%, ~${minutesLeft(entry)} min left).`,
+                    `読書進捗を保存しました（${Math.round(entry.progress * 100)}%、残り約${minutesLeft(entry)}分）。`,
+                );
+            } catch {
+                this.status(jp ? "このページの進捗を保存できませんでした。" : "Could not save progress for this page.");
+            }
+            this.renderToolkit();
+        }
+
+        private clearTilingStyles(): void {
+            for (const tab of this.tabs) {
+                const el = tab.iframe ?? tab.panel;
+                if (!el) continue;
+                el.style.removeProperty("left");
+                el.style.removeProperty("top");
+                el.style.removeProperty("width");
+                el.style.removeProperty("height");
+                el.style.removeProperty("position");
+                el.style.removeProperty("z-index");
+            }
+        }
+
+        private applyTilingStyles(): void {
+            if (!this.tilingLayout) {
+                this.clearTilingStyles();
+                return;
+            }
+            const visible = this.tabs.filter((tab) => tab.iframe || tab.panel);
+            const rects = computeTiling(visible.length, this.tilingLayout);
+            visible.forEach((tab, index) => {
+                const el = tab.iframe ?? tab.panel;
+                const rect = rects[index];
+                if (!el || !rect) return;
+                el.hidden = false;
+                el.style.position = "absolute";
+                el.style.left = `${rect.x}%`;
+                el.style.top = `${rect.y}%`;
+                el.style.width = `${rect.width}%`;
+                el.style.height = `${rect.height}%`;
+                el.style.zIndex = tab.id === this.activeId ? "3" : "2";
+            });
+        }
+
+        private setTilingLayout(layout: TilingLayout | null): void {
+            this.clearTilingStyles();
+            this.tilingLayout = layout;
+            if (layout) this.splitSecondaryId = "";
+            const jp = this.isJapanese();
+            if (this.tabs.length) this.select(this.activeId || this.tabs[0].id);
+            if (layout) this.renderTabs();
+            this.status(jp
+                ? (layout ? `タブを並べて表示中（${layout}）。タブバーのタブを選ぶと前面になります。` : "タイリングを解除しました。")
+                : (layout ? `Tiling tabs (${layout}). Pick a tab in the tab bar to bring it forward.` : "Tiling off."));
+            if (this.toolkitOpen) this.renderToolkit();
+        }
+
+        private scrollActiveFrame(top: number | "bottom"): void {
+            try {
+                const doc = this.active()?.iframe?.contentDocument;
+                const win = doc?.defaultView;
+                if (!win) return;
+                const y = top === "bottom" ? (doc?.documentElement?.scrollHeight ?? 0) : 0;
+                win.scrollTo({ top: y, behavior: "smooth" });
+            } catch {}
+        }
+
+        private executeGestureAction(action: string, sequence: string): void {
+            const tab = this.active();
+            switch (action) {
+                case "scroll-top": this.scrollActiveFrame(0); break;
+                case "scroll-bottom": this.scrollActiveFrame("bottom"); break;
+                case "back": this.traverseNav(tab, "back"); break;
+                case "forward": this.traverseNav(tab, "forward"); break;
+                case "new-tab": this.newTab(); this.element<HTMLInputElement>("[data-address]").focus(); break;
+                case "reopen-tab": this.reopenClosedTab(); break;
+                case "reload": this.reloadTab(tab); break;
+                case "close-tab": if (tab) this.closeTabById(tab.id); break;
+                default:
+                    this.status2(`Gesture “${sequence}” has no action here.`, `ジェスチャー「${sequence}」に対応する操作はありません。`);
+                    break;
+            }
+        }
+
+        private renderToolkit(): void {
+            const body = this.querySelector<HTMLElement>("[data-toolkit-body]");
+            const titleEl = this.querySelector<HTMLElement>("[data-toolkit-title]");
+            if (!body) return;
+            const jp = this.isJapanese();
+            if (titleEl) titleEl.textContent = jp ? "Superfission Toolkit" : "Superfission Toolkit";
+            const frag = document.createDocumentFragment();
+            const tab = this.active();
+            const currentUrl = tab ? (this.sfDisplay(tab) ?? tab.url) : "";
+
+            // Current page + collections quick-save
+            {
+                const { section, body: sec } = this.tkSection(jp ? "現在のページ" : "Current page");
+                this.tkPara(sec, tab ? `${tab.title} — ${currentUrl || (jp ? "新しいタブ" : "New tab")}` : (jp ? "タブがありません。" : "No tabs."));
+                const container = tab?.containerId ? this.toolkitContainers.containers.find((item) => item.id === tab.containerId) : undefined;
+                if (container) this.tkPara(sec, `${jp ? "コンテナ" : "Container"}: ${container.name}`);
+                if (tab?.workspaceId) {
+                    const ws = this.toolkitWorkspaces.workspaces.find((item) => item.id === tab.workspaceId);
+                    if (ws) this.tkPara(sec, `${jp ? "ワークスペース" : "Workspace"}: ${ws.name}`);
+                }
+                for (const collection of this.toolkitCollections.slice(0, 6)) {
+                    sec.append(this.tkBtn(jp ? `保存先: ${collection.name}` : `Save to ${collection.name}`, "tk-coll-save", { collectionId: collection.id }));
+                }
+                frag.append(section);
+            }
+
+            // Notes
+            {
+                const { section, body: sec } = this.tkSection(jp ? "ノート" : "Notes");
+                const notes = sortNotes(this.toolkitNotes).slice(0, 20);
+                if (!notes.length) this.tkPara(sec, jp ? "ノートはまだありません。" : "No notes yet. Write one below.");
+                for (const note of notes) {
+                    const buttons: HTMLButtonElement[] = [
+                        this.tkBtn(note.pinned ? (jp ? "固定解除" : "Unpin") : (jp ? "固定" : "Pin"), "tk-note-pin", { id: note.id }),
+                        this.tkBtn(jp ? "削除" : "Delete", "tk-note-delete", { id: note.id }),
+                    ];
+                    if (note.url) buttons.unshift(this.tkBtn(jp ? "開く" : "Open", "tk-note-open", { id: note.id }));
+                    this.tkRow(sec, `${note.pinned ? "★ " : ""}${note.title}`, note.body.slice(0, 80), buttons);
+                }
+                this.tkForm(sec, "note", jp ? "ノートを追加" : "Add note", [["title", jp ? "タイトル" : "Title"], ["body", jp ? "メモ…" : "Note…"], ["tags", jp ? "タグ（カンマ区切り）" : "Tags (comma-separated)"]]);
+                frag.append(section);
+            }
+
+            // Collections
+            {
+                const { section, body: sec } = this.tkSection(jp ? "コレクション" : "Collections");
+                if (!this.toolkitCollections.length) this.tkPara(sec, jp ? "コレクションはまだありません。" : "No collections yet.");
+                for (const collection of this.toolkitCollections.slice(0, 10)) {
+                    this.tkRow(sec, `${collection.name} (${collection.items.length})`, undefined, [
+                        this.tkBtn(jp ? "削除" : "Delete", "tk-coll-delete", { collectionId: collection.id }),
+                    ]);
+                    for (const item of collection.items.slice(0, 8)) {
+                        this.tkRow(sec, `　${item.title}`, item.url, [
+                            this.tkBtn(jp ? "開く" : "Open", "tk-coll-open", { url: item.url }),
+                            this.tkBtn(jp ? "削除" : "Remove", "tk-coll-remove", { collectionId: collection.id, url: item.url }),
+                        ]);
+                    }
+                }
+                this.tkForm(sec, "collection", jp ? "コレクションを作成" : "Create collection", [["name", jp ? "名前" : "Name"]]);
+                frag.append(section);
+            }
+
+            // Session snapshots
+            {
+                const { section, body: sec } = this.tkSection(jp ? "セッションスナップショット" : "Session snapshots");
+                sec.append(this.tkBtn(jp ? "現在のタブを保存" : "Save current tabs", "tk-snap-save"));
+                if (!this.toolkitSnapshots.length) this.tkPara(sec, jp ? "スナップショットはまだありません。" : "No snapshots yet.");
+                for (const snapshot of this.toolkitSnapshots.slice(0, 10)) {
+                    this.tkRow(sec, snapshot.name, `${snapshot.pages.length} tabs`, [
+                        this.tkBtn(jp ? "復元" : "Restore", "tk-snap-restore", { id: snapshot.id }),
+                        this.tkBtn(jp ? "削除" : "Delete", "tk-snap-delete", { id: snapshot.id }),
+                    ]);
+                }
+                frag.append(section);
+            }
+
+            // OneTab
+            {
+                const { section, body: sec } = this.tkSection(jp ? "OneTab" : "OneTab");
+                sec.append(this.tkBtn(jp ? "すべてのタブをまとめる" : "Collapse all tabs", "tk-onetab-collapse"));
+                if (!this.toolkitOneTabLists.length) this.tkPara(sec, jp ? "まとめたタブはありません。" : "Nothing stashed yet.");
+                for (const list of this.toolkitOneTabLists.slice(0, 8)) {
+                    this.tkRow(sec, list.title, `${list.pages.length} tabs`, [
+                        this.tkBtn(jp ? "復元" : "Restore", "tk-onetab-restore", { id: list.id }),
+                        this.tkBtn(jp ? "コピー" : "Copy", "tk-onetab-copy", { id: list.id }),
+                        this.tkBtn(jp ? "削除" : "Delete", "tk-onetab-delete", { id: list.id }),
+                    ]);
+                }
+                frag.append(section);
+            }
+
+            // Firefox View
+            {
+                const { section, body: sec } = this.tkSection(jp ? "最近閉じたタブと履歴" : "Recently closed & visited");
+                const entries = parseViewEntries([
+                    ...this.closedTabs.map((entry) => ({ id: entry.id, url: entry.url, title: entry.title, visitedAt: entry.closedAt ?? Date.now(), kind: "closed-tab" as const })),
+                    ...this.data.history.map((page) => ({ url: page.url, title: page.title, visitedAt: page.visitedAt, kind: "history" as const })),
+                ]);
+                const groups = groupViewEntries(entries, Date.now());
+                if (!groups.length) this.tkPara(sec, jp ? "最近の項目はありません（履歴保存がオフの場合も空です）。" : "Nothing recent (empty when history saving is off).");
+                for (const group of groups) {
+                    this.tkPara(sec, group.label === "Today" ? (jp ? "今日" : "Today") : group.label === "Yesterday" ? (jp ? "昨日" : "Yesterday") : group.label === "Last 7 days" ? (jp ? "過去7日間" : "Last 7 days") : (jp ? "それ以前" : "Older"));
+                    for (const entry of group.entries.slice(0, 8)) {
+                        const buttons: HTMLButtonElement[] = [];
+                        if (entry.kind === "closed-tab" && entry.id) {
+                            const btn = this.tkBtn(jp ? "再度開く" : "Reopen", "closed-reopen", { closedId: entry.id });
+                            buttons.push(btn);
+                        } else {
+                            buttons.push(this.tkBtn(jp ? "開く" : "Open", "tk-view-open", { url: entry.url }));
+                        }
+                        this.tkRow(sec, entry.title, entry.url, buttons);
+                    }
+                }
+                frag.append(section);
+            }
+
+            // Task manager
+            {
+                const { section, body: sec } = this.tkSection(jp ? "タスクマネージャー（推定）" : "Task manager (estimates)");
+                const rows = sanitizeTaskRows(this.tabs.map((item) => ({
+                    id: item.id,
+                    kind: "tab" as const,
+                    title: item.title,
+                    host: this.hostOf(item.url),
+                    audible: !!item.audible,
+                    pinned: !!item.pinned,
+                    discarded: !!item.discarded,
+                    loading: !!item.loading,
+                    lastActiveAt: item.lastActivatedAt,
+                })));
+                const summary = summarizeTasks(rows);
+                this.tkPara(sec, `${summary.count} tasks · ~${formatMemoryMb(summary.totalMemoryMb)} · ${summary.audibleCount} audible · ${summary.discardedCount} discarded`);
+                for (const row of sortTaskRows(rows, "memoryMb", "desc").slice(0, 12)) {
+                    const decision = canEndTask(row);
+                    const buttons = decision.ok ? [this.tkBtn(jp ? "破棄" : "Discard", "tk-task-discard", { id: row.id })] : [];
+                    this.tkRow(sec, row.title, `${formatMemoryMb(row.memoryMb)} · ${Math.round(row.cpuPercent)}% CPU${decision.ok ? "" : ` · ${decision.reason ?? ""}`}`, buttons);
+                }
+                frag.append(section);
+            }
+
+            // Site permissions for current origin
+            {
+                const { section, body: sec } = this.tkSection(jp ? "サイトの許可（現在のサイト）" : "Site permissions (current site)");
+                const origin = tab?.url ? (() => { try { const parsed = new URL(tab.url); return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.origin : null; } catch { return null; } })() : null;
+                if (!origin) {
+                    this.tkPara(sec, jp ? "ウェブページのタブを開くと許可を設定できます（記録のみで、ページの要求を自動で許可/拒否しません）。" : "Open a webpage tab to record permissions (records your choice; it does not auto-grant page requests).");
+                } else {
+                    this.tkPara(sec, origin);
+                    for (const name of PERMISSIONS) {
+                        const state = getPermission(this.toolkitPermissions, origin, name);
+                        this.tkRow(sec, name, state, [this.tkBtn(jp ? "切り替え" : "Cycle", "tk-perm-cycle", { name })]);
+                    }
+                }
+                frag.append(section);
+            }
+
+            // Workspaces
+            {
+                const { section, body: sec } = this.tkSection(jp ? "ワークスペース" : "Workspaces");
+                if (!this.toolkitWorkspaces.workspaces.length) {
+                    this.tkPara(sec, jp ? "ワークスペースはまだありません。作成すると現在のタブを割り当てられます。" : "No workspaces yet. Create one to assign the current tab.");
+                }
+                for (const workspace of this.toolkitWorkspaces.workspaces) {
+                    const isActive = workspace.id === this.toolkitWorkspaces.activeId;
+                    const btn = this.tkBtn(isActive ? `● ${workspace.name}` : workspace.name, "tk-ws-switch", { id: workspace.id });
+                    btn.setAttribute("aria-pressed", String(isActive));
+                    this.tkRow(sec, workspace.name, workspace.pinnedHosts.join(", "), [btn]);
+                }
+                this.tkForm(sec, "workspace", jp ? "ワークスペースを作成" : "Create workspace", [["name", jp ? "名前" : "Name"]]);
+                frag.append(section);
+            }
+
+            // Containers
+            {
+                const { section, body: sec } = this.tkSection(jp ? "コンテナ" : "Containers");
+                this.tkPara(sec, jp ? "現在のタブのコンテナ:" : "Current tab container:");
+                for (const container of this.toolkitContainers.containers.slice(0, 12)) {
+                    const isCurrent = tab?.containerId === container.id || (!tab?.containerId && container.id === "default");
+                    const btn = this.tkBtn(isCurrent ? `● ${container.name}` : container.name, "tk-container-set", { id: container.id });
+                    btn.setAttribute("aria-pressed", String(isCurrent));
+                    this.tkRow(sec, container.name, container.color, [btn]);
+                }
+                frag.append(section);
+            }
+
+            // Profiles
+            {
+                const { section, body: sec } = this.tkSection(jp ? "プロファイル" : "Profiles");
+                this.tkPara(sec, jp ? "新しいタブに現在のプロファイル名が付きます（Toolkitのデータはこの端末に保存されます）。" : "New tabs are tagged with the active profile (toolkit data stays on this device).");
+                for (const profile of this.toolkitProfiles) {
+                    const isActive = profile.id === this.toolkitActiveProfileId;
+                    this.tkRow(sec, `${profile.initial} ${profile.name}${profile.isDefault ? " ★" : ""}`, profile.color, [
+                        this.tkBtn(isActive ? `● ${jp ? "使用中" : "Active"}` : (jp ? "切り替え" : "Switch"), "tk-profile-switch", { id: profile.id }),
+                        this.tkBtn(jp ? "既定にする" : "Set default", "tk-profile-default", { id: profile.id }),
+                    ]);
+                }
+                this.tkForm(sec, "profile", jp ? "プロファイルを作成" : "Create profile", [["name", jp ? "名前" : "Name"]]);
+                frag.append(section);
+            }
+
+            // Search engine keywords
+            {
+                const { section, body: sec } = this.tkSection(jp ? "検索キーワード（アドレスバー）" : "Omnibox search keywords");
+                this.tkPara(sec, jp ? "「yt ねこ」のようにキーワード＋検索語で検索できます。" : "Type e.g. “yt cats” in the address bar to search with that engine.");
+                for (const engine of mergeWithBuiltIns(this.toolkitSearchEngines).slice(0, 14)) {
+                    const isCustom = this.toolkitSearchEngines.some((item) => item.keyword === engine.keyword);
+                    const buttons = isCustom ? [this.tkBtn(jp ? "削除" : "Delete", "tk-engine-delete", { keyword: engine.keyword })] : [];
+                    this.tkRow(sec, `${engine.keyword} — ${engine.name}`, engine.urlTemplate, buttons);
+                }
+                this.tkForm(sec, "engine", jp ? "キーワードを追加" : "Add keyword", [["keyword", "yt"], ["name", jp ? "名前" : "Name"], ["template", "https://example.com/?q=%s"]]);
+                frag.append(section);
+            }
+
+            // Autofill (addresses only)
+            {
+                const { section, body: sec } = this.tkSection(jp ? "入力情報（住所のみ）" : "Autofill profiles (addresses only)");
+                this.tkPara(sec, jp ? "パスワードやカード情報は保存しません。" : "Passwords and payment cards are never stored here.");
+                if (!this.toolkitAutofill.length) this.tkPara(sec, jp ? "住所プロファイルはまだありません。" : "No address profiles yet.");
+                for (const profile of this.toolkitAutofill.slice(0, 8)) {
+                    this.tkRow(sec, `${profile.label} — ${profile.fullName ?? profile.email ?? ""}`, [profile.city, profile.postalCode].filter(Boolean).join(" "), [
+                        this.tkBtn(jp ? "項目をコピー" : "Copy fields", "tk-autofill-copy", { id: profile.id }),
+                        this.tkBtn(jp ? "削除" : "Delete", "tk-autofill-delete", { id: profile.id }),
+                    ]);
+                }
+                this.tkForm(sec, "autofill", jp ? "住所を追加" : "Add address", [["label", jp ? "ラベル" : "Label"], ["fullName", jp ? "氏名" : "Full name"], ["email", "Email"], ["city", jp ? "市区町村" : "City"], ["postalCode", jp ? "郵便番号" : "Postal code"]]);
+                frag.append(section);
+            }
+
+            // Translate rules
+            {
+                const { section, body: sec } = this.tkSection(jp ? "翻訳ルール（サイトごと）" : "Translate rules (per site)");
+                const host = this.hostOf(tab?.url);
+                if (host && tab?.url && webUrl(tab.url)) {
+                    const decision = decideTranslate({ url: tab.url, uiLang: jp ? "ja" : "en" }, this.toolkitTranslateRules, this.toolkitTranslatePrefs);
+                    this.tkPara(sec, `${host}: ${decision.reason} → ${decision.translate ? (jp ? "翻訳する" : "translate") : (jp ? "翻訳しない" : "do not translate")}`);
+                    sec.append(
+                        this.tkBtn(jp ? "常に翻訳" : "Always translate", "tk-translate-set", { mode: "always" }),
+                        this.tkBtn(jp ? "翻訳しない" : "Never translate", "tk-translate-set", { mode: "never" }),
+                        this.tkBtn(jp ? "ルールを削除" : "Clear rule", "tk-translate-set", { mode: "clear" }),
+                    );
+                } else {
+                    this.tkPara(sec, jp ? "ウェブページのタブを開くとサイトルールを設定できます。" : "Open a webpage tab to set a site rule.");
+                }
+                frag.append(section);
+            }
+
+            // Privacy report
+            {
+                const { section, body: sec } = this.tkSection(jp ? "プライバシーレポート（現在のページ）" : "Privacy report (current page)");
+                if (tab?.url && webUrl(tab.url)) {
+                    const report = analyzePrivacy(tab.url, this.collectPrivacyResources());
+                    this.tkPara(sec, summarizePrivacy(report, jp ? "jp" : "en"));
+                    for (const host of report.trackerHosts.slice(0, 6)) {
+                        this.tkPara(sec, `tracker: ${host}`);
+                    }
+                    sec.append(this.tkBtn(jp ? "再計測" : "Re-measure", "tk-privacy-refresh"));
+                } else {
+                    this.tkPara(sec, jp ? "ウェブページのタブで計測できます。" : "Open a webpage tab to measure its third-party requests.");
+                }
+                frag.append(section);
+            }
+
+            // Reading progress
+            {
+                const { section, body: sec } = this.tkSection(jp ? "読書の進捗" : "Reading progress");
+                const current = tab?.url ? resumeEntryFor(tab.url, this.toolkitReadingProgress) : null;
+                const words = (() => {
+                    try { return countWords(tab?.iframe?.contentDocument?.body?.innerText?.slice(0, 200_000) ?? ""); } catch { return 0; }
+                })();
+                if (current) {
+                    this.tkPara(sec, `${Math.round(current.progress * 100)}% · ~${minutesLeft(current)} ${jp ? "分残り" : "min left"}${current.finished ? ` · ${jp ? "完了" : "finished"}` : ""}`);
+                } else if (words) {
+                    this.tkPara(sec, `~${estimateReadingMinutes(words)} ${jp ? "分の記事です。スクロール位置を保存できます。" : "min read. Save your scroll position to resume."}`);
+                } else {
+                    this.tkPara(sec, jp ? "ウェブページのタブで進捗を保存できます。" : "Open a webpage tab to save progress.");
+                }
+                sec.append(this.tkBtn(jp ? "現在の位置を保存" : "Save current position", "tk-reading-save"));
+                frag.append(section);
+            }
+
+            // Downloads (feature records)
+            {
+                const { section, body: sec } = this.tkSection(jp ? "ダウンロード記録" : "Download records");
+                if (!this.toolkitDownloads.length) this.tkPara(sec, jp ? "記録はまだありません。" : "No download records yet.");
+                for (const item of this.toolkitDownloads.slice(0, 8)) {
+                    this.tkRow(sec, item.filename, `${item.state}${item.dangerous ? " · !" : ""}`, [
+                        this.tkBtn(jp ? "削除" : "Remove", "tk-download-remove", { id: item.id }),
+                    ]);
+                }
+                frag.append(section);
+            }
+
+            // Gestures & tiling
+            {
+                const { section, body: sec } = this.tkSection(jp ? "ジェスチャーとタイリング" : "Gestures & tiling");
+                const gestureBtn = this.tkBtn(jp ? "マウスジェスチャー" : "Mouse gestures", "tk-gestures-toggle");
+                gestureBtn.setAttribute("aria-pressed", String(this.gesturesEnabled));
+                sec.append(gestureBtn);
+                this.tkPara(sec, this.toolkitGestureBindings.slice(0, 8).map((binding) => `${binding.sequence} → ${binding.action}`).join(" · "));
+                const tilingRow = document.createElement("div");
+                tilingRow.className = "workspace-toolkit-chips";
+                for (const layout of ["columns-2", "columns-3", "grid", "rows", "main-secondary"] as TilingLayout[]) {
+                    const btn = this.tkBtn(layout, "tk-tiling", { layout });
+                    btn.setAttribute("aria-pressed", String(this.tilingLayout === layout));
+                    tilingRow.append(btn);
+                }
+                const offBtn = this.tkBtn(jp ? "オフ" : "Off", "tk-tiling", { layout: "off" });
+                offBtn.setAttribute("aria-pressed", String(this.tilingLayout === null));
+                tilingRow.append(offBtn);
+                sec.append(tilingRow);
+                frag.append(section);
+            }
+
+            body.replaceChildren(frag);
+        }
+
+        private handleToolkitAction(action: string, target: HTMLElement): void {
+            const tab = this.active();
+            const jp = this.isJapanese();
+            const rerender = (): void => { this.saveToolkitStores(); this.renderToolkit(); };
+            switch (action) {
+                case "tk-note-pin": {
+                    const note = this.toolkitNotes.find((item) => item.id === target.dataset.id);
+                    if (note) this.toolkitNotes = this.toolkitNotes.map((item) => item.id === note.id ? toggleNotePinned(item) : item);
+                    rerender();
+                    break;
+                }
+                case "tk-note-delete":
+                    this.toolkitNotes = this.toolkitNotes.filter((item) => item.id !== target.dataset.id);
+                    rerender();
+                    break;
+                case "tk-note-open": {
+                    const note = this.toolkitNotes.find((item) => item.id === target.dataset.id);
+                    if (note?.url) { this.closeToolkit(); void this.navigate(note.url); }
+                    break;
+                }
+                case "tk-coll-save": {
+                    if (!tab?.url || !webUrl(tab.url)) { this.status(jp ? "ウェブページのタブで保存できます。" : "Open a webpage first to save it."); break; }
+                    const updated = addToCollection(this.toolkitCollections, target.dataset.collectionId ?? "", { url: tab.url, title: tab.title });
+                    if (updated) this.toolkitCollections = updated;
+                    rerender();
+                    this.status2(`Saved to collection.`, `コレクションに保存しました。`);
+                    break;
+                }
+                case "tk-coll-remove": {
+                    const id = target.dataset.collectionId ?? "";
+                    const collection = this.toolkitCollections.find((item) => item.id === id);
+                    if (collection && target.dataset.url) {
+                        this.toolkitCollections = this.toolkitCollections.map((item) => item.id === id
+                            ? { ...item, items: item.items.filter((entry) => entry.url !== target.dataset.url) }
+                            : item);
+                    }
+                    rerender();
+                    break;
+                }
+                case "tk-coll-delete": {
+                    const updated = deleteCollection(this.toolkitCollections, target.dataset.collectionId ?? "");
+                    if (updated) this.toolkitCollections = updated;
+                    rerender();
+                    break;
+                }
+                case "tk-coll-open":
+                    if (target.dataset.url) { this.closeToolkit(); void this.navigate(target.dataset.url); }
+                    break;
+                case "tk-snap-save":
+                    if (this.saveCurrentSnapshot()) rerender();
+                    break;
+                case "tk-snap-restore": {
+                    const snapshot = this.toolkitSnapshots.find((item) => item.id === target.dataset.id);
+                    if (snapshot) {
+                        const plan = restorePlan(snapshot);
+                        this.closeToolkit();
+                        this.restorePagesToTabs(plan.pages, plan.activeIndex);
+                    }
+                    break;
+                }
+                case "tk-snap-delete":
+                    this.toolkitSnapshots = this.toolkitSnapshots.filter((item) => item.id !== target.dataset.id);
+                    rerender();
+                    break;
+                case "tk-onetab-collapse":
+                    if (this.collapseAllToOneTab()) rerender();
+                    break;
+                case "tk-onetab-restore": {
+                    const list = this.toolkitOneTabLists.find((item) => item.id === target.dataset.id);
+                    if (list) {
+                        this.closeToolkit();
+                        this.restorePagesToTabs(restorePages(list));
+                    }
+                    break;
+                }
+                case "tk-onetab-copy": {
+                    const list = this.toolkitOneTabLists.find((item) => item.id === target.dataset.id);
+                    if (list) {
+                        void this.copyTextToClipboard(exportListAsText(list), "OneTab list");
+                    }
+                    break;
+                }
+                case "tk-onetab-delete":
+                    this.toolkitOneTabLists = this.toolkitOneTabLists.filter((item) => item.id !== target.dataset.id);
+                    rerender();
+                    break;
+                case "tk-view-open":
+                    if (target.dataset.url) { this.closeToolkit(); void this.navigate(target.dataset.url); }
+                    break;
+                case "tk-task-discard":
+                    if (target.dataset.id && this.discardTab(target.dataset.id)) rerender();
+                    break;
+                case "tk-perm-cycle": {
+                    const name = target.dataset.name as PermissionName | undefined;
+                    if (!tab?.url || !name) break;
+                    const current = getPermission(this.toolkitPermissions, tab.url, name);
+                    const next = current === "ask" ? "allow" : current === "allow" ? "block" : "ask";
+                    this.toolkitPermissions = setPermission(this.toolkitPermissions, tab.url, name, next, Date.now());
+                    rerender();
+                    break;
+                }
+                case "tk-ws-switch": {
+                    const id = target.dataset.id ?? "";
+                    if (!this.toolkitWorkspaces.workspaces.some((item) => item.id === id)) break;
+                    let state: WorkspaceState = { ...this.toolkitWorkspaces, activeId: id };
+                    if (tab) state = assignTabWorkspace(state, tab.id, id);
+                    this.toolkitWorkspaces = state;
+                    rerender();
+                    this.renderTabs();
+                    break;
+                }
+                case "tk-container-set": {
+                    if (tab) {
+                        tab.containerId = target.dataset.id ?? "default";
+                        this.renderTabs();
+                    }
+                    rerender();
+                    break;
+                }
+                case "tk-profile-switch": {
+                    const id = target.dataset.id ?? "";
+                    if (!this.toolkitProfiles.some((item) => item.id === id)) break;
+                    this.toolkitActiveProfileId = id;
+                    if (tab) tab.profileId = id;
+                    rerender();
+                    break;
+                }
+                case "tk-profile-default": {
+                    const id = target.dataset.id ?? "";
+                    this.toolkitProfiles = this.toolkitProfiles.map((item) => ({ ...item, isDefault: item.id === id }));
+                    rerender();
+                    break;
+                }
+                case "tk-engine-delete":
+                    this.toolkitSearchEngines = this.toolkitSearchEngines.filter((item) => item.keyword !== target.dataset.keyword);
+                    rerender();
+                    break;
+                case "tk-autofill-copy": {
+                    const profile = this.toolkitAutofill.find((item) => item.id === target.dataset.id);
+                    if (profile) {
+                        const lines = Object.entries(autocompleteFieldMap(profile)).map(([key, value]) => `${key}: ${value}`);
+                        void this.copyTextToClipboard(lines.join("\n"), "Autofill fields");
+                    }
+                    break;
+                }
+                case "tk-autofill-delete":
+                    this.toolkitAutofill = this.toolkitAutofill.filter((item) => item.id !== target.dataset.id);
+                    rerender();
+                    break;
+                case "tk-translate-set": {
+                    const host = this.hostOf(tab?.url);
+                    if (!host) break;
+                    if (target.dataset.mode === "clear") {
+                        this.toolkitTranslateRules = this.toolkitTranslateRules.filter((item) => item.hostSuffix !== host);
+                    } else if (target.dataset.mode === "always" || target.dataset.mode === "never") {
+                        this.toolkitTranslateRules = addOrReplaceRule(this.toolkitTranslateRules, { hostSuffix: host, mode: target.dataset.mode }, Date.now());
+                    }
+                    rerender();
+                    break;
+                }
+                case "tk-privacy-refresh":
+                    this.renderToolkit();
+                    break;
+                case "tk-reading-save":
+                    this.saveReadingProgressNow();
+                    break;
+                case "tk-download-remove":
+                    this.toolkitDownloads = this.toolkitDownloads.filter((item) => item.id !== target.dataset.id);
+                    rerender();
+                    break;
+                case "tk-gestures-toggle":
+                    this.gesturesEnabled = !this.gesturesEnabled;
+                    rerender();
+                    this.status2(this.gesturesEnabled ? "Mouse gestures on: hold right button and draw." : "Mouse gestures off.", this.gesturesEnabled ? "マウスジェスチャーをオンにしました。" : "マウスジェスチャーをオフにしました。");
+                    break;
+                case "tk-tiling": {
+                    const layout = target.dataset.layout;
+                    this.setTilingLayout(layout === "off" || !layout ? null : (layout as TilingLayout));
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+
+        private handleToolkitFormSubmit(event: SubmitEvent): void {
+            const form = event.target as HTMLFormElement | null;
+            const kind = form?.dataset.tkForm;
+            if (!form || !kind) return;
+            event.preventDefault();
+            const value = (name: string): string => {
+                const field = form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement | null;
+                return field?.value ?? "";
+            };
+            const tab = this.active();
+            switch (kind) {
+                case "note": {
+                    const body = value("body").trim();
+                    if (body) {
+                        const note = createToolkitNote({ title: value("title"), body, tags: value("tags").split(",").map((tag) => tag.trim()).filter(Boolean), url: tab?.url && webUrl(tab.url) ? tab.url : null });
+                        this.toolkitNotes = [note, ...this.toolkitNotes].slice(0, 500);
+                    }
+                    break;
+                }
+                case "collection": {
+                    const created = createCollection(value("name"));
+                    if (created) this.toolkitCollections = [created, ...this.toolkitCollections];
+                    break;
+                }
+                case "engine": {
+                    const parsed = parseSearchEngines([{ keyword: value("keyword"), name: value("name"), urlTemplate: value("template") }]);
+                    if (parsed.length) {
+                        const [engine] = parsed;
+                        this.toolkitSearchEngines = [engine, ...this.toolkitSearchEngines.filter((item) => item.keyword !== engine.keyword)];
+                    }
+                    break;
+                }
+                case "autofill": {
+                    const created = createAutofillProfile({
+                        label: value("label"), fullName: value("fullName"), email: value("email"),
+                        city: value("city"), postalCode: value("postalCode"),
+                    });
+                    if (created) this.toolkitAutofill = [...this.toolkitAutofill, created];
+                    break;
+                }
+                case "workspace": {
+                    const created = createWorkspace(value("name"), undefined, this.toolkitWorkspaces.workspaces);
+                    if (created) {
+                        this.toolkitWorkspaces = {
+                            ...this.toolkitWorkspaces,
+                            workspaces: [...this.toolkitWorkspaces.workspaces, created],
+                            activeId: created.id,
+                        };
+                    }
+                    break;
+                }
+                case "profile": {
+                    const created = createProfile(this.toolkitProfiles, value("name"));
+                    if (created) {
+                        this.toolkitProfiles = [...this.toolkitProfiles, created];
+                        this.toolkitActiveProfileId = created.id;
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+            form.reset();
+            this.saveToolkitStores();
+            this.renderToolkit();
+        }
+
         private translateTab(tab: BrowserTab | undefined): void {
             const jp = this.isJapanese();
             const dest = tab && !tab.panelKind && !tab.sfRoute && !tab.blobUrl
@@ -9196,6 +10583,13 @@ export function defineBrowserWorkspace(): void {
                 this.status(jp ? "翻訳するにはウェブページのタブを開いてください。" : "Open a webpage tab to translate it.");
                 return;
             }
+            try {
+                const decision = decideTranslate({ url: tab.url, uiLang: jp ? "ja" : "en" }, this.toolkitTranslateRules, this.toolkitTranslatePrefs);
+                if (decision.reason === "site-never") {
+                    this.status(jp ? "このサイトは翻訳しない設定です（Toolkitの翻訳ルール）。" : "This site is set to never translate (Toolkit translate rules).");
+                    return;
+                }
+            } catch {}
             this.openWorkspaceTab(dest);
             this.status(jp ? "新しいタブで翻訳を開きました。" : "Opened the translated page in a new tab.");
         }
@@ -9283,6 +10677,8 @@ export function defineBrowserWorkspace(): void {
             if (this.tabMenuTargetId && !rawTarget.closest("[data-tab-menu]")) this.closeTabContextMenu();
             if (this.groupMenuKey && !rawTarget.closest('[data-group-menu], .workspace-tab-group-chip')) this.closeGroupContextMenu();
             if (this.shortcutsPopOpen && !rawTarget.closest('[data-shortcuts-pop], [data-action="open-shortcuts-pop"]')) this.closeShortcutsPopover();
+            if (this.paletteOpen && !rawTarget.closest('[data-command-palette], [data-action="open-command-palette"]')) this.closeCommandPalette();
+            if (this.toolkitOpen && !rawTarget.closest('[data-toolkit], [data-action="open-toolkit"]')) this.closeToolkit();
             if (this.pageMenuTarget && !rawTarget.closest("[data-page-menu]")) this.closePageContextMenu();
             if (this.tabSearchOpen && !rawTarget.closest('[data-tab-search], [data-action="toggle-tab-search"]')) this.closeTabSearch();
             if (this.siteInfoOpen && !rawTarget.closest('[data-site-info], [data-action="toggle-site-info"]')) this.closeSiteInfo();
@@ -9294,6 +10690,31 @@ export function defineBrowserWorkspace(): void {
             if (menu && !keepMenuOpen) menu.open = false;
             const action = target.dataset.action;
             const tab = this.active();
+            if (action === "open-command-palette") {
+                this.openCommandPalette();
+                return;
+            }
+            if (action === "close-command-palette") {
+                this.closeCommandPalette();
+                return;
+            }
+            if (action === "open-toolkit") {
+                this.toggleToolkit();
+                return;
+            }
+            if (action === "close-toolkit") {
+                this.closeToolkit();
+                return;
+            }
+            if (action === "palette-select" && target.dataset.paletteId) {
+                const ranked = this.paletteRanked.find((item) => item.item.id === target.dataset.paletteId);
+                if (ranked) this.executePaletteItem(ranked.item);
+                return;
+            }
+            if (action?.startsWith("tk-")) {
+                this.handleToolkitAction(action, target);
+                return;
+            }
             if (action?.startsWith("tab-ctx-")) {
                 const ctxId = this.tabMenuTargetId;
                 this.closeTabContextMenu();

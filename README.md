@@ -58,6 +58,13 @@
 - **Deployment monitoring** through `/health/live` and `/health/ready`, with readiness waiting for optional marketplace initialization.
 - **Safer backend operations**: strict configuration diagnostics, bounded uploads, validated package paths/metadata, non-overwriting asset uploads, authenticated marketplace writes, and rejection of unsupported WebSocket upgrades.
 - **Container hardening**: multi-stage builds, non-root runtime, healthchecks, persistent named volumes, and a read-only filesystem under Compose.
+- **Command palette** (`Ctrl+Shift+P`): fuzzy-search commands, open tabs, bookmarks, and history from one keyboard-first dialog (inspired by Vivaldi/Arc).
+- **Superfission Toolkit** (toolbar grid button): notes, Edge-style Collections, named session snapshots, OneTab collapse/restore, a Firefox-View-style recently-closed/visited list, a Chrome-style task manager (estimated memory/CPU with per-tab discard), per-site permission records, Zen/Vivaldi-style workspaces, Firefox-style containers (auto-assigned by host rules, shown as a colored tab dot), Chrome-style profiles, custom omnibox search keywords (`yt cats`), address-only autofill profiles (never passwords or cards), per-site always/never translate rules, a Brave/Firefox-style privacy report for the current page, reading-progress saving, and download records with sanitized, de-duplicated filenames.
+- **Mouse gestures** (Toolkit toggle): hold the right button and draw — e.g. down-right opens a new tab, left goes back, up-down closes the tab (inspired by Opera/Vivaldi).
+- **Tab tiling layouts**: arrange open tabs in 2/3 columns, rows, a grid, or a main+secondary layout from the Toolkit (inspired by Vivaldi tiling).
+- **Memory Saver scoring**: the existing auto-discard sweep now uses the Chrome/Edge-style candidate scoring in `src/utils/features/memorySaver.ts`, preserving the historical 0-minute immediate setting.
+
+See `src/utils/features/` for the 20 standalone feature modules (each with its own `node:test` suite): command palette, workspaces, containers, collections, notes, task manager, site permissions, custom search engines, memory saver, tiling layouts, reading progress, privacy report, download manager, profiles, Firefox View grouping, mouse gestures, auto-translate rules, autofill profiles, OneTab, and session snapshots. Toolkit stores live on this device only; workspaces/containers/profiles organize and tag tabs but are not security isolation boundaries, and the task-manager/privacy figures are documented estimates/heuristics, not measurements.
 
 ### Privacy and trust boundaries
 

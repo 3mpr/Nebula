@@ -8,6 +8,26 @@ import * as browserData from "./browserData.ts";
 import { spaceGamesUrl } from "./space-origin.ts";
 import * as agentTools from "./agentTools.ts";
 import * as browserLink from "./browserLink.ts";
+import * as commandPalette from "./features/commandPalette.ts";
+import * as customSearchEngines from "./features/customSearchEngines.ts";
+import * as memorySaver from "./features/memorySaver.ts";
+import * as toolkitNotes from "./features/notes.ts";
+import * as toolkitCollections from "./features/collections.ts";
+import * as sessionSnapshots from "./features/sessionSnapshots.ts";
+import * as oneTab from "./features/oneTab.ts";
+import * as downloadManager from "./features/downloadManager.ts";
+import * as firefoxView from "./features/firefoxView.ts";
+import * as workspaces from "./features/workspaces.ts";
+import * as containers from "./features/containers.ts";
+import * as profiles from "./features/profiles.ts";
+import * as sitePermissions from "./features/sitePermissions.ts";
+import * as readingProgress from "./features/readingProgress.ts";
+import * as privacyReport from "./features/privacyReport.ts";
+import * as autoTranslateRules from "./features/autoTranslateRules.ts";
+import * as autofillProfiles from "./features/autofillProfiles.ts";
+import * as mouseGestures from "./features/mouseGestures.ts";
+import * as tilingLayouts from "./features/tilingLayouts.ts";
+import * as taskManager from "./features/taskManager.ts";
 
 const source = await readFile(new URL("./browserWorkspace.ts", import.meta.url), "utf8");
 const component = await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8");
@@ -74,6 +94,26 @@ async function fixture(options = {}) {
         "./space-origin": { spaceGamesUrl },
         "astro:env/client": { SPACE_ORIGIN: "" },
         "./browserData": browserData,
+        "./features/commandPalette": commandPalette,
+        "./features/customSearchEngines": customSearchEngines,
+        "./features/memorySaver": memorySaver,
+        "./features/notes": toolkitNotes,
+        "./features/collections": toolkitCollections,
+        "./features/sessionSnapshots": sessionSnapshots,
+        "./features/oneTab": oneTab,
+        "./features/downloadManager": downloadManager,
+        "./features/firefoxView": firefoxView,
+        "./features/workspaces": workspaces,
+        "./features/containers": containers,
+        "./features/profiles": profiles,
+        "./features/sitePermissions": sitePermissions,
+        "./features/readingProgress": readingProgress,
+        "./features/privacyReport": privacyReport,
+        "./features/autoTranslateRules": autoTranslateRules,
+        "./features/autofillProfiles": autofillProfiles,
+        "./features/mouseGestures": mouseGestures,
+        "./features/tilingLayouts": tilingLayouts,
+        "./features/taskManager": taskManager,
     };
     const makeRoot = () => {
         const root = window.document.createElement("nebula-browser");
