@@ -82,8 +82,10 @@ function isUnderRoot(segments: string[], rootSegments: string[]): boolean {
  */
 export async function readUnpackedFiles(
 	input: File[] | FileList,
-	opts?: { source?: 'folder' | 'files' }
+	opts?: { source?: 'folder' | 'files'; maxFiles?: number; maxTotalBytes?: number }
 ): Promise<Map<string, Blob>> {
+	const maxFiles = opts?.maxFiles ?? MAX_EXTENSION_FILES;
+	const maxTotalBytes = opts?.maxTotalBytes ?? MAX_EXTENSION_TOTAL_BYTES;
 	const fileArray = Array.from(input as ArrayLike<File>);
 	if (opts?.source === 'folder' && fileArray.length > 0) {
 		const everyPathEmpty = fileArray.every((file) => {
@@ -155,20 +157,20 @@ export async function readUnpackedFiles(
 		}
 	}
 
-	if (kept.length > MAX_EXTENSION_FILES) {
+	if (kept.length > maxFiles) {
 		throw new ExtensionError(
 			'invalid-manifest',
-			`Extension has too many files (limit ${MAX_EXTENSION_FILES}). Remove unused files, then load it again.`
+			`Extension has too many files (limit ${maxFiles}). Remove unused files, then load it again.`
 		);
 	}
 	const totalBytes = kept.reduce(
 		(sum, candidate) => sum + (Number(candidate.file?.size) || 0),
 		0
 	);
-	if (totalBytes > MAX_EXTENSION_TOTAL_BYTES) {
+	if (totalBytes > maxTotalBytes) {
 		throw new ExtensionError(
 			'invalid-manifest',
-			'Extension files are too large to load on this device (20 MB limit). Remove large or unused files, then load it again.'
+			`Extension files are too large to load on this device (${maxTotalBytes / (1024 * 1024)} MB limit). Remove large or unused files, then load it again.`
 		);
 	}
 

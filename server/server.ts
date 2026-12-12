@@ -13,6 +13,7 @@ import { handler as ssrHandler } from "../dist/server/entry.mjs";
 import { parsedDoc } from "./config.js";
 import { serverFactory } from "./serverFactory.js";
 import { clientStaticOptions } from "./staticAssets.js";
+import { cwsCrxHandler } from "./cws.js";
 
 const app = Fastify({
     logger: parsedDoc.server.server.logging,
@@ -59,6 +60,11 @@ function sendReadiness(_request: FastifyRequest, reply: FastifyReply) {
 
 app.get("/health/live", sendLiveness);
 app.get("/health/ready", sendReadiness);
+
+// Chrome Web Store CRX download proxy (extension installs from CWS).
+// Registered before the SSR handler below so static deployments can
+// detect its absence (404) and fall back to a direct browser fetch.
+app.get("/api/cws/crx", cwsCrxHandler());
 
 // Answer probes before application hooks: masquerade reads files, and SSR can consume requests.
 app.addHook("onRequest", (request, reply, done) => {

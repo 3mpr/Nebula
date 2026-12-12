@@ -96,6 +96,40 @@ const lang = getLangFromUrl(Astro.url);
         >No folder selected yet.</p>
       </section>
 
+      <section
+        aria-labelledby="extensions-cws-title"
+        class="sf-panel mt-6 w-full p-4 sm:p-5"
+      >
+        <h2 id="extensions-cws-title" class="text-xl font-semibold tracking-tight">Install from Chrome Web Store</h2>
+        <p class="mt-2 text-sm leading-6 text-text-color/80">
+          Paste a Chrome Web Store link or a 32-character extension ID. Superfission downloads the CRX package (through this server when available, otherwise directly from Google) and installs it under its store ID; reinstalling updates the extension in place and preserves its enabled state.
+        </p>
+        <form id="extensions-cws-form" class="mt-4 flex flex-wrap items-center gap-3">
+          <label class="sr-only" for="extensions-cws-input">Chrome Web Store URL or extension ID</label>
+          <input
+            id="extensions-cws-input"
+            type="text"
+            inputmode="url"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            placeholder="https://chromewebstore.google.com/detail/… or extension ID"
+            class="min-h-[3rem] min-w-[16rem] flex-1 rounded-xl border border-input-border-color bg-input px-4 text-text-color"
+          />
+          <button
+            id="extensions-cws-submit"
+            type="submit"
+            class="sf-btn sf-btn-primary min-h-[3rem] px-6"
+          >Install</button>
+        </form>
+        <p
+          id="extensions-cws-status"
+          role="status"
+          aria-live="polite"
+          class="mt-3 text-sm text-text-color/70"
+        >No download yet.</p>
+      </section>
+
       <section aria-labelledby="extensions-installed-title" class="mt-10 w-full">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <h2 id="extensions-installed-title" class="text-xl font-semibold tracking-tight sm:text-2xl">Installed extensions</h2>
@@ -136,6 +170,7 @@ const lang = getLangFromUrl(Astro.url);
   import { ExtensionError } from "../../utils/extensions/errors";
   import type { ExtensionErrorCode } from "../../utils/extensions/errors";
   import { resolveExtensionIcon, fallbackExtensionIcon } from "../../utils/extensions/icons";
+  import { installExtensionFromChromeWebStore } from "../../utils/extensions/chromeWebStore";
   import { loadExtensionCatalogs } from "../../utils/extensions/locales";
   import { deriveExtensionIdFromKey, manifestWarnings, parseExtensionManifest } from "../../utils/extensions/manifest";
   import * as permissionsModule from "../../utils/extensions/permissions";
@@ -981,6 +1016,54 @@ const lang = getLangFromUrl(Astro.url);
       setBusy(false);
       if (!(installOk && installedId && focusCardButton(installedId, "toggle"))) {
         loadButton.focus({ preventScroll: true });
+      }
+    });
+
+    const cwsForm = document.getElementById("extensions-cws-form") as HTMLFormElement | null;
+    const cwsInput = document.getElementById("extensions-cws-input") as HTMLInputElement | null;
+    const cwsStatus = document.getElementById("extensions-cws-status") as HTMLElement | null;
+    const cwsSubmit = document.getElementById("extensions-cws-submit") as HTMLButtonElement | null;
+    cwsForm?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (busy) return;
+      const value = cwsInput?.value ?? "";
+      if (!value.trim()) {
+        cwsInput?.focus();
+        return;
+      }
+      clearError();
+      setBusy(true);
+      if (cwsSubmit) cwsSubmit.disabled = true;
+      if (cwsStatus) cwsStatus.textContent = "Downloading from the Chrome Web Store…";
+      try {
+        const result = await installExtensionFromChromeWebStore(value);
+        const verb = result.updated ? "Updated" : "Installed";
+        const shownWarnings = result.warnings.slice(0, 3).map((w) => sanitizeDisplayText(w)).filter(Boolean);
+        const warningText = shownWarnings.length
+          ? ` Warning: ${shownWarnings.join(" ")}${result.warnings.length > shownWarnings.length ? ` (and ${result.warnings.length - shownWarnings.length} more)` : ""}`
+          : "";
+        const text = `${verb} “${result.name}” (v${result.version}).${warningText}`;
+        notifyExtReload(result.id);
+        try {
+          await renderExtensions();
+        } catch (renderError) {
+          console.error("[extensions] could not render installed list after Chrome Web Store install", renderError);
+        }
+        if (cwsStatus) cwsStatus.textContent = text;
+        status.textContent = text;
+        focusCardButton(result.id, "toggle");
+        if (cwsInput) cwsInput.value = "";
+      } catch (e) {
+        console.error("[extensions] Chrome Web Store install failed", e);
+        const message = isExtensionError(e)
+          ? errorMessage(e)
+          : sanitizeDisplayText(e instanceof Error ? e.message : "") ||
+            "Could not install that extension from the Chrome Web Store.";
+        showError(message);
+        if (cwsStatus) cwsStatus.textContent = "Install failed — check the link or ID and try again.";
+      } finally {
+        setBusy(false);
+        if (cwsSubmit) cwsSubmit.disabled = false;
       }
     });
 
