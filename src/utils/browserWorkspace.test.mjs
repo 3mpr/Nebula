@@ -30,6 +30,7 @@ import * as autofillProfiles from "./features/autofillProfiles.ts";
 import * as mouseGestures from "./features/mouseGestures.ts";
 import * as tilingLayouts from "./features/tilingLayouts.ts";
 import * as taskManager from "./features/taskManager.ts";
+import * as devtools from "./features/devtools.ts";
 
 const source = await readFile(new URL("./browserWorkspace.ts", import.meta.url), "utf8");
 const componentSource = await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8");
@@ -143,6 +144,7 @@ async function fixture(initial = null, options = {}) {
         "./features/mouseGestures": mouseGestures,
         "./features/tilingLayouts": tilingLayouts,
         "./features/taskManager": taskManager,
+        "./features/devtools": devtools,
     };
     Object.assign(dependencies, options.dependencies ?? {});
     const context = dom.getInternalVMContext();
@@ -3147,6 +3149,85 @@ test("Chrome Find in Page, per-tab Zoom, Omnibox autocomplete, Tab Search, Site 
         await app.go("sf://downloads");
         assert.equal(app.query("[data-library]").hidden, false);
         assert.equal(app.query("[data-library-title]").textContent, "Downloads");
+    } finally { app.close(); }
+});
+
+test("devtools: hooks the frame console, evaluates JavaScript, inspects elements and lists network", async () => {
+    const app = await fixture();
+    try {
+        await app.go("https://one.example/");
+        const iframe = app.query("iframe");
+        const frameWin = iframe.contentWindow;
+        const frameDoc = iframe.contentDocument;
+        assert.ok(frameWin && frameDoc, "frame window/document available");
+
+        await app.click("toggle-devtools");
+        assert.equal(app.query("[data-devtools]").hidden, false, "devtools panel opens");
+        assert.equal(frameWin.__sfDevtoolsHooked, true, "frame hook installed on open");
+
+        // Page console output is mirrored into the panel.
+        frameWin.console.log("hello from the page");
+        frameWin.console.warn("careful now");
+        app.query('[data-action="devtools-tab"][data-devtools-tab-btn="console"]').click();
+        await settle();
+        let logsText = app.query("[data-devtools-logs]").textContent;
+        assert.match(logsText, /hello from the page/);
+        assert.match(logsText, /careful now/);
+
+        // Console eval runs in the frame and shows the result.
+        const input = app.query("[data-devtools-console-input]");
+        input.value = "21 * 2";
+        app.query("[data-devtools-console-form]").dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+        await settle();
+        logsText = app.query("[data-devtools-logs]").textContent;
+        assert.match(logsText, /21 \* 2/);
+        assert.ok(
+            Array.from(app.query("[data-devtools-logs]").querySelectorAll(".workspace-devtools-log"))
+                .some((row) => row.textContent.trim() === "42"),
+            "result row shows 42",
+        );
+        assert.equal(frameWin["$_"], 42, "$_ holds the last result");
+
+        // Elements: build DOM in the frame, refresh, select, inspect.
+        frameDoc.body.innerHTML = '<div id="app" class="card big" data-role="main">Hi there</div>';
+        app.query('[data-action="devtools-tab"][data-devtools-tab-btn="elements"]').click();
+        await settle();
+        app.query('[data-action="devtools-refresh-elements"]').click();
+        await settle();
+        const treeText = app.query("[data-devtools-tree]").textContent;
+        assert.match(treeText, /div#app\.card\.big/);
+        const row = app.query('[data-devtools-tree] [data-action="devtools-select-element"]');
+        Array.from(app.query("[data-devtools-tree]").querySelectorAll("button"))
+            .find((btn) => btn.textContent.includes("div#app"))?.click();
+        await settle();
+        const detailText = app.query("[data-devtools-detail]").textContent;
+        assert.match(detailText, /data-role/);
+        assert.match(detailText, /main/);
+        assert.ok(row, "element rows rendered");
+        frameWin.eval("window.__dtEl = document.querySelector('#app')");
+        input.value = "$0.id";
+        app.query("[data-devtools-console-form]").dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+        await settle();
+        assert.match(app.query("[data-devtools-logs]").textContent, /"app"/, "$0 resolves to the selected element");
+
+        // Network: hooked entries render with status/type and decode.
+        frameWin.__sfDevtoolsNetwork.push({
+            url: "https://api.one.example/items", method: "GET", status: 200,
+            type: "fetch", durationMs: 25, sizeBytes: 1234, time: Date.now(),
+        });
+        app.query('[data-action="devtools-tab"][data-devtools-tab-btn="network"]').click();
+        await settle();
+        app.query('[data-action="devtools-refresh-network"]').click();
+        await settle();
+        const netText = app.query("[data-devtools-network-list]").textContent;
+        assert.match(netText, /api\.one\.example\/items/);
+        assert.match(netText, /200/);
+        assert.match(app.query("[data-devtools-network-summary]").textContent, /1 requests/);
+
+        // Esc closes the panel (global keydown on the workspace window).
+        app.window.dispatchEvent(new app.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await settle();
+        assert.equal(app.query("[data-devtools]").hidden, true, "Escape closes devtools");
     } finally { app.close(); }
 });
 

@@ -28,6 +28,7 @@ import * as autofillProfiles from "./features/autofillProfiles.ts";
 import * as mouseGestures from "./features/mouseGestures.ts";
 import * as tilingLayouts from "./features/tilingLayouts.ts";
 import * as taskManager from "./features/taskManager.ts";
+import * as devtools from "./features/devtools.ts";
 
 const source = await readFile(new URL("./browserWorkspace.ts", import.meta.url), "utf8");
 const component = await readFile(new URL("../components/BrowserWorkspace.astro", import.meta.url), "utf8");
@@ -114,6 +115,7 @@ async function fixture(options = {}) {
         "./features/mouseGestures": mouseGestures,
         "./features/tilingLayouts": tilingLayouts,
         "./features/taskManager": taskManager,
+        "./features/devtools": devtools,
     };
     const makeRoot = () => {
         const root = window.document.createElement("nebula-browser");

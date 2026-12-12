@@ -47,6 +47,7 @@ const tips = locale === "jp"
       readingList: "あとで読むリスト",
       commandPalette: "コマンドパレット (Ctrl+Shift+P)",
       toolkit: "Superfission Toolkit — ノート、コレクション、タスクマネージャーなど",
+      devtools: "DevTools — コンソール、要素、ネットワーク (Ctrl+Shift+I)",
     }
   : {
       home: "Superfission new tab",
@@ -89,6 +90,7 @@ const tips = locale === "jp"
       readingList: "Reading list",
       commandPalette: "Command palette (Ctrl+Shift+P)",
       toolkit: "Superfission Toolkit — notes, collections, task manager and more",
+      devtools: "DevTools — console, elements, network (Ctrl+Shift+I)",
     };
 ---
 
@@ -167,6 +169,9 @@ const tips = locale === "jp"
     <button class="workspace-icon-button workspace-media-btn" type="button" data-action="toggle-media-sessions" data-media-btn aria-controls="workspace-media-sessions" aria-expanded="false" aria-label={tips.mediaSessions} title={tips.mediaSessions} hidden>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5ZM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9.5 9.5 0 0 1 0 13" /></svg>
     </button>
+    <button class="workspace-icon-button workspace-devtools-btn" type="button" data-action="toggle-devtools" data-devtools-btn aria-label={tips.devtools} title={tips.devtools} aria-controls="workspace-devtools" aria-expanded="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 4l-3 16" /></svg>
+    </button>
     <button class="workspace-icon-button workspace-palette-btn" type="button" data-action="open-command-palette" aria-label={tips.commandPalette} title={tips.commandPalette} aria-expanded="false">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4M5 8h6M5 12h4" /></svg>
     </button>
@@ -199,6 +204,7 @@ const tips = locale === "jp"
         <button type="button" data-action="show-downloads"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14" /></svg><span data-i18n="downloads">Downloads</span></button>
         <button type="button" data-action="open-command-palette"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4M5 8h6M5 12h4" /></svg><span data-palette-menu-label>Command palette</span></button>
         <button type="button" data-action="open-toolkit"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5" /><rect x="13.5" y="3.5" width="7" height="7" rx="1.5" /><rect x="3.5" y="13.5" width="7" height="7" rx="1.5" /><rect x="13.5" y="13.5" width="7" height="7" rx="1.5" /></svg><span data-toolkit-menu-label>Toolkit</span></button>
+        <button type="button" data-action="toggle-devtools"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 4l-3 16" /></svg><span data-devtools-menu-label>DevTools</span></button>
         <button type="button" data-action="show-reading" aria-label={tips.readingList}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4H6.5A2.5 2.5 0 0 0 4 6.5v13ZM4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5" /></svg><span data-reading-menu-label>Reading list</span></button>
         <button type="button" data-action="save-page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14" /></svg><span data-i18n="savePage">Save page as…</span></button>
         <button type="button" data-action="print-page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9V4h12v5M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2M6 14h12v6H6z" /></svg><span data-i18n="print">Print…</span></button>
@@ -540,6 +546,54 @@ const tips = locale === "jp"
       </button>
     </div>
     <div data-toolkit-body class="workspace-toolkit-body"></div>
+  </div>
+
+  <div data-devtools id="workspace-devtools" class="workspace-devtools" role="dialog" aria-label="DevTools" hidden>
+    <div class="workspace-devtools-head">
+      <strong data-devtools-title>DevTools</strong>
+      <div class="workspace-devtools-tabs" role="group" aria-label="DevTools views">
+        <button type="button" data-action="devtools-tab" data-devtools-tab-btn="console" aria-pressed="true">Console</button>
+        <button type="button" data-action="devtools-tab" data-devtools-tab-btn="elements" aria-pressed="false">Elements</button>
+        <button type="button" data-action="devtools-tab" data-devtools-tab-btn="network" aria-pressed="false">Network</button>
+      </div>
+      <button type="button" class="workspace-toolkit-btn" data-action="devtools-picker" data-devtools-picker-btn aria-pressed="false" aria-label="Inspect element" title="Inspect element — then click part of the page">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V6a2 2 0 0 1 2-2h3M15 4h3a2 2 0 0 1 2 2v3M20 15v3a2 2 0 0 1-2 2h-3M9 20H6a2 2 0 0 1-2-2v-3" /><circle cx="12" cy="12" r="3" /></svg>
+      </button>
+      <button type="button" class="workspace-icon-button" data-action="close-devtools" aria-label="Close DevTools" title="Close (Esc)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6" /></svg>
+      </button>
+    </div>
+    <section data-devtools-pane="console" class="workspace-devtools-pane">
+      <div class="workspace-devtools-subbar">
+        <button type="button" class="workspace-toolkit-btn" data-action="devtools-clear-console">Clear</button>
+        <span data-devtools-console-note class="workspace-devtools-note"></span>
+      </div>
+      <div data-devtools-logs class="workspace-devtools-logs" role="log" aria-label="Console output"></div>
+      <form data-devtools-console-form class="workspace-devtools-console-form">
+        <span aria-hidden="true">&rsaquo;</span>
+        <label class="workspace-sr" for="workspace-devtools-console-input">JavaScript console</label>
+        <input id="workspace-devtools-console-input" data-devtools-console-input type="text" placeholder="Type JavaScript and press Enter — $0 is the selected element" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <button type="submit">Run</button>
+      </form>
+    </section>
+    <section data-devtools-pane="elements" class="workspace-devtools-pane" hidden>
+      <div class="workspace-devtools-subbar">
+        <input data-devtools-element-search type="search" placeholder="Search elements (tag, #id, .class, text…)" aria-label="Search elements" autocomplete="off" spellcheck="false" />
+        <button type="button" class="workspace-toolkit-btn" data-action="devtools-refresh-elements">Refresh</button>
+      </div>
+      <div data-devtools-tree class="workspace-devtools-tree" role="tree" aria-label="Page elements"></div>
+      <div data-devtools-detail class="workspace-devtools-detail"></div>
+    </section>
+    <section data-devtools-pane="network" class="workspace-devtools-pane" hidden>
+      <div class="workspace-devtools-subbar">
+        <input data-devtools-network-filter type="search" placeholder="Filter by URL, method or status" aria-label="Filter network entries" autocomplete="off" spellcheck="false" />
+        <button type="button" class="workspace-toolkit-btn" data-action="devtools-refresh-network">Refresh</button>
+        <button type="button" class="workspace-toolkit-btn" data-action="devtools-clear-network">Clear</button>
+      </div>
+      <p data-devtools-network-summary class="workspace-devtools-note"></p>
+      <div data-devtools-network-list class="workspace-devtools-network-list"></div>
+      <div data-devtools-network-detail class="workspace-devtools-detail"></div>
+    </section>
   </div>
 
   <div data-bookmark-pop class="workspace-bookmark-pop" role="dialog" aria-label="Bookmark" hidden>
@@ -1036,6 +1090,42 @@ const tips = locale === "jp"
   nebula-browser .workspace-toolkit-form input, nebula-browser .workspace-toolkit-form textarea { flex: 1 1 140px; min-width: 0; padding: 7px 10px; border: 1px solid var(--workspace-border); border-radius: 9px; background: var(--workspace-input); color: var(--workspace-text); font-size: 12px; }
   nebula-browser .workspace-toolkit-form button { flex: 0 0 auto; min-height: 30px; padding: 5px 12px; border: 1px solid var(--workspace-border); border-radius: 999px; background: var(--workspace-toolbar); font-size: 11px; font-weight: 600; }
   nebula-browser .workspace-toolkit-form button:hover { border-color: var(--workspace-accent); color: var(--workspace-accent); }
+  nebula-browser .workspace-devtools { position: fixed; top: 94px; bottom: 12px; right: 16px; z-index: 47; display: flex; flex-direction: column; gap: 8px; width: min(470px, calc(100vw - 24px)); overflow: hidden; padding: 10px 12px; border: 1px solid var(--workspace-border); border-radius: 14px; background: color-mix(in srgb, var(--workspace-toolbar) 97%, black); backdrop-filter: blur(14px); box-shadow: 0 14px 36px rgb(0 0 0 / 48%); font-size: 12px; }
+  nebula-browser .workspace-devtools-head { display: flex; align-items: center; gap: 8px; }
+  nebula-browser .workspace-devtools-tabs { display: inline-flex; gap: 4px; flex: 1; }
+  nebula-browser .workspace-devtools-tabs button { min-height: 28px; padding: 4px 10px; border: 1px solid var(--workspace-border); border-radius: 999px; background: var(--workspace-surface); font-size: 11px; font-weight: 600; }
+  nebula-browser .workspace-devtools-tabs button[aria-pressed="true"] { border-color: var(--workspace-accent); color: var(--workspace-accent); }
+  nebula-browser .workspace-devtools-pane { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; }
+  nebula-browser .workspace-devtools-pane[hidden] { display: none; }
+  nebula-browser .workspace-devtools-subbar { display: flex; align-items: center; gap: 6px; }
+  nebula-browser .workspace-devtools-subbar input { flex: 1; min-width: 0; height: 30px; padding: 0 10px; border: 1px solid var(--workspace-border); border-radius: 9px; background: var(--workspace-input); color: var(--workspace-text); font-size: 12px; }
+  nebula-browser .workspace-devtools-note { color: var(--workspace-muted); font-size: 11px; margin: 0; }
+  nebula-browser .workspace-devtools-logs { flex: 1; min-height: 80px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: 8px; border: 1px solid var(--workspace-border); border-radius: 10px; background: var(--workspace-surface); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+  nebula-browser .workspace-devtools-log { white-space: pre-wrap; word-break: break-word; padding: 3px 6px; border-radius: 6px; }
+  nebula-browser .workspace-devtools-log[data-level="warn"] { color: #fbbf24; }
+  nebula-browser .workspace-devtools-log[data-level="error"] { color: #f87171; }
+  nebula-browser .workspace-devtools-log[data-level="result"] { color: var(--workspace-accent); }
+  nebula-browser .workspace-devtools-log[data-level="command"] { color: var(--workspace-muted); }
+  nebula-browser .workspace-devtools-log[data-level="system"] { color: var(--workspace-muted); font-style: italic; }
+  nebula-browser .workspace-devtools-console-form { display: flex; align-items: center; gap: 6px; }
+  nebula-browser .workspace-devtools-console-form input { flex: 1; min-width: 0; height: 34px; padding: 0 10px; border: 1px solid var(--workspace-border); border-radius: 9px; background: var(--workspace-input); color: var(--workspace-text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  nebula-browser .workspace-devtools-console-form button { flex: 0 0 auto; min-height: 32px; padding: 5px 12px; border: 1px solid var(--workspace-border); border-radius: 999px; background: var(--workspace-toolbar); font-size: 11px; font-weight: 600; }
+  nebula-browser .workspace-devtools-tree { flex: 1; min-height: 80px; overflow-y: auto; padding: 6px; border: 1px solid var(--workspace-border); border-radius: 10px; background: var(--workspace-surface); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+  nebula-browser .workspace-devtools-tree-row { display: block; width: 100%; text-align: left; padding: 2px 6px; border-radius: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  nebula-browser .workspace-devtools-tree-row:hover { background: var(--workspace-hover); }
+  nebula-browser .workspace-devtools-tree-row[data-selected="true"] { background: var(--workspace-hover); color: var(--workspace-accent); }
+  nebula-browser .workspace-devtools-detail { overflow-y: auto; max-height: 38%; padding: 8px; border: 1px solid var(--workspace-border); border-radius: 10px; background: var(--workspace-surface); font-size: 11px; }
+  nebula-browser .workspace-devtools-detail:empty { display: none; }
+  nebula-browser .workspace-devtools-detail h4 { margin: 6px 0 4px; font-size: 11px; color: var(--workspace-accent); }
+  nebula-browser .workspace-devtools-detail h4:first-child { margin-top: 0; }
+  nebula-browser .workspace-devtools-kv { display: flex; gap: 8px; padding: 1px 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  nebula-browser .workspace-devtools-kv span:first-child { flex: 0 0 38%; color: var(--workspace-muted); overflow: hidden; text-overflow: ellipsis; }
+  nebula-browser .workspace-devtools-kv span:last-child { flex: 1; min-width: 0; word-break: break-word; }
+  nebula-browser .workspace-devtools-network-list { flex: 1; min-height: 80px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: 6px; border: 1px solid var(--workspace-border); border-radius: 10px; background: var(--workspace-surface); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+  nebula-browser .workspace-devtools-net-row { display: block; width: 100%; text-align: left; padding: 4px 6px; border-radius: 6px; }
+  nebula-browser .workspace-devtools-net-row:hover, nebula-browser .workspace-devtools-net-row[data-selected="true"] { background: var(--workspace-hover); }
+  nebula-browser .workspace-devtools-net-row[data-error="true"] { color: #f87171; }
+  nebula-browser .workspace-devtools-net-row small { display: block; color: var(--workspace-muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   nebula-browser .workspace-toolkit-chips { display: flex; flex-wrap: wrap; gap: 6px; }
   nebula-browser .workspace-tab-container-dot { position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border-radius: 50%; pointer-events: none; }
   nebula-browser .workspace-tab { position: relative; }

@@ -33,6 +33,7 @@ import * as autofillProfiles from '../src/utils/features/autofillProfiles.ts';
 import * as mouseGestures from '../src/utils/features/mouseGestures.ts';
 import * as tilingLayouts from '../src/utils/features/tilingLayouts.ts';
 import * as taskManager from '../src/utils/features/taskManager.ts';
+import * as devtools from '../src/utils/features/devtools.ts';
 import { nebulaScrub } from './scrub.ts';
 import { emitStaticRouteFormats, STATIC_FORMATS } from './staticFormats.ts';
 import { buildLocalizedStaticSvg, emitLocalizedRouteSvgs, rehostStaticHtmlFiles } from './svgHost.ts';
@@ -228,7 +229,8 @@ async function startWorkspace(xml, route) {
 		'./features/autofillProfiles': autofillProfiles,
 		'./features/mouseGestures': mouseGestures,
 		'./features/tilingLayouts': tilingLayouts,
-		'./features/taskManager': taskManager
+		'./features/taskManager': taskManager,
+		'./features/devtools': devtools
 	};
 	const context = dom.getInternalVMContext();
 	context.Error = Error;

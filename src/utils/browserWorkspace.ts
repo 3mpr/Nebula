@@ -41,7 +41,7 @@ import {
     collapseTabsToList, exportListAsText, parseOneTabLists, restorePages, serializeOneTabLists, type OneTabList,
 } from "./features/oneTab";
 import {
-    createDownload as createFeatureDownload, parseDownloads, sanitizeFilename,
+    createDownload as createFeatureDownload, formatBytes, parseDownloads, sanitizeFilename,
     transitionDownload as transitionFeatureDownload, uniqueFilename,
     type DownloadItem as FeatureDownloadItem,
 } from "./features/downloadManager";
@@ -73,6 +73,12 @@ import {
 import { DEFAULT_GESTURES, parseGestureBindings, resolveGesture, type GestureBinding, type GesturePoint } from "./features/mouseGestures";
 import { computeTiling, type TilingLayout } from "./features/tilingLayouts";
 import { canEndTask, sanitizeTaskRows, sortTaskRows, summarizeTasks, formatMemoryMb } from "./features/taskManager";
+import {
+    elementPathSegment, filterNetworkEntries, flattenDomTree, formatDevDuration,
+    parseConsoleEntries, parseNetworkEntries, parseStyleText, searchElementSnapshots,
+    serializeConsoleValue, summarizeNetwork,
+    type DevConsoleEntry, type DevConsoleLevel, type DevElementSnapshot, type DevNetworkEntry,
+} from "./features/devtools";
 import { SPACE_ORIGIN } from "astro:env/client";
 
 type TabGroupColor = "blue" | "cyan" | "purple" | "green" | "yellow" | "red";
@@ -539,6 +545,19 @@ export function defineBrowserWorkspace(): void {
         private gesturePoints: GesturePoint[] | null = null;
         private gestureSuppressContextMenuAt = 0;
         private tilingLayout: TilingLayout | null = null;
+        private devtoolsOpen = false;
+        private devtoolsTabKind: "console" | "elements" | "network" = "console";
+        private devtoolsPickerActive = false;
+        private devtoolsPageLogs: DevConsoleEntry[] = [];
+        private devtoolsLocalLogs: DevConsoleEntry[] = [];
+        private devtoolsConsoleHistory: string[] = [];
+        private devtoolsConsoleHistoryIndex = -1;
+        private devtoolsNetworkEntries: DevNetworkEntry[] = [];
+        private devtoolsSnapshots: DevElementSnapshot[] = [];
+        private devtoolsElements: Element[] = [];
+        private devtoolsSelectedElement: Element | null = null;
+        private devtoolsSelectedIndex = -1;
+        private devtoolsSelectedNetworkIndex = -1;
         private pendingTabMessages = new Map<string, { resolve: (value: unknown) => void; reject: (err: Error) => void; sourceWin: Window; timer: ReturnType<typeof setTimeout> }>();
         private tabMessageCounter = 0;
         private extensionNames = new Map<string, string>();
@@ -594,6 +613,7 @@ export function defineBrowserWorkspace(): void {
             this.closeShortcutsPopover();
             this.closeCommandPalette();
             this.closeToolkit();
+            this.closeDevTools();
             this.closeFindBar();
             this.closeTabSearch();
             this.closeSiteInfo();
@@ -879,6 +899,29 @@ export function defineBrowserWorkspace(): void {
             }, { signal });
             this.querySelector<HTMLElement>("[data-toolkit]")?.addEventListener("submit", (event) => {
                 this.handleToolkitFormSubmit(event as SubmitEvent);
+            }, { signal });
+            this.querySelector<HTMLElement>("[data-devtools]")?.addEventListener("submit", (event) => {
+                this.handleDevtoolsFormSubmit(event as SubmitEvent);
+            }, { signal });
+            const devtoolsConsoleInput = this.querySelector<HTMLInputElement>("[data-devtools-console-input]");
+            devtoolsConsoleInput?.addEventListener("keydown", (event) => {
+                if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+                    if (!this.devtoolsConsoleHistory.length) return;
+                    event.preventDefault();
+                    const delta = event.key === "ArrowUp" ? 1 : -1;
+                    const next = Math.min(
+                        this.devtoolsConsoleHistory.length - 1,
+                        Math.max(-1, (this.devtoolsConsoleHistoryIndex < 0 ? -1 : this.devtoolsConsoleHistoryIndex) + delta),
+                    );
+                    this.devtoolsConsoleHistoryIndex = next;
+                    devtoolsConsoleInput.value = next >= 0 ? (this.devtoolsConsoleHistory[next] ?? "") : "";
+                }
+            }, { signal });
+            this.querySelector<HTMLInputElement>("[data-devtools-element-search]")?.addEventListener("input", () => {
+                this.renderDevtoolsElements();
+            }, { signal });
+            this.querySelector<HTMLInputElement>("[data-devtools-network-filter]")?.addEventListener("input", () => {
+                this.renderDevtoolsNetwork();
             }, { signal });
             const stageEl = this.querySelector<HTMLElement>("[data-stage]");
             stageEl?.addEventListener("pointerdown", (event) => {
@@ -1545,6 +1588,7 @@ export function defineBrowserWorkspace(): void {
                 this.closeShortcutsPopover();
                 this.closeCommandPalette();
                 this.closeToolkit();
+                this.closeDevTools();
                 this.closeBookmarkPopover(false);
                 this.hideOmniboxSuggestions();
             }
@@ -3500,6 +3544,9 @@ export function defineBrowserWorkspace(): void {
                 event.preventDefault();
                 if (this.paletteOpen) this.closeCommandPalette();
                 else this.openCommandPalette();
+            } else if ((mod && event.shiftKey && key === "i") || event.key === "F12") {
+                event.preventDefault();
+                this.toggleDevTools();
             } else if (mod && event.shiftKey && key === "o") {
                 event.preventDefault();
                 this.showLibrary("bookmarks");
@@ -3581,7 +3628,10 @@ export function defineBrowserWorkspace(): void {
                 event.preventDefault();
                 this.traverseNav(this.active(), "forward");
             } else if (event.key === "Escape") {
-                if (this.paletteOpen) {
+                if (this.devtoolsOpen) {
+                    event.preventDefault();
+                    this.closeDevTools();
+                } else if (this.paletteOpen) {
                     event.preventDefault();
                     this.closeCommandPalette();
                 } else if (this.toolkitOpen) {
@@ -5753,6 +5803,18 @@ export function defineBrowserWorkspace(): void {
                         this.executeGestureAction(resolved.binding?.action ?? "", resolved.sequence);
                     }
                 }, true);
+                doc.addEventListener("pointerdown", (event) => {
+                    const ev = event as MouseEvent;
+                    if (!this.devtoolsOpen || !this.devtoolsPickerActive || !ev.isTrusted) return;
+                    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+                    const el = (path[0] ?? ev.target) as Element | null;
+                    if (!el || typeof el.closest !== "function") return;
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    this.devtoolsPickerActive = false;
+                    this.selectDevtoolsElement(el);
+                }, true);
+                try { this.hookDevtoolsFrame(tab); } catch {}
                 doc.addEventListener("contextmenu", (event) => {
                     const ev = event as MouseEvent;
                     if (Date.now() - this.gestureSuppressContextMenuAt < 800) {
@@ -8449,6 +8511,7 @@ export function defineBrowserWorkspace(): void {
                 ["Ctrl+Shift+V", "垂直タブを切り替え"],
                 ["Ctrl+Shift+L", "Superfission Lens"],
                 ["Ctrl+Shift+P", "コマンドパレット"],
+                ["Ctrl+Shift+I / F12", "DevTools（コンソール・要素・ネットワーク）"],
                 ["Ctrl+J / Ctrl+H / Ctrl+Shift+O", "ダウンロード / 履歴 / ブックマーク"],
                 ["F11", "全画面表示"],
                 ["Esc", "ポップオーバーを閉じる"],
@@ -8474,6 +8537,7 @@ export function defineBrowserWorkspace(): void {
                 ["Ctrl+Shift+V", "Toggle vertical tabs"],
                 ["Ctrl+Shift+L", "Superfission Lens"],
                 ["Ctrl+Shift+P", "Command palette"],
+                ["Ctrl+Shift+I / F12", "DevTools (console, elements, network)"],
                 ["Ctrl+J / Ctrl+H / Ctrl+Shift+O", "Downloads / History / Bookmarks"],
                 ["F11", "Toggle fullscreen"],
                 ["Esc", "Close popover"],
@@ -9519,6 +9583,7 @@ export function defineBrowserWorkspace(): void {
                 { id: "cmd:show-downloads", kind: "command", title: jp ? "ダウンロードを表示" : "Show downloads", hint: "Ctrl+J", keywords: ["downloads", "files"] },
                 { id: "cmd:show-reading", kind: "command", title: jp ? "あとで読むリスト" : "Reading list", keywords: ["reading", "later", "library"] },
                 { id: "cmd:toolkit", kind: "command", title: jp ? "Toolkit を開く" : "Open Toolkit", keywords: ["notes", "collections", "tasks", "snapshots", "workspaces", "gestures"] },
+                { id: "cmd:devtools", kind: "command", title: jp ? "DevTools を開く" : "Open DevTools", hint: "Ctrl+Shift+I", keywords: ["devtools", "console", "inspect", "element", "network", "debug"] },
                 { id: "cmd:discard-inactive", kind: "command", title: jp ? "作業中ではないタブを破棄" : "Discard inactive tabs now", keywords: ["memory", "discard", "unload", "sleep"] },
                 { id: "cmd:collapse-onetab", kind: "command", title: jp ? "すべてのタブをOneTabリストにまとめる" : "Collapse all tabs into a OneTab list", keywords: ["onetab", "collapse", "stash"] },
                 { id: "cmd:snapshot-save", kind: "command", title: jp ? "セッションスナップショットを保存" : "Save session snapshot", keywords: ["snapshot", "session", "save tabs"] },
@@ -9558,6 +9623,7 @@ export function defineBrowserWorkspace(): void {
             this.closeMediaSessions();
             this.closeShortcutsPopover();
             this.closeToolkit();
+            this.closeDevTools();
             this.paletteOpen = true;
             this.paletteIndex = -1;
             box.hidden = false;
@@ -9696,6 +9762,7 @@ export function defineBrowserWorkspace(): void {
                 case "show-downloads": this.showLibrary("downloads"); break;
                 case "show-reading": this.showLibrary("reading"); break;
                 case "toolkit": this.openToolkit(); break;
+                case "devtools": this.openDevTools(); break;
                 case "discard-inactive": this.discardInactiveNow(); break;
                 case "collapse-onetab": if (this.collapseAllToOneTab()) this.openToolkit(); break;
                 case "snapshot-save": this.saveCurrentSnapshot(); this.openToolkit(); break;
@@ -9802,6 +9869,7 @@ export function defineBrowserWorkspace(): void {
             this.closeMediaSessions();
             this.closeShortcutsPopover();
             this.closeCommandPalette();
+            this.closeDevTools();
             this.toolkitOpen = true;
             box.hidden = false;
             for (const btn of Array.from(this.querySelectorAll<HTMLElement>('[data-action="open-toolkit"]'))) {
@@ -10574,6 +10642,585 @@ export function defineBrowserWorkspace(): void {
             this.renderToolkit();
         }
 
+        private devtoolsHookCode(): string {
+            return [
+                "(function(){",
+                "if(window.__sfDevtoolsHooked) return; window.__sfDevtoolsHooked=true;",
+                "window.__sfDevtoolsLogs=[]; window.__sfDevtoolsNetwork=[];",
+                "function fmt(a){ if(typeof a==='string') return a; try{ return JSON.stringify(a); }catch(e){ try{ return String(a); }catch(_){ return '[value]'; } } }",
+                "function pushLog(level,args){ try{ var parts=[]; for(var i=0;i<args.length;i++) parts.push(fmt(args[i])); window.__sfDevtoolsLogs.push({level:level,text:parts.join(' '),time:Date.now()}); if(window.__sfDevtoolsLogs.length>500) window.__sfDevtoolsLogs.splice(0,window.__sfDevtoolsLogs.length-500); }catch(e){} }",
+                "['log','info','warn','error','debug'].forEach(function(k){ var orig=window.console&&window.console[k] ? window.console[k].bind(window.console) : function(){}; window.console[k]=function(){ pushLog(k,arguments); return orig.apply(null,arguments); }; });",
+                "window.addEventListener('error',function(e){ pushLog('error',[e.message||String(e)]); });",
+                "window.addEventListener('unhandledrejection',function(e){ pushLog('error',[(e.reason&&(e.reason.stack||e.reason.message))||String(e.reason)]); });",
+                "function pushNet(entry){ try{ window.__sfDevtoolsNetwork.push(entry); if(window.__sfDevtoolsNetwork.length>500) window.__sfDevtoolsNetwork.splice(0,window.__sfDevtoolsNetwork.length-500); }catch(e){} }",
+                "if(window.fetch){ var origFetch=window.fetch.bind(window); window.fetch=function(input,init){ var url=typeof input==='string'?input:(input&&input.url)||''; var method=String((init&&init.method)||(input&&input.method)||'GET').toUpperCase(); var start=Date.now(); var entry={url:url,method:method,status:null,type:'fetch',durationMs:null,sizeBytes:null,time:start}; pushNet(entry); return origFetch.apply(this,arguments).then(function(r){ entry.status=r.status; entry.durationMs=Date.now()-start; try{ var len=parseInt(r.headers.get('content-length')||'',10); entry.sizeBytes=isNaN(len)?null:len; }catch(e){} return r; },function(err){ entry.status=0; entry.durationMs=Date.now()-start; throw err; }); }; }",
+                "if(window.XMLHttpRequest){ var _open=XMLHttpRequest.prototype.open; var _send=XMLHttpRequest.prototype.send; XMLHttpRequest.prototype.open=function(m,u){ this.__sfDtMethod=String(m||'GET').toUpperCase(); this.__sfDtUrl=String(u||''); return _open.apply(this,arguments); }; XMLHttpRequest.prototype.send=function(){ var self=this; var start=Date.now(); var entry={url:self.__sfDtUrl||'',method:self.__sfDtMethod||'GET',status:null,type:'xhr',durationMs:null,sizeBytes:null,time:start}; pushNet(entry); this.addEventListener('loadend',function(){ entry.status=self.status||null; entry.durationMs=Date.now()-start; }); return _send.apply(this,arguments); }; }",
+                "})();",
+            ].join("\n");
+        }
+
+        private hookDevtoolsFrame(tab: BrowserTab): boolean {
+            try {
+                if (tab.panelKind || tab.sfRoute || tab.blobUrl || !tab.frame) return false;
+                const frameWin = tab.iframe?.contentWindow as (Window & Record<string, any>) | null | undefined;
+                const doc = tab.iframe?.contentDocument;
+                if (!frameWin || !doc) return false;
+                if (frameWin.__sfDevtoolsHooked) return true;
+                try {
+                    frameWin.eval(this.devtoolsHookCode());
+                    return Boolean(frameWin.__sfDevtoolsHooked);
+                } catch {
+                    const script = doc.createElement("script");
+                    script.textContent = this.devtoolsHookCode();
+                    (doc.head ?? doc.documentElement)?.append(script);
+                    script.remove();
+                    return Boolean(frameWin.__sfDevtoolsHooked);
+                }
+            } catch {
+                return false;
+            }
+        }
+
+        private pushDevtoolsLocal(level: DevConsoleLevel, text: string): void {
+            this.devtoolsLocalLogs.push({ level, text: text.slice(0, 4000), time: Date.now() });
+            if (this.devtoolsLocalLogs.length > 500) {
+                this.devtoolsLocalLogs.splice(0, this.devtoolsLocalLogs.length - 500);
+            }
+        }
+
+        private syncDevtoolsData(): void {
+            const tab = this.active();
+            if (!tab) return;
+            try { this.hookDevtoolsFrame(tab); } catch {}
+            const win = tab.iframe?.contentWindow as (Window & Record<string, any>) | null | undefined;
+            if (!win) return;
+            try {
+                if (Array.isArray(win.__sfDevtoolsLogs)) {
+                    this.devtoolsPageLogs = parseConsoleEntries(win.__sfDevtoolsLogs);
+                }
+            } catch {}
+            try {
+                const hooked = Array.isArray(win.__sfDevtoolsNetwork) ? parseNetworkEntries(win.__sfDevtoolsNetwork) : [];
+                let timing: DevNetworkEntry[] = [];
+                const perf = win.performance as { getEntriesByType?: (kind: string) => unknown; timeOrigin?: unknown } | undefined;
+                if (perf && typeof perf.getEntriesByType === "function") {
+                    const origin = typeof perf.timeOrigin === "number" && Number.isFinite(perf.timeOrigin) ? perf.timeOrigin : Date.now();
+                    const rawEntries = perf.getEntriesByType("resource");
+                    if (Array.isArray(rawEntries)) {
+                        timing = parseNetworkEntries(rawEntries.slice(-300).map((entry) => {
+                            const row = entry as Record<string, unknown>;
+                            return {
+                                url: typeof row.name === "string" ? row.name : "",
+                                method: "GET",
+                                status: null,
+                                type: typeof row.initiatorType === "string" && row.initiatorType ? row.initiatorType : "resource",
+                                durationMs: typeof row.duration === "number" ? row.duration : null,
+                                sizeBytes: typeof row.transferSize === "number" && row.transferSize > 0 ? row.transferSize
+                                    : typeof row.encodedBodySize === "number" && row.encodedBodySize > 0 ? row.encodedBodySize : null,
+                                time: (typeof row.startTime === "number" ? row.startTime : 0) + origin,
+                            };
+                        }));
+                    }
+                }
+                const merged = [...hooked];
+                for (const entry of timing) {
+                    const duplicate = merged.some((existing) => existing.url === entry.url && Math.abs(existing.time - entry.time) < 1500);
+                    if (!duplicate) merged.push(entry);
+                }
+                merged.sort((a, b) => a.time - b.time);
+                this.devtoolsNetworkEntries = merged.slice(-500);
+            } catch {}
+        }
+
+        private toggleDevTools(): void {
+            if (this.devtoolsOpen) this.closeDevTools();
+            else this.openDevTools();
+        }
+
+        private openDevTools(): void {
+            const box = this.querySelector<HTMLElement>("[data-devtools]");
+            if (!box) return;
+            this.closeSiteInfo();
+            this.closeMediaSessions();
+            this.closeShortcutsPopover();
+            this.closeCommandPalette();
+            this.closeToolkit();
+            this.devtoolsOpen = true;
+            box.hidden = false;
+            for (const btn of Array.from(this.querySelectorAll<HTMLElement>('[data-action="toggle-devtools"]'))) {
+                btn.setAttribute("aria-expanded", "true");
+            }
+            const tab = this.active();
+            if (tab) this.hookDevtoolsFrame(tab);
+            this.refreshDevtoolsElements();
+            this.renderDevTools();
+            if (this.devtoolsTabKind === "console") {
+                this.querySelector<HTMLInputElement>("[data-devtools-console-input]")?.focus();
+            }
+        }
+
+        private closeDevTools(): void {
+            const box = this.querySelector<HTMLElement>("[data-devtools]");
+            if (box) box.hidden = true;
+            this.devtoolsOpen = false;
+            this.devtoolsPickerActive = false;
+            this.clearDevtoolsHighlight();
+            for (const btn of Array.from(this.querySelectorAll<HTMLElement>('[data-action="toggle-devtools"]'))) {
+                btn.setAttribute("aria-expanded", "false");
+            }
+        }
+
+        private setDevtoolsTab(kind: string): void {
+            if (kind !== "console" && kind !== "elements" && kind !== "network") return;
+            this.devtoolsTabKind = kind;
+            if (kind === "elements") this.refreshDevtoolsElements();
+            this.renderDevTools();
+            if (kind === "console") this.querySelector<HTMLInputElement>("[data-devtools-console-input]")?.focus();
+        }
+
+        private syncDevtoolsHeader(): void {
+            const jp = this.isJapanese();
+            const titleEl = this.querySelector<HTMLElement>("[data-devtools-title]");
+            if (titleEl) titleEl.textContent = jp ? "DevTools" : "DevTools";
+            for (const btn of Array.from(this.querySelectorAll<HTMLElement>("[data-devtools-tab-btn]"))) {
+                btn.setAttribute("aria-pressed", String(btn.dataset.devtoolsTabBtn === this.devtoolsTabKind));
+            }
+            for (const pane of Array.from(this.querySelectorAll<HTMLElement>("[data-devtools-pane]"))) {
+                pane.hidden = pane.dataset.devtoolsPane !== this.devtoolsTabKind;
+            }
+            const pickerBtn = this.querySelector<HTMLElement>("[data-devtools-picker-btn]");
+            pickerBtn?.setAttribute("aria-pressed", String(this.devtoolsPickerActive));
+            const note = this.querySelector<HTMLElement>("[data-devtools-console-note]");
+            if (note) {
+                note.textContent = jp
+                    ? "このフレームを開いた後に発生したページのコンソール/ネットワークを記録します。"
+                    : "Captures this frame's console and network from when DevTools hooked it.";
+            }
+        }
+
+        private renderDevTools(): void {
+            if (!this.devtoolsOpen) return;
+            this.syncDevtoolsData();
+            this.syncDevtoolsHeader();
+            if (this.devtoolsTabKind === "console") this.renderDevtoolsConsole();
+            else if (this.devtoolsTabKind === "elements") this.renderDevtoolsElements();
+            else this.renderDevtoolsNetwork();
+        }
+
+        private renderDevtoolsConsole(): void {
+            const list = this.querySelector<HTMLElement>("[data-devtools-logs]");
+            if (!list) return;
+            this.syncDevtoolsData();
+            const merged = [
+                ...this.devtoolsPageLogs.map((entry) => ({ entry, origin: 0 })),
+                ...this.devtoolsLocalLogs.map((entry) => ({ entry, origin: 1 })),
+            ].sort((a, b) => (a.entry.time - b.entry.time) || (a.origin - b.origin));
+            const frag = document.createDocumentFragment();
+            for (const { entry } of merged.slice(-250)) {
+                const row = document.createElement("div");
+                row.className = "workspace-devtools-log";
+                row.dataset.level = entry.level;
+                if (entry.time > 0) row.title = new Date(entry.time).toLocaleTimeString();
+                row.textContent = entry.text;
+                frag.append(row);
+            }
+            if (!merged.length) {
+                const empty = document.createElement("div");
+                empty.className = "workspace-devtools-log workspace-devtools-note";
+                empty.textContent = this.isJapanese() ? "ログはまだありません。JavaScriptを実行してみてください。" : "No logs yet. Run some JavaScript below.";
+                frag.append(empty);
+            }
+            list.replaceChildren(frag);
+            list.scrollTop = list.scrollHeight;
+        }
+
+        private executeDevtoolsConsole(code: string): void {
+            const jp = this.isJapanese();
+            this.pushDevtoolsLocal("command", `> ${code}`);
+            const tab = this.active();
+            const win = tab?.iframe?.contentWindow as (Window & Record<string, any>) | null | undefined;
+            if (!win || typeof win.eval !== "function") {
+                this.pushDevtoolsLocal("system", jp
+                    ? "実行できるページフレームがありません。ウェブページのタブを開いてください。"
+                    : "No page frame to run JavaScript in. Open a webpage tab first.");
+                this.renderDevtoolsConsole();
+                return;
+            }
+            try {
+                if (this.devtoolsSelectedElement) {
+                    try { win["$0"] = this.devtoolsSelectedElement; } catch {}
+                }
+                const result = win.eval(code);
+                try { win["$_"] = result; } catch {}
+                this.pushDevtoolsLocal("result", serializeConsoleValue(result));
+            } catch (error) {
+                this.pushDevtoolsLocal("error", serializeConsoleValue(error));
+            }
+            this.renderDevtoolsConsole();
+        }
+
+        private handleDevtoolsFormSubmit(event: SubmitEvent): void {
+            const form = event.target as HTMLFormElement | null;
+            if (!form) return;
+            if (form.hasAttribute("data-devtools-console-form")) {
+                event.preventDefault();
+                const input = this.querySelector<HTMLInputElement>("[data-devtools-console-input]");
+                const code = input?.value ?? "";
+                if (!code.trim()) return;
+                if (this.devtoolsConsoleHistory[0] !== code) {
+                    this.devtoolsConsoleHistory.unshift(code);
+                    if (this.devtoolsConsoleHistory.length > 100) this.devtoolsConsoleHistory.length = 100;
+                }
+                this.devtoolsConsoleHistoryIndex = -1;
+                if (input) input.value = "";
+                this.executeDevtoolsConsole(code);
+                return;
+            }
+            if (form.hasAttribute("data-devtools-attr-form")) {
+                event.preventDefault();
+                const field = (name: string): string => {
+                    const el = form.elements.namedItem(name) as HTMLInputElement | null;
+                    return el?.value ?? "";
+                };
+                const name = field("attrName").trim();
+                const el = this.devtoolsSelectedElement;
+                if (el && name) {
+                    try { el.setAttribute(name, field("attrValue")); } catch {}
+                }
+                this.refreshDevtoolsElements();
+                this.renderDevtoolsElements();
+            }
+        }
+
+        private collectDevtoolsElementRefs(root: Element): Element[] {
+            const refs: Element[] = [];
+            const walk = (node: Element): void => {
+                if (refs.length >= 400) return;
+                refs.push(node);
+                const children = node.children;
+                if (children) {
+                    for (let i = 0; i < children.length; i += 1) {
+                        const child = children[i];
+                        if (child) walk(child);
+                        if (refs.length >= 400) return;
+                    }
+                }
+            };
+            walk(root);
+            return refs;
+        }
+
+        private refreshDevtoolsElements(): void {
+            const doc = this.active()?.iframe?.contentDocument;
+            const rootEl = doc?.documentElement;
+            if (!rootEl) {
+                this.devtoolsSnapshots = [];
+                this.devtoolsElements = [];
+                this.devtoolsSelectedIndex = -1;
+                return;
+            }
+            this.devtoolsSnapshots = flattenDomTree(rootEl);
+            this.devtoolsElements = this.collectDevtoolsElementRefs(rootEl);
+            this.devtoolsSelectedIndex = this.devtoolsSelectedElement
+                ? this.devtoolsElements.indexOf(this.devtoolsSelectedElement)
+                : -1;
+        }
+
+        private clearDevtoolsHighlight(): void {
+            try { this.devtoolsSelectedElement?.classList?.remove("sf-devtools-selected"); } catch {}
+        }
+
+        private highlightDevtoolsElement(el: Element): void {
+            try {
+                const doc = el.ownerDocument;
+                if (!doc) return;
+                if (!doc.getElementById("sf-devtools-highlight-style")) {
+                    const style = doc.createElement("style");
+                    style.id = "sf-devtools-highlight-style";
+                    style.textContent = ".sf-devtools-selected{outline:3px solid #38bdf8!important;outline-offset:2px}";
+                    (doc.head ?? doc.documentElement)?.append(style);
+                }
+                el.classList.add("sf-devtools-selected");
+            } catch {}
+        }
+
+        private selectDevtoolsElement(el: Element): void {
+            this.clearDevtoolsHighlight();
+            this.devtoolsSelectedElement = el;
+            this.highlightDevtoolsElement(el);
+            this.devtoolsTabKind = "elements";
+            this.refreshDevtoolsElements();
+            this.renderDevTools();
+        }
+
+        private devtoolsKvRow(parent: HTMLElement, name: string, value: string): void {
+            const row = document.createElement("div");
+            row.className = "workspace-devtools-kv";
+            const key = document.createElement("span");
+            key.textContent = name;
+            const val = document.createElement("span");
+            val.textContent = value;
+            row.append(key, val);
+            parent.append(row);
+        }
+
+        private renderDevtoolsDetail(): void {
+            const detail = this.querySelector<HTMLElement>("[data-devtools-detail]");
+            if (!detail) return;
+            const jp = this.isJapanese();
+            const el = this.devtoolsSelectedElement;
+            detail.replaceChildren();
+            if (!el) {
+                const p = document.createElement("p");
+                p.className = "workspace-devtools-note";
+                p.textContent = jp
+                    ? "要素を選ぶか、Inspectを押してページ上をクリックしてください。"
+                    : "Select an element in the tree, or press Inspect and click the page.";
+                detail.append(p);
+                return;
+            }
+            let connected = true;
+            try { connected = el.isConnected; } catch { connected = false; }
+            const classes = Array.from(el.classList ?? []);
+            const heading = document.createElement("h4");
+            heading.textContent = elementPathSegment(el.tagName, el.id || "", classes);
+            detail.append(heading);
+            if (!connected) {
+                const p = document.createElement("p");
+                p.className = "workspace-devtools-note";
+                p.textContent = jp ? "この要素は現在のページにもう存在しません。" : "This element is no longer in the current page.";
+                detail.append(p);
+            }
+            const actions = document.createElement("div");
+            actions.className = "workspace-toolkit-chips";
+            actions.append(
+                this.tkBtn(jp ? "outerHTMLをコピー" : "Copy outerHTML", "devtools-copy-html"),
+                this.tkBtn(jp ? "CSSパスをコピー" : "Copy CSS path", "devtools-copy-path"),
+                this.tkBtn(jp ? "表示位置へスクロール" : "Scroll into view", "devtools-scroll-element"),
+            );
+            detail.append(actions);
+
+            const attrHeading = document.createElement("h4");
+            attrHeading.textContent = jp ? "属性" : "Attributes";
+            detail.append(attrHeading);
+            const attrs = el.attributes;
+            if (attrs && attrs.length) {
+                for (let i = 0; i < Math.min(attrs.length, 32); i += 1) {
+                    const attr = attrs[i];
+                    if (attr) this.devtoolsKvRow(detail, attr.name, attr.value);
+                }
+            } else {
+                this.devtoolsKvRow(detail, "—", jp ? "なし" : "none");
+            }
+            const form = document.createElement("form");
+            form.className = "workspace-toolkit-form";
+            form.dataset.devtoolsAttrForm = "1";
+            form.setAttribute("data-devtools-attr-form", "");
+            for (const [name, placeholder] of [["attrName", jp ? "属性名" : "Attribute name"], ["attrValue", jp ? "値" : "Value"]] as Array<[string, string]>) {
+                const input = document.createElement("input");
+                input.name = name;
+                input.placeholder = placeholder;
+                input.autocomplete = "off";
+                form.append(input);
+            }
+            const submit = document.createElement("button");
+            submit.type = "submit";
+            submit.textContent = jp ? "属性を設定" : "Set attribute";
+            form.append(submit);
+            detail.append(form);
+
+            const text = (el.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+            if (text) {
+                const textHeading = document.createElement("h4");
+                textHeading.textContent = jp ? "テキスト" : "Text";
+                detail.append(textHeading);
+                const p = document.createElement("p");
+                p.className = "workspace-devtools-note";
+                p.textContent = text;
+                detail.append(p);
+            }
+
+            const winOfDoc = el.ownerDocument?.defaultView as (Window & Record<string, any>) | null;
+            try {
+                const computed = winOfDoc && typeof winOfDoc.getComputedStyle === "function"
+                    ? winOfDoc.getComputedStyle(el)
+                    : null;
+                if (computed) {
+                    const styleHeading = document.createElement("h4");
+                    styleHeading.textContent = jp ? "計算済みスタイル" : "Computed style";
+                    detail.append(styleHeading);
+                    let shown = 0;
+                    for (let i = 0; i < (computed.length ?? 0) && shown < 48; i += 1) {
+                        const prop = computed.item(i);
+                        if (!prop || prop.startsWith("--")) continue;
+                        const value = computed.getPropertyValue(prop);
+                        if (!value) continue;
+                        this.devtoolsKvRow(detail, prop, value);
+                        shown += 1;
+                    }
+                    if (!shown) this.devtoolsKvRow(detail, "—", jp ? "なし" : "none");
+                }
+            } catch {}
+        }
+
+        private renderDevtoolsElements(): void {
+            const tree = this.querySelector<HTMLElement>("[data-devtools-tree]");
+            if (!tree) return;
+            const query = this.querySelector<HTMLInputElement>("[data-devtools-element-search]")?.value ?? "";
+            const rows = searchElementSnapshots(this.devtoolsSnapshots, query);
+            const frag = document.createDocumentFragment();
+            for (const node of rows.slice(0, 400)) {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "workspace-devtools-tree-row";
+                btn.dataset.action = "devtools-select-element";
+                btn.dataset.index = String(node.index);
+                btn.dataset.selected = String(node.index === this.devtoolsSelectedIndex);
+                btn.style.paddingLeft = `${8 + node.depth * 14}px`;
+                btn.setAttribute("role", "treeitem");
+                btn.textContent = `${elementPathSegment(node.tag, node.id, node.classes)}${node.text ? ` "${node.text}"` : ""}`;
+                frag.append(btn);
+            }
+            if (!rows.length) {
+                const empty = document.createElement("p");
+                empty.className = "workspace-devtools-note";
+                empty.textContent = this.isJapanese() ? "要素が見つかりません。" : "No elements match.";
+                frag.append(empty);
+            }
+            tree.replaceChildren(frag);
+            this.renderDevtoolsDetail();
+        }
+
+        private renderDevtoolsNetwork(): void {
+            const list = this.querySelector<HTMLElement>("[data-devtools-network-list]");
+            const summaryEl = this.querySelector<HTMLElement>("[data-devtools-network-summary]");
+            const detail = this.querySelector<HTMLElement>("[data-devtools-network-detail]");
+            if (!list || !summaryEl || !detail) return;
+            this.syncDevtoolsData();
+            const jp = this.isJapanese();
+            const query = this.querySelector<HTMLInputElement>("[data-devtools-network-filter]")?.value ?? "";
+            const filtered = filterNetworkEntries(this.devtoolsNetworkEntries, query);
+            if (this.devtoolsSelectedNetworkIndex >= filtered.length) this.devtoolsSelectedNetworkIndex = -1;
+            const summary = summarizeNetwork(this.devtoolsNetworkEntries);
+            const byType = Object.entries(summary.byType).map(([type, count]) => `${type}: ${count}`).join(" · ");
+            summaryEl.textContent = `${summary.total} ${jp ? "件のリクエスト" : "requests"} · ${summary.errors} ${jp ? "エラー" : "errors"} · ${summary.pending} ${jp ? "保留中" : "pending"}${byType ? ` · ${byType}` : ""}`;
+            const tab = this.active();
+            const frameWin = tab?.iframe?.contentWindow ?? null;
+            const frag = document.createDocumentFragment();
+            const visibleEntries = filtered.slice(-250);
+            const visibleOffset = filtered.length - visibleEntries.length;
+            visibleEntries.forEach((entry, visibleIndex) => {
+                const filteredIndex = visibleOffset + visibleIndex;
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "workspace-devtools-net-row";
+                btn.dataset.action = "devtools-select-network";
+                btn.dataset.index = String(filteredIndex);
+                btn.dataset.selected = String(filteredIndex === this.devtoolsSelectedNetworkIndex);
+                if (entry.status !== null && entry.status >= 400) btn.dataset.error = "true";
+                const decoded = tab ? this.unproxyFrameUrl(tab, entry.url, frameWin) : null;
+                const main = document.createElement("span");
+                main.textContent = `${entry.method} ${entry.status ?? "…"} ${entry.type} · ${formatDevDuration(entry.durationMs)}${entry.sizeBytes !== null ? ` · ${formatBytes(entry.sizeBytes)}` : ""}`;
+                const small = document.createElement("small");
+                small.textContent = decoded ?? entry.url;
+                btn.append(main, small);
+                frag.append(btn);
+            });
+            if (!filtered.length) {
+                const empty = document.createElement("p");
+                empty.className = "workspace-devtools-note";
+                empty.textContent = jp ? "ネットワークエントリはまだありません。" : "No network entries yet. Reload or interact with the page, then Refresh.";
+                frag.append(empty);
+            }
+            list.replaceChildren(frag);
+
+            detail.replaceChildren();
+            const selected = filtered[this.devtoolsSelectedNetworkIndex];
+            if (selected) {
+                const heading = document.createElement("h4");
+                heading.textContent = selected.url;
+                detail.append(heading);
+                const decoded = tab ? this.unproxyFrameUrl(tab, selected.url, frameWin) : null;
+                if (decoded && decoded !== selected.url) this.devtoolsKvRow(detail, jp ? "復号URL" : "Decoded URL", decoded);
+                this.devtoolsKvRow(detail, "Method", selected.method);
+                this.devtoolsKvRow(detail, "Status", selected.status === null ? "…" : String(selected.status));
+                this.devtoolsKvRow(detail, "Type", selected.type);
+                this.devtoolsKvRow(detail, jp ? "開始時刻" : "Started", selected.time > 0 ? new Date(selected.time).toISOString() : "—");
+                this.devtoolsKvRow(detail, jp ? "時間" : "Duration", formatDevDuration(selected.durationMs));
+                this.devtoolsKvRow(detail, jp ? "サイズ" : "Size", selected.sizeBytes !== null ? formatBytes(selected.sizeBytes) : "—");
+            }
+        }
+
+        private handleDevtoolsAction(action: string, target: HTMLElement): void {
+            const jp = this.isJapanese();
+            switch (action) {
+                case "devtools-tab":
+                    this.setDevtoolsTab(target.dataset.devtoolsTabBtn ?? "");
+                    break;
+                case "devtools-picker":
+                    this.devtoolsPickerActive = !this.devtoolsPickerActive;
+                    this.syncDevtoolsHeader();
+                    this.status2(
+                        this.devtoolsPickerActive ? "Inspect: click any part of the page to select it." : "Inspect off.",
+                        this.devtoolsPickerActive ? "要素をクリックして選択してください。" : "要素の選択を終了しました。",
+                    );
+                    break;
+                case "devtools-clear-console": {
+                    this.devtoolsLocalLogs = [];
+                    this.devtoolsPageLogs = [];
+                    try {
+                        const win = this.active()?.iframe?.contentWindow as (Window & Record<string, any>) | null;
+                        if (Array.isArray(win?.__sfDevtoolsLogs)) win.__sfDevtoolsLogs.length = 0;
+                    } catch {}
+                    this.renderDevtoolsConsole();
+                    break;
+                }
+                case "devtools-refresh-elements":
+                    this.refreshDevtoolsElements();
+                    this.renderDevtoolsElements();
+                    break;
+                case "devtools-select-element": {
+                    const el = this.devtoolsElements[Number(target.dataset.index)];
+                    if (el) this.selectDevtoolsElement(el);
+                    break;
+                }
+                case "devtools-copy-html": {
+                    const el = this.devtoolsSelectedElement;
+                    if (el) void this.copyTextToClipboard((el.outerHTML ?? "").slice(0, 100_000), "Element HTML");
+                    break;
+                }
+                case "devtools-copy-path": {
+                    const snapshot = this.devtoolsSnapshots[this.devtoolsSelectedIndex];
+                    const el = this.devtoolsSelectedElement;
+                    const path = snapshot?.path ?? (el ? elementPathSegment(el.tagName, el.id || "", Array.from(el.classList ?? [])) : "");
+                    if (path) void this.copyTextToClipboard(path, "CSS path");
+                    break;
+                }
+                case "devtools-scroll-element":
+                    try { this.devtoolsSelectedElement?.scrollIntoView({ block: "center" }); } catch {}
+                    this.status(jp ? "要素へスクロールしました。" : "Scrolled the element into view.");
+                    break;
+                case "devtools-refresh-network":
+                    this.renderDevtoolsNetwork();
+                    break;
+                case "devtools-clear-network":
+                    try {
+                        const win = this.active()?.iframe?.contentWindow as (Window & Record<string, any>) | null;
+                        if (Array.isArray(win?.__sfDevtoolsNetwork)) win.__sfDevtoolsNetwork.length = 0;
+                    } catch {}
+                    this.devtoolsNetworkEntries = [];
+                    this.devtoolsSelectedNetworkIndex = -1;
+                    this.renderDevtoolsNetwork();
+                    break;
+                case "devtools-select-network":
+                    this.devtoolsSelectedNetworkIndex = Number(target.dataset.index);
+                    this.renderDevtoolsNetwork();
+                    break;
+                default:
+                    break;
+            }
+        }
+
         private translateTab(tab: BrowserTab | undefined): void {
             const jp = this.isJapanese();
             const dest = tab && !tab.panelKind && !tab.sfRoute && !tab.blobUrl
@@ -10679,6 +11326,7 @@ export function defineBrowserWorkspace(): void {
             if (this.shortcutsPopOpen && !rawTarget.closest('[data-shortcuts-pop], [data-action="open-shortcuts-pop"]')) this.closeShortcutsPopover();
             if (this.paletteOpen && !rawTarget.closest('[data-command-palette], [data-action="open-command-palette"]')) this.closeCommandPalette();
             if (this.toolkitOpen && !rawTarget.closest('[data-toolkit], [data-action="open-toolkit"]')) this.closeToolkit();
+            if (this.devtoolsOpen && !rawTarget.closest('[data-devtools], [data-action="toggle-devtools"]')) this.closeDevTools();
             if (this.pageMenuTarget && !rawTarget.closest("[data-page-menu]")) this.closePageContextMenu();
             if (this.tabSearchOpen && !rawTarget.closest('[data-tab-search], [data-action="toggle-tab-search"]')) this.closeTabSearch();
             if (this.siteInfoOpen && !rawTarget.closest('[data-site-info], [data-action="toggle-site-info"]')) this.closeSiteInfo();
@@ -10713,6 +11361,18 @@ export function defineBrowserWorkspace(): void {
             }
             if (action?.startsWith("tk-")) {
                 this.handleToolkitAction(action, target);
+                return;
+            }
+            if (action === "toggle-devtools") {
+                this.toggleDevTools();
+                return;
+            }
+            if (action === "close-devtools") {
+                this.closeDevTools();
+                return;
+            }
+            if (action?.startsWith("devtools-")) {
+                this.handleDevtoolsAction(action, target);
                 return;
             }
             if (action?.startsWith("tab-ctx-")) {
