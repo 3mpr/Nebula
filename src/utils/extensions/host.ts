@@ -42,6 +42,14 @@ import {
 } from "./webRequest";
 import { CdpRouter, CdpError, type CdpTargetAdapter } from "./cdp";
 import { acquireIsolatedWorld, type IsolatedWorld } from "./isolatedWorld";
+import { decodeMediaStreamId, encodeMediaStreamId, listDesktopSources } from "./mediaCapture";
+import {
+    NativeHostRuntime,
+    parseNativeHostRegistry,
+    type NativePortSession,
+    type NativeSocketLike,
+    type NativeWasmTransportDeps,
+} from "./nativeMessaging";
 import { frameUrlForMatching } from "./contentFrames";
 
 export interface ExtensionHostCallbacks {
@@ -58,6 +66,16 @@ export interface ExtensionHostCallbacks {
     onWebRequestSync?(info: { armedEvents: string[]; prefilterHosts: string[] }): void;
     // chrome.debugger: resolve a workspace tab to a virtual CDP target.
     debuggerTargetForTab?(tabId: number): CdpTargetAdapter | null;
+    // chrome.tabCapture/desktopCapture: build a real MediaStream in the
+    // tab's page realm and transfer its tracks over the given port.
+    transferMediaStream?(tabId: number, kind: string, port: MessagePort): Promise<void>;
+    // chrome.runtime.connectNative: user-configured native host registry
+    // (usually localStorage-backed in the workspace) + test transport hooks.
+    nativeHostRegistry?(): unknown;
+    nativeWebSocketFactory?: (url: string) => NativeSocketLike;
+    nativeWasmDeps?: NativeWasmTransportDeps;
+    // Host -> content-frame raw delivery (native port messages).
+    deliverToTabFrame?(tabId: number, frameId: number, message: unknown): void;
     insertCssInTab?(tabId: number, cssTexts: string[], frameId?: number, origin?: string): Promise<void>;
     removeCssInTab?(tabId: number, cssTexts: string[], frameId?: number): Promise<void>;
     sendMessageToTab?(tabId: number, message: any, frameId?: number, extId?: string): Promise<any>;
@@ -366,6 +384,9 @@ export class ExtensionHost {
     private readonly cdpRouter = new CdpRouter();
     private readonly cdpSessions = new Map<string, { sessionId: string; tabId: number; unsubscribe: () => void }>();
     private cdpPublishTimer: ReturnType<typeof setInterval> | null = null;
+    private nativeRuntimeInstance: NativeHostRuntime | null = null;
+    private readonly nativeSessions = new Map<string, { session: NativePortSession; extId: string; portId: string; tabId?: number; frameId?: number }>();
+    private readonly capturedTabIds = new Set<number>();
 
     constructor(callbacks: ExtensionHostCallbacks) {
         this.callbacks = callbacks;
@@ -784,6 +805,10 @@ export class ExtensionHost {
             try { session.unsubscribe(); } catch {}
         }
         this.cdpSessions.clear();
+        try { this.nativeRuntimeInstance?.disconnectAll(); } catch {}
+        this.nativeRuntimeInstance = null;
+        this.nativeSessions.clear();
+        this.capturedTabIds.clear();
         if (this.cdpPublishTimer !== null) {
             try { clearInterval(this.cdpPublishTimer); } catch {}
             this.cdpPublishTimer = null;
@@ -2263,6 +2288,18 @@ export class ExtensionHost {
                 case "debugger":
                     await this.routeDebugger(extId, m, payload, reply);
                     return;
+                case "tab-capture":
+                    await this.routeTabCapture(extId, m, payload, reply);
+                    return;
+                case "desktop-capture":
+                    await this.routeDesktopCapture(extId, m, payload, reply);
+                    return;
+                case "media-stream":
+                    await this.routeMediaStream(extId, m, payload, reply);
+                    return;
+                case "native-messaging":
+                    this.routeNativeMessaging(extId, m, payload, reply, routeSender);
+                    return;
                 case "alarms":
                     await this.routeAlarms(extId, subAction, m, payload, reply);
                     return;
@@ -2387,6 +2424,10 @@ export class ExtensionHost {
             }
             if (compact.includes("webrequest")) return "webrequest";
             if (compact.includes("debugger")) return "debugger";
+            if (compact.includes("tabcapture")) return "tab-capture";
+            if (compact.includes("desktopcapture")) return "desktop-capture";
+            if (compact.includes("mediastream")) return "media-stream";
+            if (compact.includes("native")) return "native-messaging";
             if (normalized.includes("runtime")) return "runtime-message";
         }
         return "";
@@ -3182,6 +3223,314 @@ export class ExtensionHost {
      * ruleset loads and dynamic/session/enabled-set mutations, and by
      * the workspace when the SW (re)starts and says hello.
      */
+    private hasCaptureAccess(extId: string, tab: { url?: unknown; active?: unknown }): boolean {
+        const extension = this.extensions.get(extId);
+        if (!extension?.enabled) return false;
+        if (tab.active && this.hasApiPermission(extension, "activeTab")) return true;
+        return this.effectiveHostAccess(extension, String(tab.url ?? ""));
+    }
+
+    private async resolveCaptureTab(
+        tabIdRaw: unknown
+    ): Promise<{ tabId: number; url: string; active: boolean } | null> {
+        const tabId = Number(tabIdRaw);
+        const finite = Number.isFinite(tabId);
+        const tabs = await this.callbacks.queryTabs(finite ? ({ id: tabId } as any) : ({ active: true } as any));
+        const found = Array.isArray(tabs) ? tabs[0] : undefined;
+        if (!found || found.id === undefined || found.id === null) return null;
+        return { tabId: Number(found.id), url: String(found.url ?? ""), active: !!found.active };
+    }
+
+    private async routeTabCapture(
+        extId: string,
+        m: AnyRecord,
+        payload: AnyRecord,
+        reply: (r: any) => void
+    ): Promise<void> {
+        try {
+            const rawKind = String(m.kind ?? m.type ?? "").toLowerCase();
+            if (rawKind.includes("getcapturedtabs")) {
+                reply({ result: [...this.capturedTabIds].map((tabId) => ({ tabId, status: "active" })) });
+                return;
+            }
+            const tab = await this.resolveCaptureTab(payload.tabId);
+            if (!tab) {
+                reply({ error: "No tab with given id" });
+                return;
+            }
+            if (!this.hasCaptureAccess(extId, tab)) {
+                reply({ error: "tabCapture requires host permission or activeTab for this tab" });
+                return;
+            }
+            const streamId = encodeMediaStreamId({ tabId: tab.tabId, kind: "tab" });
+            if (rawKind.includes("capture") && !rawKind.includes("getmedia")) {
+                this.capturedTabIds.add(tab.tabId);
+                reply({ result: { streamId } });
+                return;
+            }
+            reply({ result: streamId });
+        } catch (error) {
+            reply({ error: errorText(error) });
+        }
+    }
+
+    private async routeDesktopCapture(
+        extId: string,
+        m: AnyRecord,
+        payload: AnyRecord,
+        reply: (r: any) => void
+    ): Promise<void> {
+        try {
+            const rawKind = String(m.kind ?? m.type ?? "").toLowerCase();
+            const tabs = await this.callbacks.queryTabs({} as any);
+            const tabInputs = (Array.isArray(tabs) ? tabs : []).map((tab: any) => ({
+                tabId: Number(tab?.id),
+                title: typeof tab?.title === "string" ? tab.title : undefined,
+                url: typeof tab?.url === "string" ? tab.url : undefined,
+                active: !!tab?.active
+            })).filter((tab) => Number.isFinite(tab.tabId));
+            const pickForTab = (tabId: number): boolean => {
+                const found = tabInputs.find((entry) => entry.tabId === tabId);
+                return !!found && this.hasCaptureAccess(extId, found);
+            };
+            if (rawKind.includes("choose")) {
+                const sources = toStringArray(payload.sources);
+                const list = listDesktopSources(tabInputs, sources);
+                const wantedTab = Number(payload.tabId);
+                let chosen = Number.isFinite(wantedTab)
+                    ? list.find((entry) => entry.tabId === wantedTab)
+                    : undefined;
+                if (!chosen) chosen = list.find((entry) => entry.type === "tab");
+                if (!chosen) chosen = list.find((entry) => entry.type === "window");
+                if (!chosen) chosen = list.find((entry) => entry.type === "screen") ?? list[0];
+                if (!chosen) {
+                    reply({ result: null });
+                    return;
+                }
+                if (chosen.tabId !== undefined && !pickForTab(chosen.tabId)) {
+                    reply({ error: "desktopCapture requires host permission or activeTab for this tab" });
+                    return;
+                }
+                const streamId = encodeMediaStreamId({ tabId: chosen.tabId ?? -1, kind: chosen.type });
+                if (chosen.tabId !== undefined) this.capturedTabIds.add(chosen.tabId);
+                reply({ result: { streamId } });
+                return;
+            }
+            // getMediaStreamId
+            const types = toStringArray(payload.types);
+            const list = listDesktopSources(tabInputs, types.length ? types : ["tab", "window", "screen"]);
+            let chosen = list.find((entry) => entry.type === "tab" && entry.tabId !== undefined && pickForTab(entry.tabId));
+            if (!chosen) chosen = list.find((entry) => entry.type === "screen");
+            if (!chosen) {
+                reply({ error: "No capturable desktop source is available" });
+                return;
+            }
+            const streamId = encodeMediaStreamId({ tabId: chosen.tabId ?? -1, kind: chosen.type });
+            if (chosen.tabId !== undefined) this.capturedTabIds.add(chosen.tabId);
+            reply({ result: streamId });
+        } catch (error) {
+            reply({ error: errorText(error) });
+        }
+    }
+
+    private async routeMediaStream(
+        extId: string,
+        m: AnyRecord,
+        payload: AnyRecord,
+        reply: (r: any) => void
+    ): Promise<void> {
+        try {
+            const rawKind = String(m.kind ?? m.type ?? "").toLowerCase();
+            const streamId = String(payload.streamId ?? "");
+            if (rawKind.includes("describe")) {
+                const target = decodeMediaStreamId(streamId);
+                if (!target) {
+                    reply({ error: "Invalid media stream id" });
+                    return;
+                }
+                reply({ result: { kind: target.kind, tabId: target.tabId } });
+                return;
+            }
+            const target = decodeMediaStreamId(streamId);
+            if (!target) {
+                reply({ error: "Invalid media stream id" });
+                return;
+            }
+            if (typeof this.callbacks.transferMediaStream !== "function") {
+                reply({ error: "Media capture is unavailable in this browser" });
+                return;
+            }
+            const handle = this.workers.get(extId);
+            if (!handle) {
+                reply({ error: "Extension worker is not running" });
+                return;
+            }
+            if (target.kind !== "screen") this.capturedTabIds.add(target.tabId);
+            const channel = new MessageChannel();
+            const done = (async () => {
+                await this.callbacks.transferMediaStream!(target.tabId, target.kind, channel.port1);
+            })();
+            done.then(
+                () => {},
+                (error) => {
+                    try {
+                        this.postToBackgroundHandle(handle, {
+                            ns: EXT_MESSAGE_NS,
+                            extId,
+                            kind: "media-stream-error",
+                            payload: { streamId, error: errorText(error) }
+                        });
+                    } catch {}
+                    if (target.kind !== "screen") this.capturedTabIds.delete(target.tabId);
+                }
+            );
+            this.postToBackgroundHandle(handle, {
+                ns: EXT_MESSAGE_NS,
+                extId,
+                kind: "media-stream-port",
+                payload: { streamId },
+                port: channel.port2
+            } as AnyRecord);
+            reply({ ok: true });
+        } catch (error) {
+            reply({ error: errorText(error) });
+        }
+    }
+
+    private nativeRuntime(): NativeHostRuntime {
+        if (!this.nativeRuntimeInstance) {
+            this.nativeRuntimeInstance = new NativeHostRuntime({
+                registry: () => parseNativeHostRegistry(this.callbacks.nativeHostRegistry?.() ?? []),
+                wsFactory: this.callbacks.nativeWebSocketFactory,
+                wasmDeps: this.callbacks.nativeWasmDeps
+            });
+        }
+        return this.nativeRuntimeInstance;
+    }
+
+    private forwardNativePortMessage(
+        extId: string,
+        portId: string,
+        data: unknown,
+        tabId: number | undefined,
+        frameId: number
+    ): void {
+        const message = {
+            ns: EXT_MESSAGE_NS,
+            extId,
+            kind: "native-port-message",
+            payload: { portId, data }
+        };
+        if (tabId !== undefined && typeof this.callbacks.deliverToTabFrame === "function") {
+            try {
+                this.callbacks.deliverToTabFrame(tabId, frameId, message);
+                return;
+            } catch {}
+        }
+        this.postToExtWorker(extId, message);
+    }
+
+    private postToExtWorker(extId: string, message: AnyRecord): void {
+        const handle = this.workers.get(extId);
+        if (handle) {
+            this.postToBackgroundHandle(handle, message);
+            return;
+        }
+        // The worker may still be starting (its install completes
+        // asynchronously) — e.g. an unknown native host disconnects on
+        // a microtask right after connectNative. Wait for the handle
+        // instead of dropping the event.
+        void this.ensureWorker(extId)
+            .then((ready: any) => {
+                if (ready) this.postToBackgroundHandle(ready, message);
+            })
+            .catch(() => {});
+    }
+
+    private forwardNativePortDisconnect(
+        extId: string,
+        portId: string,
+        error: string | undefined,
+        tabId: number | undefined,
+        frameId: number
+    ): void {
+        const message = {
+            ns: EXT_MESSAGE_NS,
+            extId,
+            kind: "native-port-disconnect",
+            payload: { portId, error }
+        };
+        if (tabId !== undefined && typeof this.callbacks.deliverToTabFrame === "function") {
+            try {
+                this.callbacks.deliverToTabFrame(tabId, frameId, message);
+                return;
+            } catch {}
+        }
+        this.postToExtWorker(extId, message);
+    }
+
+    private routeNativeMessaging(
+        extId: string,
+        m: AnyRecord,
+        payload: AnyRecord,
+        reply: (r: any) => void,
+        routeSender: AnyRecord
+    ): void {
+        try {
+            const rawKind = String(m.kind ?? m.type ?? "").toLowerCase();
+            const portId = String(payload.portId ?? "");
+            if (!extId || !portId) {
+                reply({ error: "Invalid native port" });
+                return;
+            }
+            const key = `${extId}|${portId}`;
+            if (rawKind.includes("disconnect")) {
+                const entry = this.nativeSessions.get(key);
+                if (entry) {
+                    this.nativeSessions.delete(key);
+                    try { entry.session.disconnect(); } catch {}
+                }
+                reply({ ok: true });
+                return;
+            }
+            if (rawKind.includes("connect")) {
+                const application = String(payload.application ?? "");
+                if (!application) {
+                    reply({ error: "connectNative requires an application name" });
+                    return;
+                }
+                const existing = this.nativeSessions.get(key);
+                if (existing) {
+                    try { existing.session.disconnect(); } catch {}
+                    this.nativeSessions.delete(key);
+                }
+                const session = this.nativeRuntime().connect(application);
+                const senderTab = asRecord(routeSender.tab);
+                const tabIdRaw = senderTab.id ?? routeSender.tabId;
+                const tabId = typeof tabIdRaw === "number" && Number.isFinite(tabIdRaw) ? tabIdRaw : undefined;
+                const frameIdRaw = Number(routeSender.frameId);
+                const frameId = Number.isFinite(frameIdRaw) ? frameIdRaw : 0;
+                this.nativeSessions.set(key, { session, extId, portId, tabId, frameId });
+                session.onMessage((data: unknown) => {
+                    this.forwardNativePortMessage(extId, portId, data, tabId, frameId);
+                });
+                session.onDisconnect((error?: string) => {
+                    this.nativeSessions.delete(key);
+                    this.forwardNativePortDisconnect(extId, portId, error, tabId, frameId);
+                });
+                reply({ ok: true });
+                return;
+            }
+            const entry = this.nativeSessions.get(key);
+            if (entry) {
+                try { entry.session.postMessage(payload.data); } catch {}
+            }
+            reply({ ok: true });
+        } catch (error) {
+            reply({ error: errorText(error) });
+        }
+    }
+
     syncNetworkToServiceWorker(): void {
         try {
             const enabledIds = new Set(

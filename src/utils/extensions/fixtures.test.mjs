@@ -1942,3 +1942,131 @@ test("isolated world content scripts: extension globals stay out of the page, DO
 		world.dispose();
 	}
 });
+
+// ---------------------------------------------------------------------------
+// tabCapture / desktopCapture stream ids + connectNative emulation
+// ---------------------------------------------------------------------------
+
+test("tabCapture.getMediaStreamId + desktopCapture.chooseDesktopMedia mint decodable stream ids (permission-gated)", async () => {
+	const world = createWorld({ workerMode: "loaded" });
+	try {
+		await world.installFixture("ext-capture", "capture", {
+			"manifest.json": json({
+				manifest_version: 3,
+				name: "Capture Fixture",
+				version: "1.0.0",
+				permissions: ["activeTab"],
+				background: { service_worker: "sw.js" }
+			}),
+			"sw.js": ""
+		});
+		const { host } = world.makeHost([
+			{ id: 7, url: "https://example.com/page", active: true },
+			{ id: 8, url: "https://other.example/page", active: false }
+		]);
+		await host.start();
+		const { decodeMediaStreamId } = await import("./mediaCapture.ts");
+		const call = (kind, payload) => world.callHost(
+			host,
+			{ kind, id: `t-${kind}`, extId: "ext-capture", payload },
+			null,
+			{ fallbackExtId: "ext-capture" }
+		);
+
+		const minted = await call("tabCapture-getMediaStreamId", { tabId: 7 });
+		assert.equal(typeof minted.result, "string", JSON.stringify(minted));
+		assert.deepEqual(
+			(() => { const d = decodeMediaStreamId(minted.result); return d && { tabId: d.tabId, kind: d.kind }; })(),
+			{ tabId: 7, kind: "tab" }
+		);
+
+		const denied = await call("tabCapture-getMediaStreamId", { tabId: 8 });
+		assert.match(String(denied.error ?? ""), /tabCapture requires/, JSON.stringify(denied));
+
+		const chosen = await call("desktopCapture-choose", { sources: ["tab"], tabId: 7 });
+		assert.equal(chosen.result?.streamId?.startsWith("sfmc1."), true, JSON.stringify(chosen));
+		assert.equal(decodeMediaStreamId(chosen.result.streamId)?.tabId, 7);
+
+		const captured = await call("tabCapture-capture", {});
+		assert.equal(captured.result?.streamId?.startsWith("sfmc1."), true, JSON.stringify(captured));
+		assert.equal(decodeMediaStreamId(captured.result.streamId)?.tabId, 7, "capture() defaults to the active tab");
+	} finally {
+		world.dispose();
+	}
+});
+
+test("connectNative to an unregistered host disconnects the port with the Chrome-style error", async () => {
+	const world = createWorld({ workerMode: "evaluate" });
+	try {
+		await world.installFixture("ext-native-miss", "native-miss", {
+			"manifest.json": json({
+				manifest_version: 3,
+				name: "Native Miss",
+				version: "1.0.0",
+				permissions: [],
+				background: { service_worker: "sw.js" }
+			}),
+			"sw.js": [
+				"var __port = chrome.runtime.connectNative('com.unknown.host');",
+				"globalThis.__disc = '';",
+				"__port.onDisconnect.addListener(function () { globalThis.__disc = 'yes'; });",
+				""
+			].join("\n")
+		});
+		const { host } = world.makeHost([]);
+		await host.start();
+		const sandbox = world.workerInstances[0]?.vmSandbox;
+		assert.ok(sandbox, "evaluate-mode worker sandbox available");
+		await waitFor(() => sandbox.__disc === "yes" && sandbox, "connectNative disconnect fired for unknown host");
+	} finally {
+		world.dispose();
+	}
+});
+
+test("connectNative echoes through a registered WebSocket daemon bridge", async () => {
+	const world = createWorld({ workerMode: "evaluate" });
+	try {
+		await world.installFixture("ext-native-echo", "native-echo", {
+			"manifest.json": json({
+				manifest_version: 3,
+				name: "Native Echo",
+				version: "1.0.0",
+				permissions: [],
+				background: { service_worker: "sw.js" }
+			}),
+			"sw.js": [
+				"var __port = chrome.runtime.connectNative('com.echo.host');",
+				"__port.onMessage.addListener(function (msg) { globalThis.__reply = JSON.stringify(msg); });",
+				"__port.postMessage({ hello: 1 });",
+				""
+			].join("\n")
+		});
+		const { host, callbacks } = world.makeHost([]);
+		class FakeSocket {
+			constructor() {
+				this.sent = [];
+				queueMicrotask(() => this.onopen?.());
+			}
+			send(data) {
+				this.sent.push(data);
+				const parsed = JSON.parse(data);
+				queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ echo: parsed }) }));
+			}
+			close() {}
+		}
+		callbacks.nativeHostRegistry = () => [
+			{ application: "com.echo.host", wsUrl: "ws://127.0.0.1:9/echo" }
+		];
+		callbacks.nativeWebSocketFactory = () => new FakeSocket();
+		await host.start();
+		const sandbox = world.workerInstances[0]?.vmSandbox;
+		assert.ok(sandbox, "evaluate-mode worker sandbox available");
+		const reply = await waitFor(
+			() => (typeof sandbox.__reply === "string" && sandbox.__reply.includes("hello") ? sandbox.__reply : null),
+			"native echo reply reached the extension port"
+		);
+		assert.match(reply, /echo/);
+	} finally {
+		world.dispose();
+	}
+});

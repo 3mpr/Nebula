@@ -1,4 +1,5 @@
 import localforage from "localforage";
+import { partitionKeyForTopLevel } from "./partitionedCookies";
 
 /**
  * Host-side backing store for the `chrome.cookies`, `chrome.downloads`,
@@ -74,6 +75,8 @@ export interface ExtensionCookie {
     expirationDate?: number;
     storeId: string;
     sameSite?: string;
+    partitioned?: boolean;
+    partitionKey?: { topLevelSite: string };
 }
 
 export interface CookieGetDetails {
@@ -82,6 +85,7 @@ export interface CookieGetDetails {
     domain?: string;
     path?: string;
     storeId?: string;
+    partitionKey?: { topLevelSite?: string };
 }
 
 export interface CookieSetDetails {
@@ -97,6 +101,8 @@ export interface CookieSetDetails {
     expirationDate?: number;
     storeId?: string;
     sameSite?: string;
+    partitioned?: boolean;
+    partitionKey?: { topLevelSite?: string };
 }
 
 export interface CookieRemoveDetails extends CookieGetDetails {}
@@ -238,6 +244,9 @@ interface StoredCookie {
     expirationDate?: number;
     storeId: string;
     sameSite?: string;
+    partitioned?: boolean;
+    /** Canonical registrable top-level site when partitioned. */
+    partitionKey?: string;
 }
 
 interface CookiesState {
@@ -352,12 +361,32 @@ function defaultCookiePath(pathname: string): string {
     return pathname.slice(0, lastSlash + 1);
 }
 
+function canonicalPartitionSite(value: unknown): string | null {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    try {
+        return partitionKeyForTopLevel(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
+    } catch {
+        return null;
+    }
+}
+
+function cookiePartitionSiteOf(details: any): string | null {
+    const record = asRecord(details);
+    const direct = canonicalPartitionSite(record.topLevelSite);
+    if (direct) return direct;
+    return canonicalPartitionSite(record.partitionKey);
+}
+
 function sameCookieIdentity(a: StoredCookie, b: StoredCookie): boolean {
     return (
         a.name === b.name &&
         normalizeCookieDomain(a.domain) === normalizeCookieDomain(b.domain) &&
         a.path === b.path &&
-        a.storeId === b.storeId
+        a.storeId === b.storeId &&
+        Boolean(a.partitioned) === Boolean(b.partitioned) &&
+        (a.partitionKey ?? null) === (b.partitionKey ?? null)
     );
 }
 
@@ -377,6 +406,10 @@ function toChromeCookie(cookie: StoredCookie): ExtensionCookie {
     };
     if (typeof cookie.expirationDate === "number" && Number.isFinite(cookie.expirationDate)) {
         result.expirationDate = cookie.expirationDate;
+    }
+    if (cookie.partitioned) {
+        result.partitioned = true;
+        if (cookie.partitionKey) result.partitionKey = { topLevelSite: cookie.partitionKey };
     }
     return result;
 }
@@ -675,6 +708,13 @@ function sanitizeCookie(entry: unknown): StoredCookie | null {
         sameSite: typeof entry.sameSite === "string" ? entry.sameSite : "unspecified"
     };
     if (expirationDate !== undefined) cookie.expirationDate = expirationDate;
+    if (entry.partitioned === true) {
+        const site = cookiePartitionSiteOf(entry.partitionKey ?? entry);
+        if (site) {
+            cookie.partitioned = true;
+            cookie.partitionKey = site;
+        }
+    }
     return cookie;
 }
 
@@ -1411,6 +1451,10 @@ export class ExtensionBrowserData {
             if (storeId !== undefined) {
                 matches = matches.filter((cookie) => cookie.storeId === storeId);
             }
+            const partitionSite = cookiePartitionSiteOf(details.partitionKey);
+            matches = partitionSite
+                ? matches.filter((cookie) => cookie.partitioned && cookie.partitionKey === partitionSite)
+                : matches.filter((cookie) => !cookie.partitioned);
             await this.saveCookiesLocked(extId, state);
             return matches.length ? toChromeCookie(matches[0]) : null;
         });
@@ -1454,6 +1498,10 @@ export class ExtensionBrowserData {
             if (typeof details.storeId === "string") {
                 cookies = cookies.filter((cookie) => cookie.storeId === details.storeId);
             }
+            const partitionSite = cookiePartitionSiteOf(details.partitionKey);
+            cookies = partitionSite
+                ? cookies.filter((cookie) => cookie.partitioned && cookie.partitionKey === partitionSite)
+                : cookies.filter((cookie) => !cookie.partitioned);
             await this.saveCookiesLocked(extId, state);
             return cookies.map(toChromeCookie);
         });
@@ -1494,6 +1542,18 @@ export class ExtensionBrowserData {
             typeof details.session === "boolean"
                 ? details.session && expirationDate === undefined
                 : expirationDate === undefined;
+        const partitioned = details.partitioned === true;
+        let partitionKeySite: string | null = null;
+        if (partitioned) {
+            partitionKeySite = cookiePartitionSiteOf(details.partitionKey);
+            const sameSiteValue = typeof details.sameSite === "string" ? details.sameSite.toLowerCase() : "";
+            if (!Boolean(details.secure) || !(sameSiteValue === "no_restriction" || sameSiteValue === "none")) {
+                throw new Error("Partitioned cookies require Secure and SameSite=None");
+            }
+            if (!partitionKeySite) {
+                throw new Error("Partitioned cookies require a partitionKey with topLevelSite");
+            }
+        }
         const cookie: StoredCookie = {
             name: details.name,
             value: typeof details.value === "string" ? details.value : strValue(details.value),
@@ -1507,7 +1567,8 @@ export class ExtensionBrowserData {
                 typeof details.storeId === "string" && details.storeId
                     ? details.storeId
                     : DEFAULT_COOKIE_STORE_ID,
-            sameSite: typeof details.sameSite === "string" ? details.sameSite : "unspecified"
+            sameSite: typeof details.sameSite === "string" ? details.sameSite : "unspecified",
+            ...(partitioned && partitionKeySite ? { partitioned: true, partitionKey: partitionKeySite } : {})
         };
         if (expirationDate !== undefined && !session) cookie.expirationDate = expirationDate;
         else if (expirationDate !== undefined) cookie.expirationDate = expirationDate;

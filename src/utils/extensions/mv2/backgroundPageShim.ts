@@ -2789,8 +2789,426 @@ export function backgroundPageShimSource(
     microphone: makeSettingStub('ask'), camera: makeSettingStub('ask'), automaticDownloads: makeSettingStub('ask')
   };
   var offscreen = { Reason: { TESTING: 'TESTING', AUDIO_PLAYBACK: 'AUDIO_PLAYBACK', DOM_PARSER: 'DOM_PARSER', BLOBS: 'BLOBS', CLIPBOARD: 'CLIPBOARD' }, createDocument: makeRejectFn('offscreen.createDocument'), closeDocument: dualMethod(undefined), hasDocument: dualMethod(false) };
-  var desktopCapture = { chooseDesktopMedia: makeRejectFn('desktopCapture.chooseDesktopMedia'), cancelChooseDesktopMedia: function () {} };
-  var tabCapture = { capture: makeRejectFn('tabCapture.capture'), getCapturedTabs: dualMethod([]), getMediaStreamId: makeRejectFn('tabCapture.getMediaStreamId'), onStatusChanged: silentEvent() };
+  // Native messaging + media capture (host-backed; see nativeMessaging /
+  // tabCapture / desktopCapture below and the getUserMedia patch installed
+  // after the chrome object is assembled).
+  var nativePortCounter = 0;
+  var nativePortsById = {};
+  var pendingMediaStreams = {};
+  function nextNativePortId() {
+    nativePortCounter += 1;
+    return 'native-' + nativePortCounter;
+  }
+  function cloneForHost(value) {
+    try {
+      var cloned = deepClone(value);
+      return cloned === undefined ? value : cloned;
+    } catch (err) {
+      return value;
+    }
+  }
+  function fireNativeDisconnect(record, errorMessage) {
+    if (!record || record.disconnectFired) return;
+    record.disconnectFired = true;
+    if (errorMessage) {
+      var previousError = lastErrorValue;
+      setLastError({ message: String(errorMessage) });
+      try {
+        record.onDisconnect.fire(record.port);
+      } finally {
+        setLastError(previousError);
+      }
+    } else {
+      record.onDisconnect.fire(record.port);
+    }
+  }
+  function disconnectNativeRecord(record, notifyHost, errorMessage) {
+    if (!record || record.disconnected) return;
+    record.disconnected = true;
+    if (errorMessage && !record.disconnectError) record.disconnectError = String(errorMessage);
+    if (nativePortsById[String(record.portId)] === record) delete nativePortsById[String(record.portId)];
+    fireNativeDisconnect(record, errorMessage);
+    if (notifyHost) {
+      try {
+        request('native-port-disconnect', { portId: record.portId }).catch(function () {});
+      } catch (err) {}
+    }
+  }
+  function createNativePort(application) {
+    var appName = typeof application === 'string' ? application : String(application === null || application === undefined ? '' : application);
+    var portId = nextNativePortId();
+    var onMessage = createEvent();
+    var onDisconnect = createEvent();
+    var record = {
+      portId: portId,
+      application: appName,
+      name: appName,
+      disconnectError: null,
+      disconnected: false,
+      disconnectFired: false,
+      onMessage: onMessage,
+      onDisconnect: onDisconnect,
+      port: null
+    };
+    var port = {
+      id: EXT_ID,
+      portId: portId,
+      localPortId: portId,
+      peerPortId: portId,
+      name: appName,
+      sender: undefined,
+      onMessage: onMessage.event,
+      onDisconnect: onDisconnect.event,
+      postMessage: function (message) {
+        if (record.disconnected) {
+          var rejected = Promise.reject(new Error('Attempting to use a disconnected port object'));
+          rejected.catch(function () {});
+          return rejected;
+        }
+        try {
+          request('native-port-post', { portId: portId, data: cloneForHost(message) }).catch(function () {});
+        } catch (err) {}
+        return Promise.resolve(undefined);
+      },
+      disconnect: function () {
+        disconnectNativeRecord(record, true, null);
+      }
+    };
+    record.port = port;
+    nativePortsById[String(portId)] = record;
+    try {
+      request('native-connect', { application: appName, portId: portId }).catch(function () {});
+    } catch (err) {}
+    return record;
+  }
+  function connectNative(application) {
+    return createNativePort(application).port;
+  }
+  function sendNativeMessageImpl(application, message, callback) {
+    var record = createNativePort(application);
+    var promise = new Promise(function (resolve, reject) {
+      var settled = false;
+      function cleanupListeners() {
+        try { record.onMessage.event.removeListener(onMsg); } catch (err) {}
+        try { record.onDisconnect.event.removeListener(onDisc); } catch (err) {}
+      }
+      function onMsg(response) {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        resolve(response);
+        disconnectNativeRecord(record, true, null);
+      }
+      function onDisc() {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        reject(new Error(record.disconnectError || 'Error when communicating with the native messaging host.'));
+      }
+      record.onMessage.event.addListener(onMsg);
+      record.onDisconnect.event.addListener(onDisc);
+      try {
+        var posted = record.port.postMessage(message);
+        if (posted && typeof posted.catch === 'function') posted.catch(function () {});
+      } catch (err) {
+        onDisc();
+      }
+    });
+    return invoke(promise, callback);
+  }
+  function dispatchNativePortMessage(data) {
+    var payload = payloadOf(data);
+    var portId = isObject(payload) && payload.portId !== null && payload.portId !== undefined ? payload.portId : (data.portId !== null && data.portId !== undefined ? data.portId : undefined);
+    if (portId === undefined) return;
+    var record = nativePortsById[String(portId)];
+    if (!record || record.disconnected) return;
+    var value;
+    if (isObject(payload) && hasOwn(payload, 'data')) value = payload.data;
+    else if (hasOwn(data, 'data')) value = data.data;
+    else if (isObject(payload) && hasOwn(payload, 'message')) value = payload.message;
+    else value = payload;
+    record.onMessage.fire(value, record.port);
+  }
+  function dispatchNativePortDisconnect(data) {
+    var payload = payloadOf(data);
+    var portId = isObject(payload) && payload.portId !== null && payload.portId !== undefined ? payload.portId : (data.portId !== null && data.portId !== undefined ? data.portId : undefined);
+    if (portId === undefined) return;
+    var record = nativePortsById[String(portId)];
+    if (!record) return;
+    var rawError = isObject(payload) && hasOwn(payload, 'error') ? payload.error : (hasOwn(data, 'error') ? data.error : null);
+    var errorMessage = null;
+    if (rawError) errorMessage = typeof rawError === 'string' ? rawError : (rawError.message ? String(rawError.message) : String(rawError));
+    disconnectNativeRecord(record, false, errorMessage);
+  }
+  function rejectPendingMediaStream(streamId, error) {
+    var key = String(streamId);
+    var entry = pendingMediaStreams[key];
+    if (!entry) return;
+    delete pendingMediaStreams[key];
+    if (entry.timer) {
+      try { clearTimeout(entry.timer); } catch (err) {}
+    }
+    entry.reject(error instanceof Error ? error : new Error(typeof error === 'string' ? error : (error && error.message ? String(error.message) : String(error))));
+  }
+  function resolvePendingMediaStream(streamId, stream) {
+    var key = String(streamId);
+    var entry = pendingMediaStreams[key];
+    if (!entry) return;
+    delete pendingMediaStreams[key];
+    if (entry.timer) {
+      try { clearTimeout(entry.timer); } catch (err) {}
+    }
+    entry.resolve(stream);
+  }
+  function streamFromTracks(tracks) {
+    var list = Array.isArray(tracks) ? tracks.slice() : [];
+    try {
+      if (typeof MediaStream === 'function') return new MediaStream(list);
+    } catch (err) {}
+    return {
+      getTracks: function () { return list.slice(); },
+      getVideoTracks: function () {
+        return list.filter(function (track) { return track && track.kind === 'video'; });
+      },
+      getAudioTracks: function () {
+        return list.filter(function (track) { return track && track.kind === 'audio'; });
+      },
+      getTrackById: function (id) {
+        for (var i = 0; i < list.length; i++) {
+          if (list[i] && list[i].id === id) return list[i];
+        }
+        return null;
+      },
+      addTrack: function (track) { if (track) list.push(track); },
+      removeTrack: function (track) {
+        var index = list.indexOf(track);
+        if (index !== -1) list.splice(index, 1);
+      }
+    };
+  }
+  function buildStreamViaHost(streamId) {
+    var key = String(streamId);
+    return new Promise(function (resolve, reject) {
+      var entry = { resolve: resolve, reject: reject, timer: null };
+      pendingMediaStreams[key] = entry;
+      try {
+        if (typeof setTimeout === 'function') {
+          entry.timer = setTimeout(function () {
+            if (pendingMediaStreams[key] === entry) delete pendingMediaStreams[key];
+            reject(new Error('Timed out building media stream'));
+          }, 8000);
+        }
+      } catch (err) {}
+      try {
+        var ack = request('mediaStream-build', { streamId: streamId });
+        if (ack && typeof ack.catch === 'function') {
+          ack.catch(function (err) { rejectPendingMediaStream(key, err); });
+        }
+      } catch (err) {
+        rejectPendingMediaStream(key, err);
+      }
+    });
+  }
+  function dispatchMediaStreamPort(data, event) {
+    try { resolvePending(data, true); } catch (err) {}
+    var payload = payloadOf(data);
+    var streamId = null;
+    if (isObject(payload) && payload.streamId !== null && payload.streamId !== undefined) streamId = payload.streamId;
+    else if (isObject(payload) && payload.id !== null && payload.id !== undefined) streamId = payload.id;
+    else if (data.streamId !== null && data.streamId !== undefined) streamId = data.streamId;
+    if (streamId === null || streamId === undefined) return;
+    var entry = pendingMediaStreams[String(streamId)];
+    if (!entry) return;
+    var port = null;
+    if (data.port !== null && data.port !== undefined) port = data.port;
+    else if (isObject(payload) && payload.port !== null && payload.port !== undefined) port = payload.port;
+    else if (event && event.ports && event.ports.length) port = event.ports[0];
+    if (port && typeof port.postMessage !== 'function' && typeof port.kind === 'string') {
+      resolvePendingMediaStream(streamId, streamFromTracks([port]));
+      return;
+    }
+    if (isObject(payload) && Array.isArray(payload.tracks) && !port) {
+      resolvePendingMediaStream(streamId, streamFromTracks(payload.tracks));
+      return;
+    }
+    if (!port) return;
+    var settled = false;
+    try {
+      port.onmessage = function (innerEvent) {
+        if (settled) return;
+        settled = true;
+        var innerTracks = innerEvent && innerEvent.ports ? innerEvent.ports : [];
+        resolvePendingMediaStream(streamId, streamFromTracks(innerTracks));
+        try { if (typeof port.close === 'function') port.close(); } catch (err) {}
+      };
+    } catch (err) {}
+    try {
+      if (typeof port.start === 'function') port.start();
+    } catch (err) {}
+  }
+  function dispatchMediaStreamError(data) {
+    var payload = payloadOf(data);
+    var streamId = null;
+    if (isObject(payload) && payload.streamId !== null && payload.streamId !== undefined) streamId = payload.streamId;
+    else if (data.streamId !== null && data.streamId !== undefined) streamId = data.streamId;
+    if (streamId === null || streamId === undefined) return;
+    var rawError = isObject(payload) && hasOwn(payload, 'error') ? payload.error : (hasOwn(data, 'error') ? data.error : null);
+    var message = rawError ? (typeof rawError === 'string' ? rawError : (rawError.message ? String(rawError.message) : String(rawError))) : 'Failed to build media stream';
+    rejectPendingMediaStream(streamId, new Error(message));
+  }
+  function findChromeMediaSourceId(constraints) {
+    if (!isObject(constraints)) return null;
+    var video = isObject(constraints.video) ? constraints.video : null;
+    var audio = isObject(constraints.audio) ? constraints.audio : null;
+    if (video && isObject(video.mandatory) && typeof video.mandatory.chromeMediaSourceId === 'string' && video.mandatory.chromeMediaSourceId) return video.mandatory.chromeMediaSourceId;
+    if (video && typeof video.chromeMediaSourceId === 'string' && video.chromeMediaSourceId) return video.chromeMediaSourceId;
+    if (video && typeof video.mediaSource === 'string' && video.mediaSource) return video.mediaSource;
+    if (video && isObject(video.mediaSource) && typeof video.mediaSource.chromeMediaSourceId === 'string' && video.mediaSource.chromeMediaSourceId) return video.mediaSource.chromeMediaSourceId;
+    if (audio && isObject(audio.mandatory) && typeof audio.mandatory.chromeMediaSourceId === 'string' && audio.mandatory.chromeMediaSourceId) return audio.mandatory.chromeMediaSourceId;
+    if (audio && typeof audio.chromeMediaSourceId === 'string' && audio.chromeMediaSourceId) return audio.chromeMediaSourceId;
+    if (audio && typeof audio.mediaSource === 'string' && audio.mediaSource) return audio.mediaSource;
+    if (typeof constraints.chromeMediaSourceId === 'string' && constraints.chromeMediaSourceId) return constraints.chromeMediaSourceId;
+    if (typeof constraints.mediaSource === 'string' && constraints.mediaSource) return constraints.mediaSource;
+    if (isObject(constraints.mandatory) && typeof constraints.mandatory.chromeMediaSourceId === 'string' && constraints.mandatory.chromeMediaSourceId) return constraints.mandatory.chromeMediaSourceId;
+    return null;
+  }
+  function collectMediaDevicesObjects() {
+    var out = [];
+    function addMediaDevices(md) {
+      if (md && out.indexOf(md) === -1) out.push(md);
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator && navigator.mediaDevices) addMediaDevices(navigator.mediaDevices);
+    } catch (err) {}
+    try {
+      var winForMedia = getWindowObject();
+      if (winForMedia && winForMedia.navigator && winForMedia.navigator.mediaDevices) addMediaDevices(winForMedia.navigator.mediaDevices);
+    } catch (err) {}
+    try {
+      if (typeof globalThis !== 'undefined' && globalThis.navigator && globalThis.navigator.mediaDevices) addMediaDevices(globalThis.navigator.mediaDevices);
+    } catch (err) {}
+    return out;
+  }
+  function getMediaDevicesObject() {
+    var list = collectMediaDevicesObjects();
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && typeof list[i].getUserMedia === 'function') return list[i];
+    }
+    return list.length ? list[0] : null;
+  }
+  function buildCapturedStream(streamId, options) {
+    var opts = isObject(options) ? options : {};
+    var constraints = { video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: streamId } } };
+    if (opts.audio !== false) constraints.audio = opts.audio;
+    var mediaDevices = getMediaDevicesObject();
+    if (mediaDevices && typeof mediaDevices.getUserMedia === 'function') {
+      try {
+        return mediaDevices.getUserMedia(constraints);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+    return buildStreamViaHost(streamId);
+  }
+  function patchOneMediaDevices(mediaDevices) {
+    try {
+      if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function') return;
+      var original = mediaDevices.getUserMedia;
+      if (original.__sfMediaPatched) return;
+      var wrapped = function (constraints) {
+        var streamId = findChromeMediaSourceId(constraints);
+        if (streamId) return buildStreamViaHost(streamId);
+        return original.apply(this, arguments);
+      };
+      wrapped.__sfMediaPatched = true;
+      try {
+        mediaDevices.getUserMedia = wrapped;
+      } catch (err) {}
+      if (mediaDevices.getUserMedia !== wrapped) {
+        try {
+          Object.defineProperty(mediaDevices, 'getUserMedia', { value: wrapped, configurable: true, writable: true });
+        } catch (err) {}
+      }
+    } catch (err) {}
+  }
+  function installMediaDevicesPatch() {
+    try {
+      var list = collectMediaDevicesObjects();
+      for (var i = 0; i < list.length; i++) patchOneMediaDevices(list[i]);
+    } catch (err) {}
+  }
+  function streamIdFromResult(res) {
+    if (typeof res === 'string') return res;
+    if (isObject(res) && typeof res.streamId === 'string') return res.streamId;
+    return null;
+  }
+  var desktopCapture = {
+    chooseDesktopMedia: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var args = split.args;
+      var sources = Array.isArray(args[0]) ? args[0].slice() : (typeof args[0] === 'string' ? [args[0]] : []);
+      var tabId = null;
+      for (var i = 1; i < args.length; i++) {
+        var candidate = args[i];
+        if (!isObject(candidate)) continue;
+        if (tabId === null && candidate.id !== null && candidate.id !== undefined && hasOwn(candidate, 'id')) {
+          tabId = candidate.id;
+        }
+      }
+      var promise = request('desktopCapture-choose', { sources: sources, tabId: tabId }).then(function (res) {
+        var streamId = streamIdFromResult(res);
+        return streamId ? String(streamId) : '';
+      });
+      return invoke(promise, split.callback);
+    },
+    getMediaStreamId: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var opts = isObject(split.args[0]) ? split.args[0] : null;
+      var types = null;
+      if (opts && opts.types !== undefined && opts.types !== null) types = Array.isArray(opts.types) ? opts.types.slice() : opts.types;
+      var promise = request('desktopCapture-getMediaStreamId', { types: types }).then(function (res) {
+        var streamId = streamIdFromResult(res);
+        if (streamId !== null) return streamId;
+        return res === null || res === undefined ? '' : String(res);
+      });
+      return invoke(promise, split.callback);
+    },
+    cancelChooseDesktopMedia: function () {}
+  };
+  // onStatusChanged: the host does not fire it in v1; listeners register on
+  // the local event object only.
+  var tabCapture = {
+    capture: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var opts = isObject(split.args[0]) ? split.args[0] : {};
+      var promise = request('tabCapture-capture', { options: opts }).then(function (res) {
+        var streamId = streamIdFromResult(res);
+        if (!streamId) throw new Error('tabCapture: host did not return a streamId');
+        return buildCapturedStream(streamId, opts);
+      });
+      return invoke(promise, split.callback);
+    },
+    getCapturedTabs: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var promise = request('tabCapture-getCapturedTabs', {}).then(
+        function (res) { return Array.isArray(res) ? res : []; },
+        function () { return []; }
+      );
+      return invoke(promise, split.callback);
+    },
+    getMediaStreamId: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var details = isObject(split.args[0]) ? split.args[0] : null;
+      var tabId = details && details.tabId !== undefined ? details.tabId : null;
+      var promise = request('tabCapture-getMediaStreamId', { tabId: tabId }).then(function (res) {
+        var streamId = streamIdFromResult(res);
+        if (streamId !== null) return streamId;
+        return res === null || res === undefined ? '' : String(res);
+      });
+      return invoke(promise, split.callback);
+    },
+    onStatusChanged: silentEvent()
+  };
   var fontSettings = { getFont: makeRejectFn('fontSettings.getFont'), setFont: makeRejectFn('fontSettings.setFont'), getFontList: dualMethod([]), onFontChanged: silentEvent() };
   var gcm = { register: makeRejectFn('gcm.register'), unregister: makeRejectFn('gcm.unregister'), send: makeRejectFn('gcm.send'), onMessage: silentEvent(), onMessagesDeleted: silentEvent(), onSendError: silentEvent() };
   var captivePortal = { getState: dualMethod('unlocked_portal'), onStateChanged: silentEvent() };
@@ -2835,7 +3253,20 @@ export function backgroundPageShimSource(
     onDetach: debuggerOnDetach.event
   };
   var proxyApi = { settings: makeSettingStub({ mode: 'system' }), onProxyError: silentEvent() };
-  var nativeMessaging = { connectNative: makeRejectFn('nativeMessaging.connectNative'), sendNativeMessage: makeRejectFn('nativeMessaging.sendNativeMessage') };
+  var nativeMessaging = {
+    connectNative: function (application) {
+      return connectNative(application);
+    },
+    sendNativeMessage: function () {
+      var split = takeCallback(Array.prototype.slice.call(arguments));
+      var application = split.args.length ? split.args[0] : null;
+      var message = split.args.length > 1 ? split.args[1] : undefined;
+      return sendNativeMessageImpl(application, message, split.callback);
+    }
+  };
+  // Real Chrome exposes these on chrome.runtime; alias both ways.
+  runtime.connectNative = nativeMessaging.connectNative;
+  runtime.sendNativeMessage = nativeMessaging.sendNativeMessage;
   var enterprise = { deviceAttributes: { getDirectoryDeviceId: makeRejectFn('enterprise.deviceAttributes.getDirectoryDeviceId') } };
   var devtools = { inspectedWindow: { tabId: -1, eval: makeRejectFn('devtools.inspectedWindow.eval'), reload: function () {} }, network: { onRequestFinished: silentEvent(), onNavigated: silentEvent(), getHAR: dualMethod(function () { return { entries: [] }; }) }, panels: { create: makeRejectFn('devtools.panels.create'), themeName: 'default' } };
 
@@ -3000,6 +3431,7 @@ export function backgroundPageShimSource(
     var winObjectForBrowser = getWindowObject();
     if (winObjectForBrowser && winObjectForBrowser !== globalThis) winObjectForBrowser.browser = chromeObject;
   } catch (err) {}
+  installMediaDevicesPatch();
 
   function payloadOf(data) {
     return hasOwn(data, 'payload') ? data.payload : undefined;
@@ -3441,6 +3873,22 @@ export function backgroundPageShimSource(
     var kind = data.kind || data.type || '';
     if (dispatchPortKind(data, kind)) return;
     if (dispatchPortReply(data)) return;
+    if (kind === 'native-port-message') {
+      dispatchNativePortMessage(data);
+      return;
+    }
+    if (kind === 'native-port-disconnect') {
+      dispatchNativePortDisconnect(data);
+      return;
+    }
+    if (kind === 'media-stream-port') {
+      dispatchMediaStreamPort(data, event);
+      return;
+    }
+    if (kind === 'media-stream-error') {
+      dispatchMediaStreamError(data);
+      return;
+    }
     if (hasOwn(data, 'responseFor')) {
       resolvePending(data, true);
       return;

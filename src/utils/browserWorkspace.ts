@@ -80,6 +80,14 @@ import {
     type DevConsoleEntry, type DevConsoleLevel, type DevElementSnapshot, type DevNetworkEntry,
 } from "./features/devtools";
 import type { CdpTargetAdapter } from "./extensions/cdp";
+import {
+    assembleTabMediaStream,
+    type AssembleEnv,
+} from "./extensions/mediaCapture";
+import {
+    parseNativeHostRegistry, serializeNativeHostRegistry, type NativeHostRegistration,
+} from "./extensions/nativeMessaging";
+import { installStorageAccessShim, StorageAccessGrants } from "./extensions/partitionedCookies";
 import { SPACE_ORIGIN } from "astro:env/client";
 
 type TabGroupColor = "blue" | "cyan" | "purple" | "green" | "yellow" | "red";
@@ -126,6 +134,7 @@ interface BrowserTab {
     containerId?: string;
     workspaceId?: string;
     profileId?: string;
+    openerTabId?: string;
 }
 
 const VERTICAL_TABS_KEY = "superfission-vertical-tabs";
@@ -381,6 +390,8 @@ const TOOLKIT_TRANSLATE_PREFS_KEY = "superfission-toolkit-translate-prefs";
 const TOOLKIT_READING_PROGRESS_KEY = "superfission-toolkit-reading-progress";
 const TOOLKIT_GESTURES_KEY = "superfission-toolkit-gestures";
 const TOOLKIT_GESTURES_ENABLED_KEY = "superfission-toolkit-gestures-enabled";
+const TOOLKIT_NATIVE_HOSTS_KEY = "superfission-toolkit-native-hosts";
+const STORAGE_ACCESS_GRANTS_KEY = "superfission-storage-access-grants";
 const READING_LIST_KEY = "superfission-reading-list";
 const AUTO_DISCARD_KEY = "superfission-auto-discard";
 const CLOSED_TABS_KEY = "superfission-closed-tabs";
@@ -568,6 +579,9 @@ export function defineBrowserWorkspace(): void {
         private matchPatternFn?: (pattern: string, url: string) => boolean;
         private scriptingModuleCache?: typeof import("./extensions/scripting");
         private isolatedWorldModuleCache?: typeof import("./extensions/isolatedWorld");
+        private toolkitNativeHosts: NativeHostRegistration[] = [];
+        private storageAccessGrants = new StorageAccessGrants();
+        private mediaStreamStops: Array<() => void> = [];
         private cdpNodeMaps = new Map<string, { ids: WeakMap<object, number>; byId: Map<number, unknown>; next: number }>();
         private agentDescribes = new Map<string, AgentDescribeBinding>();
 
@@ -5387,6 +5401,16 @@ export function defineBrowserWorkspace(): void {
                     },
                     debuggerTargetForTab: (tabId: number): CdpTargetAdapter | null =>
                         this.debuggerAdapterForTab(tabId),
+                    transferMediaStream: async (tabId: number, kind: string, port: MessagePort): Promise<void> =>
+                        this.buildAndTransferMediaStream(tabId, kind, port),
+                    deliverToTabFrame: (tabId: number, frameId: number, message: unknown): void => {
+                        try {
+                            const resolved = this.extensionTabById(tabId);
+                            const frames = resolved ? this.enumerateFrames(resolved.tab) : [];
+                            frames[frameId ?? 0]?.window?.postMessage(message, window.location.origin);
+                        } catch {}
+                    },
+                    nativeHostRegistry: (): unknown => this.toolkitNativeHosts,
                     insertCssInTab: async (tabId: number, css: string[], frameId?: number, origin?: string): Promise<void> =>
                         this.extensionInsertCssInTab(tabId, css, frameId, origin),
                     removeCssInTab: async (tabId: number, css: string[], frameId?: number): Promise<void> =>
@@ -5877,6 +5901,8 @@ export function defineBrowserWorkspace(): void {
                     this.selectDevtoolsElement(el);
                 }, true);
                 try { this.hookDevtoolsFrame(tab); } catch {}
+                try { this.hookOpenerBridge(tab); } catch {}
+                try { this.installStorageAccessForTab(tab); } catch {}
                 doc.addEventListener("contextmenu", (event) => {
                     const ev = event as MouseEvent;
                     if (Date.now() - this.gestureSuppressContextMenuAt < 800) {
@@ -7035,6 +7061,124 @@ export function defineBrowserWorkspace(): void {
                 return scripting;
             } catch {
                 throw new Error("Extension scripting is unavailable (unsupported: scripting module could not be loaded).");
+            }
+        }
+
+        private persistStorageAccessGrants(): void {
+            try {
+                localStorage.setItem(STORAGE_ACCESS_GRANTS_KEY, JSON.stringify(this.storageAccessGrants.serialize()));
+            } catch {}
+        }
+
+        private installStorageAccessForTab(tab: BrowserTab): void {
+            try {
+                const doc = tab.iframe?.contentDocument;
+                const win = tab.iframe?.contentWindow;
+                const real = webUrl(tab.url);
+                if (!doc || !win || !real) return;
+                const origin = new URL(real).origin;
+                const installed = installStorageAccessShim(win, doc, this.storageAccessGrants, {
+                    realOrigin: origin,
+                    topLevelUrl: real,
+                    force: true,
+                });
+                if (installed) {
+                    const docAny = doc as unknown as Record<string, any>;
+                    const previous = docAny.requestStorageAccess;
+                    if (typeof previous === "function") {
+                        docAny.requestStorageAccess = async (...args: unknown[]) => {
+                            const result = await previous(...args);
+                            this.persistStorageAccessGrants();
+                            return result;
+                        };
+                    }
+                }
+            } catch {}
+        }
+
+        private hookOpenerBridge(tab: BrowserTab): void {
+            const openerId = tab.openerTabId;
+            const win = tab.iframe?.contentWindow as (Window & Record<string, any>) | null | undefined;
+            if (!openerId || !win || openerId === tab.id) return;
+            try {
+                const openerTab = (): BrowserTab | undefined => this.tabs.find((entry) => entry.id === openerId);
+                const bridge: Record<string, any> = {
+                    postMessage: (message: unknown) => {
+                        try {
+                            openerTab()?.iframe?.contentWindow?.postMessage(message, window.location.origin);
+                        } catch {}
+                    },
+                    focus: () => { try { this.select(openerId); } catch {} },
+                    blur: () => {},
+                    close: () => { try { this.closeTabById(tab.id); } catch {} },
+                };
+                Object.defineProperty(bridge, "closed", {
+                    configurable: true,
+                    get: () => openerTab() === undefined,
+                });
+                Object.defineProperty(bridge, "location", {
+                    configurable: true,
+                    get: () => {
+                        const opener = openerTab();
+                        return { href: opener ? (this.sfDisplay(opener) ?? opener.url ?? "") : "" };
+                    },
+                });
+                Object.defineProperty(bridge, "document", {
+                    configurable: true,
+                    get: () => openerTab()?.iframe?.contentDocument ?? null,
+                });
+                try {
+                    Object.defineProperty(win, "opener", { configurable: true, writable: true, value: bridge });
+                } catch {
+                    try { win.opener = bridge; } catch {}
+                }
+            } catch {}
+        }
+
+        private async buildAndTransferMediaStream(tabId: number, kind: string, port: MessagePort): Promise<void> {
+            let stream: MediaStream;
+            try {
+                if (kind === "screen") {
+                    stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+                } else {
+                    const resolved = this.extensionTabById(tabId);
+                    const tab = resolved?.tab;
+                    const doc = tab?.iframe?.contentDocument;
+                    const win = tab?.iframe?.contentWindow;
+                    if (!tab || !doc || !win) throw new Error("Tab frame is not available for capture");
+                    const env = {
+                        document: doc,
+                        window: win,
+                        createCanvas: () => doc.createElement("canvas"),
+                        drawSyntheticFrame: (ctx: unknown, canvas: unknown) => {
+                            try {
+                                const context = ctx as CanvasRenderingContext2D | null;
+                                const target = canvas as HTMLCanvasElement;
+                                const source = (doc.querySelector("video") ?? doc.querySelector("canvas")) as CanvasImageSource | null;
+                                if (context && source) {
+                                    context.drawImage(source, 0, 0, target.width, target.height);
+                                } else if (context) {
+                                    context.fillStyle = "#111827";
+                                    context.fillRect(0, 0, target.width, target.height);
+                                }
+                            } catch {}
+                        },
+                    } as unknown as AssembleEnv;
+                    const assembled = await assembleTabMediaStream(env, { audio: true, fps: 30 });
+                    stream = assembled.stream as MediaStream;
+                    if (assembled.stop) this.mediaStreamStops.push(assembled.stop);
+                }
+                const tracks = stream.getTracks();
+                if (!tracks.length) throw new Error("No capturable media in this tab");
+                port.postMessage(
+                    { tracksMeta: tracks.map((track) => ({ kind: track.kind, id: track.id })) },
+                    tracks as unknown as Transferable[]
+                );
+            } catch (error) {
+                try {
+                    port.postMessage({ error: error instanceof Error ? error.message : String(error) });
+                } catch {}
+                throw error;
             }
         }
 
@@ -9684,6 +9828,8 @@ export function defineBrowserWorkspace(): void {
             const gestures = parseGestureBindings(this.toolkitReadJson(TOOLKIT_GESTURES_KEY));
             this.toolkitGestureBindings = gestures.length ? gestures : [...DEFAULT_GESTURES];
             this.gesturesEnabled = this.toolkitRead(TOOLKIT_GESTURES_ENABLED_KEY) === "1";
+            this.toolkitNativeHosts = parseNativeHostRegistry(this.toolkitReadJson(TOOLKIT_NATIVE_HOSTS_KEY));
+            this.storageAccessGrants = StorageAccessGrants.deserialize(this.toolkitReadJson(STORAGE_ACCESS_GRANTS_KEY));
         }
 
         private saveToolkitStores(): void {
@@ -9704,6 +9850,8 @@ export function defineBrowserWorkspace(): void {
             this.toolkitStore(TOOLKIT_READING_PROGRESS_KEY, serializeReadingProgress(this.toolkitReadingProgress));
             this.toolkitStore(TOOLKIT_GESTURES_KEY, JSON.stringify(this.toolkitGestureBindings));
             this.toolkitStore(TOOLKIT_GESTURES_ENABLED_KEY, this.gesturesEnabled ? "1" : "0");
+            this.toolkitStore(TOOLKIT_NATIVE_HOSTS_KEY, serializeNativeHostRegistry(this.toolkitNativeHosts));
+            this.persistStorageAccessGrants();
         }
 
         private buildPaletteItems(): PaletteItem[] {
@@ -10421,6 +10569,28 @@ export function defineBrowserWorkspace(): void {
                 frag.append(section);
             }
 
+            // Native messaging hosts (chrome.runtime.connectNative)
+            {
+                const { section, body: sec } = this.tkSection(jp ? "ネイティブメッセージングホスト" : "Native messaging hosts");
+                this.tkPara(sec, jp
+                    ? "ローカルのWebSocketデーモン (ws://127.0.0.1:…) またはWASMコンパニオンを登録すると、拡張機能の connectNative が接続できます。"
+                    : "Register a local WebSocket daemon (ws://127.0.0.1:…) or a WASM companion URL; extensions then reach it via connectNative(application).");
+                if (!this.toolkitNativeHosts.length) {
+                    this.tkPara(sec, jp ? "登録されたネイティブホストはありません。" : "No native hosts registered.");
+                }
+                for (const reg of this.toolkitNativeHosts) {
+                    this.tkRow(sec, reg.application, reg.wsUrl ?? reg.wasmUrl ?? "", [
+                        this.tkBtn(jp ? "削除" : "Delete", "tk-native-delete", { application: reg.application }),
+                    ]);
+                }
+                this.tkForm(sec, "native", jp ? "ホストを追加" : "Add host", [
+                    ["application", "com.example.host"],
+                    ["wsUrl", "ws://127.0.0.1:11400"],
+                    ["wasmUrl", "https://example.com/companion.wasm"],
+                ]);
+                frag.append(section);
+            }
+
             // Search engine keywords
             {
                 const { section, body: sec } = this.tkSection(jp ? "検索キーワード（アドレスバー）" : "Omnibox search keywords");
@@ -10686,6 +10856,10 @@ export function defineBrowserWorkspace(): void {
                     this.toolkitAutofill = this.toolkitAutofill.filter((item) => item.id !== target.dataset.id);
                     rerender();
                     break;
+                case "tk-native-delete":
+                    this.toolkitNativeHosts = this.toolkitNativeHosts.filter((item) => item.application !== target.dataset.application);
+                    rerender();
+                    break;
                 case "tk-translate-set": {
                     const host = this.hostOf(tab?.url);
                     if (!host) break;
@@ -10760,6 +10934,20 @@ export function defineBrowserWorkspace(): void {
                         city: value("city"), postalCode: value("postalCode"),
                     });
                     if (created) this.toolkitAutofill = [...this.toolkitAutofill, created];
+                    break;
+                }
+                case "native": {
+                    const entry: Record<string, string> = { application: value("application") };
+                    if (value("wsUrl")) entry.wsUrl = value("wsUrl");
+                    if (value("wasmUrl")) entry.wasmUrl = value("wasmUrl");
+                    const parsed = parseNativeHostRegistry([entry]);
+                    if (parsed.length) {
+                        const [registration] = parsed;
+                        this.toolkitNativeHosts = [
+                            registration,
+                            ...this.toolkitNativeHosts.filter((item) => item.application !== registration.application),
+                        ];
+                    }
                     break;
                 }
                 case "workspace": {
@@ -11410,7 +11598,7 @@ export function defineBrowserWorkspace(): void {
             this.status(jp ? "新しいタブで翻訳を開きました。" : "Opened the translated page in a new tab.");
         }
 
-        private openWorkspaceTab(destination: string): void {
+        private openWorkspaceTab(destination: string, openerTabId?: string): void {
             try {
                 const internal = this.internalRouteForDestination(destination);
                 if (internal) {
@@ -11422,6 +11610,7 @@ export function defineBrowserWorkspace(): void {
                 }
             } catch {}
             const tab = this.newTab() ?? this.active();
+            if (tab && openerTabId && openerTabId !== tab.id) tab.openerTabId = openerTabId;
             if (tab) void this.navigate(destination, tab);
         }
 
@@ -11467,7 +11656,7 @@ export function defineBrowserWorkspace(): void {
                     || event.ctrlKey || event.metaKey || event.shiftKey
                     || (typeof event.button === "number" && event.button !== 0);
                 if (newTabIntent) {
-                    this.openWorkspaceTab(dest);
+                    this.openWorkspaceTab(dest, this.activeId || undefined);
                     return;
                 }
                 if (internalDest) {
@@ -11479,7 +11668,7 @@ export function defineBrowserWorkspace(): void {
                     void this.navigate(dest, activeTab, activeTab?.panel ? undefined : { inPlace: true });
                     return;
                 }
-                this.openWorkspaceTab(dest);
+                this.openWorkspaceTab(dest, this.activeId || undefined);
             } catch {
                 // Link interception failures must not break the workspace.
             }
@@ -11580,8 +11769,8 @@ export function defineBrowserWorkspace(): void {
                 this.closePageContextMenu();
                 if (!ctx) return;
                 const ctxTab = this.tabs.find((item) => item.id === ctx.tabId);
-                if (action === "page-ctx-open-link" && ctx.linkUrl) this.openWorkspaceTab(ctx.linkUrl);
-                else if (action === "page-ctx-open-image" && ctx.imageUrl) this.openWorkspaceTab(ctx.imageUrl);
+                if (action === "page-ctx-open-link" && ctx.linkUrl) this.openWorkspaceTab(ctx.linkUrl, ctx.tabId);
+                else if (action === "page-ctx-open-image" && ctx.imageUrl) this.openWorkspaceTab(ctx.imageUrl, ctx.tabId);
                 else if (action === "page-ctx-copy-link" && ctx.linkUrl) void this.copyTextToClipboard(ctx.linkUrl, "Link address");
                 else if (action === "page-ctx-copy-image" && ctx.imageUrl) void this.copyTextToClipboard(ctx.imageUrl, "Image address");
                 else if (action === "page-ctx-save-link" && ctx.linkUrl) void this.savePageMenuTarget(ctx.linkUrl, ctx.linkProxyUrl, ctx.downloadName);
