@@ -163,7 +163,7 @@ try {
   var b = d.querySelector("body");
 
   function loadModules() {
-    var mods = [{"src":"./_astro/Loader.astro_astro_type_script_index_0_lang.BXwMdRZC.js","co":false},{"src":"./_astro/ClientRouter.astro_astro_type_script_index_0_lang.DI6gs2vU.js","co":false},{"src":"./_astro/Layout.astro_astro_type_script_index_0_lang.DFAHj17c.js","co":false},{"src":"./_astro/AIChat.astro_astro_type_script_index_0_lang.H16bCCFa.js","co":false},{"src":"./_astro/ConnectionSettings.astro_astro_type_script_index_0_lang.A8J_zTif.js","co":false},{"src":"./_astro/BrowserWorkspace.astro_astro_type_script_index_0_lang.BRAbTgkp.js","co":false},{"src":"./_astro/MobileNavigation.astro_astro_type_script_index_0_lang.DuhUX1YO.js","co":false}];
+    var mods = [{"src":"./_astro/Loader.astro_astro_type_script_index_0_lang.smUWO37a.js","co":false},{"src":"./_astro/ClientRouter.astro_astro_type_script_index_0_lang.DI6gs2vU.js","co":false},{"src":"./_astro/Layout.astro_astro_type_script_index_0_lang.DFAHj17c.js","co":false},{"src":"./_astro/AIChat.astro_astro_type_script_index_0_lang.H16bCCFa.js","co":false},{"src":"./_astro/ConnectionSettings.astro_astro_type_script_index_0_lang.CqJs0L12.js","co":false},{"src":"./_astro/BrowserWorkspace.astro_astro_type_script_index_0_lang.Cluh-3qJ.js","co":false},{"src":"./_astro/MobileNavigation.astro_astro_type_script_index_0_lang.DuhUX1YO.js","co":false}];
     var remaining = mods.length;
     mods.forEach(function(m) {
       var s = d.createElementNS(ns, "script");
